@@ -138,7 +138,15 @@ SELECTION_CONDITION SCH_CONDITIONS::SingleNonExcludedMarker = []( const SELECTIO
     if( aSel.CountType( SCH_MARKER_T ) != 1 )
         return false;
 
-    return !static_cast<SCH_MARKER*>( aSel.Front() )->IsExcluded();
+    // Front() is not necessarily the marker when other items are also selected, so locate
+    // the marker explicitly rather than blindly casting Front() to SCH_MARKER*.
+    for( EDA_ITEM* item : aSel )
+    {
+        if( item->Type() == SCH_MARKER_T )
+            return !static_cast<SCH_MARKER*>( item )->IsExcluded();
+    }
+
+    return false;
 };
 
 
@@ -725,6 +733,7 @@ bool SCH_SELECTION_TOOL::Init()
         return aSel.GetSize() >= 1 && aSel.OnlyContains( { SCH_SYMBOL_T } );
     };
 
+    // "Link from": a single label whose net name we can remember as a link source.
     SELECTION_CONDITION labelSelection = []( const SELECTION& aSel )
     {
         return aSel.GetSize() == 1
@@ -803,6 +812,11 @@ bool SCH_SELECTION_TOOL::Init()
     menu.AddItem( SCH_ACTIONS::symbolProperties,      haveSymbol && SCH_CONDITIONS::Empty, 400 );
     menu.AddItem( SCH_ACTIONS::pinTable,              haveSymbol && SCH_CONDITIONS::Empty, 400 );
     menu.AddMenu( netChainMenu.get(),                 ( pinSelection || wireOrBusInSignal || symbolSelection ) && SCH_CONDITIONS::Idle, 400 );
+
+    // Bulk-renumber the selected symbols and push the new designators to the board.  Placed
+    // low in the menu and only shown when more than one symbol is selected.
+    menu.AddSeparator( 600 );
+    menu.AddItem( SCH_ACTIONS::renumberSelectionToPCB, SCH_CONDITIONS::MultipleSymbolsOrPower && schEditCondition && SCH_CONDITIONS::Idle, 600 );
 
     menu.AddSeparator( 1000 );
     m_frame->AddStandardSubMenus( *m_menu.get() );
@@ -3070,7 +3084,8 @@ void SCH_SELECTION_TOOL::SelectMultiple( KIGFX::PREVIEW::SELECTION_AREA& aArea, 
         }
 
         if( Selectable( item ) && itemPassesFilter( item, nullptr )
-            && !item->GetParent()->HasFlag( SELECTION_CANDIDATE ) && hitTest( static_cast<SCH_ITEM*>( item ) ) )
+            && item->GetParent() && !item->GetParent()->HasFlag( SELECTION_CANDIDATE )
+            && hitTest( static_cast<SCH_ITEM*>( item ) ) )
         {
             selectItem( item, 0 );
         }

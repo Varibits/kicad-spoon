@@ -226,6 +226,7 @@ static void build_via_testpoints( BOARD *aPcb, std::vector <D356_RECORD>& aRecor
 
             rk.y_size = 0; // Round so height = 0
             rk.rotation = 0;
+            rk.soldermask = 0; // initialize before the |= below (uninitialized struct member)
 
             if( via->IsTented( F_Mask ) )
                 rk.soldermask |= 1;

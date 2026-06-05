@@ -320,6 +320,15 @@ SHAPE_POLY_SET::POLYGON SHAPE_POLY_SET::chamferFilletPolygon( CORNER_MODE aMode,
             double  lena    = hypot( xa, ya );
             double  lenb    = hypot( xb, yb );
 
+            // Skip a degenerate (zero-length) edge: the guard above only rejects exactly-opposite
+            // edges, so a coincident adjacent vertex leaves lena or lenb == 0 and the divisions
+            // below would be 0/0 -> NaN -> undefined KiROUND.
+            if( lena < std::numeric_limits<double>::epsilon()
+                    || lenb < std::numeric_limits<double>::epsilon() )
+            {
+                continue;
+            }
+
             // Make the final computations depending on the mode selected, chamfered or filleted.
             if( aMode == CORNER_MODE::CHAMFERED )
             {

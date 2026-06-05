@@ -1939,8 +1939,13 @@ HANDLER_RESULT<PadShapeAsPolygonResponse> API_HANDLER_PCB::handleGetPadShapeAsPo
         pad->TransformShapeToPolygon( poly, pad->Padstack().EffectiveLayerFor( layer ), 0,
                                       pad->GetMaxError(), ERROR_INSIDE );
 
+        // Always add the polygon message so the pads/polygons response arrays stay aligned, but
+        // only read COutline( 0 ) when an outline exists -- it is an unchecked m_polys[0][0]
+        // access that would be out of bounds for a custom pad that yields no geometry.
         types::PolygonWithHoles* polyMsg = response.mutable_polygons()->Add();
-        PackPolyLine( *polyMsg->mutable_outline(), poly.COutline( 0 ) );
+
+        if( poly.OutlineCount() >= 1 )
+            PackPolyLine( *polyMsg->mutable_outline(), poly.COutline( 0 ) );
     }
 
     return response;
@@ -2391,6 +2396,10 @@ HANDLER_RESULT<NetClassForNetsResponse> API_HANDLER_PCB::handleGetNetClassForNet
         NETINFO_ITEM* netInfo = nets.GetNetItem( wxString::FromUTF8( net.name() ) );
 
         if( !netInfo )
+            continue;
+
+        // GetNetClass() is nullable (other handlers in this file null-check it the same way).
+        if( !netInfo->GetNetClass() )
             continue;
 
         netInfo->GetNetClass()->Serialize( any );

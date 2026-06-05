@@ -1509,6 +1509,11 @@ int SCH_DRAWING_TOOLS::ImportGraphics( const TOOL_EVENT& aEvent )
 
     m_view->Update( &preview );
 
+    // newItems hold raw ownership until they are either committed to the screen or deleted.
+    // Track that so we can free them if the loop exits via tool teardown (Wait() == null)
+    // without going through the place or cancel branches.
+    bool committed = false;
+
     // Main loop: keep receiving events
     while( TOOL_EVENT* evt = Wait() )
     {
@@ -1527,6 +1532,7 @@ int SCH_DRAWING_TOOLS::ImportGraphics( const TOOL_EVENT& aEvent )
             for( SCH_ITEM* item : newItems )
                 delete item;
 
+            newItems.clear();
             break;
         }
         else if( evt->IsMotion() )
@@ -1552,12 +1558,22 @@ int SCH_DRAWING_TOOLS::ImportGraphics( const TOOL_EVENT& aEvent )
                 commit.Add( item, m_frame->GetScreen() );
 
             commit.Push( _( "Import Graphic" ) );
+            committed = true;
             break; // This is a one-shot command, not a tool
         }
         else
         {
             evt->SetPassEvent();
         }
+    }
+
+    // If the loop exited via tool teardown (Wait() returned null) the items were neither
+    // committed nor deleted; free them here to avoid a leak.  (The cancel branch clears
+    // newItems, and the place branch sets committed, so neither double-frees.)
+    if( !committed )
+    {
+        for( SCH_ITEM* item : newItems )
+            delete item;
     }
 
     preview.Clear();

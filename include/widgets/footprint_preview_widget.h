@@ -36,6 +36,8 @@ class TOOL_DISPATCHER;
 class EDA_DRAW_PANEL_GAL;
 class wxStaticText;
 class wxSizer;
+class wxChoice;
+class wxCommandEvent;
 
 
 class FOOTPRINT_PREVIEW_WIDGET: public wxPanel
@@ -47,8 +49,11 @@ public:
      *
      * @param aParent - parent window
      * @param aKiway - an active Kiway instance
+     * @param aShowScaleControl - if true, show a scale selector in the bottom-right corner that
+     *                            lets the user lock the preview to a fixed scale (so footprint
+     *                            sizes can be compared) instead of fitting each one to the view.
      */
-    FOOTPRINT_PREVIEW_WIDGET( wxWindow* aParent, KIWAY& aKiway );
+    FOOTPRINT_PREVIEW_WIDGET( wxWindow* aParent, KIWAY& aKiway, bool aShowScaleControl = false );
 
     /**
      * Return whether the widget initialized properly. This could return false if Kiway is
@@ -98,12 +103,15 @@ public:
     FOOTPRINT_PREVIEW_PANEL_BASE* GetPreviewPanel() { return m_prev_panel; }
 
 protected:
+    void onScaleChoice( wxCommandEvent& aEvent );
+
     FOOTPRINT_PREVIEW_PANEL_BASE* m_prev_panel;
 
     wxStaticText*                 m_status;
     wxPanel*                      m_statusPanel;
     wxSizer*                      m_statusSizer;
     wxSizer*                      m_outerSizer;
+    wxChoice*                     m_scaleChoice;   ///< Optional fixed-scale selector (may be null)
     LIB_ID                        m_libid;
 };
 
@@ -142,6 +150,15 @@ public:
      * Force the redrawing of all contents.
      */
     virtual void RefreshAll() = 0;
+
+    /**
+     * Lock the preview to a fixed display scale so different footprints are drawn at the same
+     * scale and their sizes can be compared directly.
+     *
+     * @param aMM the spacing, in millimetres, that one (constant on-screen size) grid cell
+     *            represents.  A value <= 0 restores the default fit-to-view behavior.
+     */
+    virtual void SetFixedScaleMM( double aMM ) {}
 
     /**
      * Get the GAL canvas.

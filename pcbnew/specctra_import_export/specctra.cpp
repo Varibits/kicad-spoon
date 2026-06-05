@@ -581,6 +581,11 @@ void SPECCTRA_DB::doRESOLUTION( UNIT_RES* growth )
 
     growth->value = atoi( CurText() );
 
+    // The resolution value is used as a divisor when scaling every coordinate; a zero (or
+    // negative) value would divide by zero and produce inf/NaN coordinates.
+    if( growth->value <= 0 )
+        Expecting( "a positive resolution value" );
+
     NeedRIGHT();
 }
 
@@ -3385,7 +3390,14 @@ void SPECCTRA_DB::doSESSION( SESSION* growth )
     fullPath << CurText();
 
     while( ( tok = NextTok() ) != T_LEFT )
+    {
+        // NextTok() keeps returning T_EOF at end of file; without this guard a truncated
+        // session file (no '(' after the id) would loop forever, growing fullPath unbounded.
+        if( tok == T_EOF )
+            Unexpected( T_EOF );
+
         fullPath << " " << CurText();
+    }
 
     growth->session_id = fullPath.str();
 

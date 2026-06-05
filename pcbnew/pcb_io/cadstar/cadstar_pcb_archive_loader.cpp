@@ -342,6 +342,9 @@ void CADSTAR_PCB_ARCHIVE_LOADER::loadBoardStackup()
 
     m_numCopperLayers = cadstarBoardStackup.size();
 
+    if( cadstarBoardStackup.empty() )
+        THROW_IO_ERROR( _( "The CADSTAR layer stack has no electrical layers." ) );
+
     // Special case: last layer in the stackup is a construction layer, drop it
     if( cadstarBoardStackup.back().ConstructionLayers.size() > 0 )
     {
@@ -359,7 +362,8 @@ void CADSTAR_PCB_ARCHIVE_LOADER::loadBoardStackup()
     }
 
     // Make sure it is an even number of layers (KiCad doesn't yet support unbalanced stack-ups)
-    if( ( m_numCopperLayers % 2 ) != 0 )
+    // This balancing reads (and pops) the last two blocks, so it needs at least two of them.
+    if( ( m_numCopperLayers % 2 ) != 0 && cadstarBoardStackup.size() >= 2 )
     {
         LAYER_BLOCK bottomLayer = cadstarBoardStackup.back();
         cadstarBoardStackup.pop_back();

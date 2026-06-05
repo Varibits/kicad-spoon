@@ -818,9 +818,16 @@ bool GERBER_DRAW_ITEM::HitTest( const VECTOR2I& aRefPos, int aAccuracy ) const
         return poly.Contains( VECTOR2I( ref_pos ), 0, aAccuracy );
 
     case GBR_SPOT_POLY:
-        poly = GetDcodeDescr()->m_Polygon;
+    {
+        D_CODE* dcode = GetDcodeDescr();
+
+        if( !dcode )
+            return false;
+
+        poly = dcode->m_Polygon;
         poly.Move( VECTOR2I( m_Start ) );
         return poly.Contains( VECTOR2I( ref_pos ), 0, aAccuracy );
+    }
 
     case GBR_SPOT_RECT:
         return GetBoundingBox().Contains( aRefPos );

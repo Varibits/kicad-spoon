@@ -1680,6 +1680,10 @@ int SYMBOL_EDITOR_EDIT_TOOL::Paste( const TOOL_EVENT& aEvent )
     {
         std::vector<LIB_SYMBOL*> newParts = SCH_IO_KICAD_SEXPR::ParseLibSymbols( clipboardData, "Clipboard" );
 
+        // We only paste the first symbol; free any extras so they don't leak.
+        for( size_t ii = 1; ii < newParts.size(); ++ii )
+            delete newParts[ii];
+
         if( newParts.empty() || !newParts[0] )
             return -1;
 

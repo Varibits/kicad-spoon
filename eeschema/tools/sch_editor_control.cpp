@@ -94,6 +94,13 @@
 #include <wx/treectrl.h>
 #include <wx/msgdlg.h>
 #include <wx/textdlg.h>
+#include <reporter.h>
+#include <dialog_shim.h>
+#include <wx/radiobut.h>
+#include <wx/spinctrl.h>
+#include <wx/sizer.h>
+#include <wx/stattext.h>
+#include <wx/button.h>
 #include <io/kicad/kicad_io_utils.h>
 #include <libraries/symbol_library_adapter.h>
 #include <printing/dialog_print.h>
@@ -1887,6 +1894,11 @@ int SCH_EDITOR_CONTROL::CreateNetChainBetweenPins( const TOOL_EVENT& aEvent )
         return 0;
     }
 
+    // GetParentSymbol() can return nullptr; guard before dereferencing it in the format
+    // strings below.
+    if( !pinA->GetParentSymbol() || !pinB->GetParentSymbol() )
+        return 0;
+
     // Build default suggestion name
     wxString suggestion = wxString::Format( wxS( "%s_%s" ), pinA->GetParentSymbol()->GetRef( &editFrame->GetCurrentSheet() ), pinB->GetParentSymbol()->GetRef( &editFrame->GetCurrentSheet() ) );
 
@@ -2820,6 +2832,12 @@ int SCH_EDITOR_CONTROL::Paste( const TOOL_EVENT& aEvent )
                                              sheet->GetFileName() );
                 DisplayError( m_frame, msg );
                 loadedItems.pop_back();
+
+                // The sheet is dropped from loadedItems, so it won't be transferred to the
+                // real screen.  tempScreen->Clear( false ) below frees nothing, so remove the
+                // sheet from the temp screen and delete it here or it would leak.
+                tempScreen->Remove( sheet );
+                delete sheet;
             }
         }
     }
@@ -3346,8 +3364,50 @@ int SCH_EDITOR_CONTROL::Paste( const TOOL_EVENT& aEvent )
             selection.SetReferencePoint( item->GetPosition() );
         }
 
+        bool      isDuplicate = aEvent.IsAction( &ACTIONS::duplicate );
+        wxString  duplicateSignature;
+        EDA_ITEM* duplicateRefItem = nullptr;
+        VECTOR2I  duplicateRefItemStart;
+
+        if( isDuplicate )
+        {
+            // Build a signature that identifies the kind of item(s) being duplicated, so the
+            // remembered placement offset is only reused for the same kind of item.
+            for( EDA_ITEM* item : selection )
+            {
+                duplicateSignature += wxString::Format( wxT( "%d:" ), item->Type() );
+
+                if( SCH_SYMBOL* sym = dynamic_cast<SCH_SYMBOL*>( item ) )
+                    duplicateSignature += sym->GetLibId().GetUniStringLibId() + wxT( ";" );
+            }
+
+            duplicateRefItem = selection.Front();
+
+            if( duplicateRefItem )
+                duplicateRefItemStart = duplicateRefItem->GetPosition();
+
+            // If a duplicate of this same kind of item was already placed, warp the cursor to
+            // the suggested next position by re-applying the previous placement offset.
+            if( m_duplicateOffsetValid && duplicateSignature == m_duplicateOffsetSignature )
+            {
+                VECTOR2I target = selection.GetReferencePoint() + m_duplicateOffset;
+                getViewControls()->SetCursorPosition( target, false );
+                getViewControls()->WarpMouseCursor( target, true );
+            }
+        }
+
         if( m_toolMgr->RunSynchronousAction( SCH_ACTIONS::move, &commit ) )
         {
+            // The move has finished, so the placed position is final.  Capture the offset now,
+            // before Push() runs connectivity updates that could merge/delete the item (e.g. an
+            // overlapping wire), which would leave duplicateRefItem dangling.
+            if( isDuplicate && duplicateRefItem )
+            {
+                m_duplicateOffset = duplicateRefItem->GetPosition() - duplicateRefItemStart;
+                m_duplicateOffsetSignature = duplicateSignature;
+                m_duplicateOffsetValid = true;
+            }
+
             // Pushing the commit will update the connectivity.
             commit.Push( _( "Paste" ) );
 
@@ -3364,6 +3424,9 @@ int SCH_EDITOR_CONTROL::Paste( const TOOL_EVENT& aEvent )
         else
         {
             commit.Revert();
+
+            if( isDuplicate )
+                m_duplicateOffsetValid = false;
         }
 
         getView()->ClearPreview();
@@ -3490,6 +3553,122 @@ int SCH_EDITOR_CONTROL::IncrementAnnotations( const TOOL_EVENT& aEvent )
         if( !commit.Empty() )
             commit.Push( _( "Increment Annotations" ) );
     }
+
+    return 0;
+}
+
+
+/**
+ * Small modal dialog for the "Renumber Selection & Update PCB" action.  The user enters a single
+ * starting number; every reference prefix in the selection is then numbered upward from it -- so
+ * starting at 201 yields R201, R202, ..., C201, C202, ..., Y201, ...  This lets a sub-circuit be
+ * grouped into its own designator band (e.g. ethernet = 2xx / 2xxx, flash = 3xx / 31xx).
+ */
+class DIALOG_RENUMBER_SELECTION : public DIALOG_SHIM
+{
+public:
+    DIALOG_RENUMBER_SELECTION( wxWindow* aParent, int aSymbolCount ) :
+            DIALOG_SHIM( aParent, wxID_ANY, _( "Renumber Selection & Update PCB" ) )
+    {
+        wxBoxSizer* mainSizer = new wxBoxSizer( wxVERTICAL );
+
+        wxString msg = wxString::Format( _( "Renumber the %d selected symbol(s)." ), aSymbolCount );
+        mainSizer->Add( new wxStaticText( this, wxID_ANY, msg ), 0, wxALL, 10 );
+
+        wxBoxSizer* startRow = new wxBoxSizer( wxHORIZONTAL );
+        startRow->Add( new wxStaticText( this, wxID_ANY, _( "Start numbering at:" ) ), 0,
+                       wxALIGN_CENTER_VERTICAL | wxRIGHT, 8 );
+
+        m_startNumber = new wxSpinCtrl( this, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                        wxDefaultSize, wxSP_ARROW_KEYS, 1, 1000000, 201 );
+        startRow->Add( m_startNumber, 0, wxALIGN_CENTER_VERTICAL );
+        mainSizer->Add( startRow, 0, wxLEFT | wxRIGHT, 10 );
+
+        wxStaticText* help = new wxStaticText( this, wxID_ANY,
+                _( "Each reference type is numbered upward from this value (e.g. 201 gives\n"
+                   "R201, C201, Y201, ...; 2001 gives the 2xxx band), so a sub-circuit can be\n"
+                   "grouped into its own designator band.  Numbers already in use elsewhere\n"
+                   "in the design are skipped." ) );
+        mainSizer->Add( help, 0, wxALL, 10 );
+
+        wxStdDialogButtonSizer* buttonSizer = new wxStdDialogButtonSizer();
+        buttonSizer->AddButton( new wxButton( this, wxID_OK ) );
+        buttonSizer->AddButton( new wxButton( this, wxID_CANCEL ) );
+        buttonSizer->Realize();
+        mainSizer->Add( buttonSizer, 0, wxEXPAND | wxALL, 5 );
+
+        SetSizerAndFit( mainSizer );
+        SetupStandardButtons();
+    }
+
+    ///< Returns the first designator number to assign (e.g. 201 -> R201, C201, Y201, ...).
+    int GetStartNumber() const { return m_startNumber->GetValue(); }
+
+private:
+    wxSpinCtrl* m_startNumber;
+};
+
+
+int SCH_EDITOR_CONTROL::RenumberSelectionToPCB( const TOOL_EVENT& aEvent )
+{
+    SCH_SELECTION_TOOL* selTool = m_toolMgr->GetTool<SCH_SELECTION_TOOL>();
+
+    if( !selTool )
+        return 0;
+
+    const SCH_SELECTION& selection = selTool->GetSelection();
+
+    // Count the non-power symbols that will actually be renumbered, so we can give the user
+    // an accurate prompt and bail out early if there's nothing to do.
+    int symbolCount = 0;
+
+    for( EDA_ITEM* item : selection )
+    {
+        if( SCH_SYMBOL* symbol = dynamic_cast<SCH_SYMBOL*>( item ) )
+        {
+            if( !symbol->GetLibSymbolRef() || !symbol->GetLibSymbolRef()->IsPower() )
+                symbolCount++;
+        }
+    }
+
+    if( symbolCount == 0 )
+        return 0;
+
+    // Ask for the band's starting number.
+    DIALOG_RENUMBER_SELECTION dlg( m_frame, symbolCount );
+
+    if( dlg.ShowModal() != wxID_OK )
+        return 0;
+
+    // KiCad's annotator treats its start argument as "first free number after N", so we
+    // subtract one to make the user's value the first designator actually assigned (subject to
+    // skipping numbers already in use elsewhere in the design).
+    int startNumber = dlg.GetStartNumber() - 1;
+
+    {
+        SCH_COMMIT commit( m_toolMgr );
+
+        // Annotate only the selection, numbering each reference prefix upward from startNumber
+        // (INCREMENTAL_BY_REF), ordered left-to-right by X position.  Reset existing annotation
+        // so already-numbered parts are renumbered into the band, but don't regroup multi-unit
+        // symbols.  Power symbols are excluded by the filter.
+        m_frame->AnnotateSymbols( &commit, ANNOTATE_SELECTION, SORT_BY_X_POSITION,
+                                  INCREMENTAL_BY_REF, /* aRecursive */ false,
+                                  startNumber, /* aResetAnnotation */ true,
+                                  /* aRegroupUnits */ false, /* aRepairTimestamps */ true,
+                                  NULL_REPORTER::GetInstance(), SYMBOL_FILTER_NON_POWER );
+
+        if( commit.Empty() )
+            return 0;
+
+        commit.Push( _( "Renumber Selection" ) );
+    }
+
+    // Forward-annotate so the new reference designators are applied to the matching footprints
+    // on the board.  Symbols are linked to footprints by UUID, so renamed parts update in
+    // place; selected symbols with no footprint on the board are simply left untouched.  This
+    // opens the standard "Update PCB from Schematic" dialog where the user confirms the push.
+    m_frame->OnUpdatePCB();
 
     return 0;
 }
@@ -4095,6 +4274,7 @@ void SCH_EDITOR_CONTROL::setTransitions()
     Go( &SCH_EDITOR_CONTROL::ImportNonKicadSchematic, SCH_ACTIONS::importNonKicadSchematic.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::Annotate,                SCH_ACTIONS::annotate.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::IncrementAnnotations,    SCH_ACTIONS::incrementAnnotations.MakeEvent() );
+    Go( &SCH_EDITOR_CONTROL::RenumberSelectionToPCB,  SCH_ACTIONS::renumberSelectionToPCB.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::EditSymbolFields,        SCH_ACTIONS::editSymbolFields.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::EditSymbolLibraryLinks,  SCH_ACTIONS::editSymbolLibraryLinks.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::ShowPcbNew,              SCH_ACTIONS::showPcbNew.MakeEvent() );

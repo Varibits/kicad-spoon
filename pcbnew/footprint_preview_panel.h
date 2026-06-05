@@ -31,6 +31,7 @@
 #include <gal/gal_display_options.h>
 #include <lib_id.h>
 #include <kiway_player.h>
+#include <math/box2.h>
 #include <optional>
 
 #include <widgets/footprint_preview_widget.h>
@@ -63,6 +64,8 @@ public:
     bool DisplayFootprint( const LIB_ID& aFPID ) override;
     void DisplayFootprints( std::shared_ptr<FOOTPRINT> aFootprintA,
                             std::shared_ptr<FOOTPRINT> aFootprintB ) override;
+
+    void SetFixedScaleMM( double aMM ) override;
 
     const KIGFX::COLOR4D& GetBackgroundColor() const override;
     const KIGFX::COLOR4D& GetForegroundColor() const override;
@@ -97,6 +100,9 @@ private:
 
     void fitToCurrentFootprint();
 
+    ///< Apply the fixed display scale (m_fixedScaleMM) centered on aBBox.
+    void applyFixedScale( const BOX2I& aBBox );
+
     void onSize( wxSizeEvent& aEvent );
 
 private:
@@ -109,6 +115,10 @@ private:
 
     // Set when a footprint is loaded but the panel hasn't been fitted at its final size yet.
     bool                                        m_pendingFit = false;
+
+    // Fixed display scale in mm (one grid cell = this many mm).  0 = fit each footprint to the
+    // view (the default).  When > 0, every footprint is drawn at the same scale for comparison.
+    double                                      m_fixedScaleMM = 0.0;
 };
 
 #endif

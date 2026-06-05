@@ -272,6 +272,21 @@ public:
     bool m_CompactSave;
 
     /**
+     * Preserve the file-format version when saving.
+     *
+     * When set to true, saving a .kicad_sch / .kicad_pcb that was loaded from an existing file
+     * writes back the file-format version it was loaded with instead of bumping it to the version
+     * of the running build.  This keeps files openable by the (older) version that created them.
+     * Only safe when the running build has not actually changed the on-disk format.  Brand-new
+     * files (with no loaded version) are still written at the current version.
+     *
+     * Setting name: "PreserveFileVersionOnSave"
+     * Valid values: 0 or 1
+     * Default value: 0
+     */
+    bool m_PreserveFileVersionOnSave;
+
+    /**
      * Enable drawing the triangulation outlines with a visible color.
      *
      * @note This only affects the OpenGL GAL.

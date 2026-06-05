@@ -21,19 +21,44 @@
 #include <widgets/footprint_preview_widget.h>
 #include <lib_id.h>
 #include <class_draw_panel_gal.h>
+#include <wx/choice.h>
 #include <wx/stattext.h>
 #include <wx/sizer.h>
 #include <kiway.h>
 
 
-FOOTPRINT_PREVIEW_WIDGET::FOOTPRINT_PREVIEW_WIDGET( wxWindow* aParent, KIWAY& aKiway ) :
+// Scale-selector entries: label shown to the user, paired with the grid spacing (mm) it locks
+// the preview to.  0.0 means "Default" (fit each footprint to the view).
+static const std::vector<std::pair<wxString, double>>& scaleChoices()
+{
+    static const std::vector<std::pair<wxString, double>> choices = {
+        { _( "Default" ),  0.0  },
+        { _( "0.25 mm" ),  0.25 },
+        { _( "0.5 mm" ),   0.5  },
+        { _( "1 mm" ),     1.0  },
+        { _( "1.5 mm" ),   1.5  },
+        { _( "2 mm" ),     2.0  },
+        { _( "2.5 mm" ),   2.5  },
+        { _( "3 mm" ),     3.0  },
+        { _( "4 mm" ),     4.0  },
+        { _( "5 mm" ),     5.0  },
+        { _( "7.5 mm" ),   7.5  },
+        { _( "10 mm" ),    10.0 },
+    };
+    return choices;
+}
+
+
+FOOTPRINT_PREVIEW_WIDGET::FOOTPRINT_PREVIEW_WIDGET( wxWindow* aParent, KIWAY& aKiway,
+                                                    bool aShowScaleControl ) :
         wxPanel( aParent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
                  wxFULL_REPAINT_ON_RESIZE | wxTAB_TRAVERSAL ),
         m_prev_panel( nullptr ),
         m_status( nullptr ),
         m_statusPanel( nullptr ),
         m_statusSizer( nullptr ),
-        m_outerSizer( nullptr )
+        m_outerSizer( nullptr ),
+        m_scaleChoice( nullptr )
 {
     m_prev_panel = FOOTPRINT_PREVIEW_PANEL_BASE::Create( this, aKiway );
 
@@ -61,10 +86,46 @@ FOOTPRINT_PREVIEW_WIDGET::FOOTPRINT_PREVIEW_WIDGET( wxWindow* aParent, KIWAY& aK
 
     m_outerSizer->Add( m_statusPanel, 1, wxALL | wxEXPAND, 0 );
 
+    if( aShowScaleControl && m_prev_panel )
+    {
+        // A thin bar pinned to the bottom-right of the preview holding the scale selector.
+        wxBoxSizer* scaleSizer = new wxBoxSizer( wxHORIZONTAL );
+        wxStaticText* label = new wxStaticText( this, wxID_ANY, _( "Scale:" ) );
+
+        m_scaleChoice = new wxChoice( this, wxID_ANY );
+
+        for( const auto& [text, mm] : scaleChoices() )
+            m_scaleChoice->Append( text );
+
+        m_scaleChoice->SetSelection( 0 );   // Default (fit to view)
+        m_scaleChoice->SetToolTip( _( "Lock the preview to a fixed scale so footprint sizes can "
+                                      "be compared. Each grid square is the chosen size." ) );
+
+        scaleSizer->AddStretchSpacer();     // right-align the control
+        scaleSizer->Add( label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4 );
+        scaleSizer->Add( m_scaleChoice, 0, wxALIGN_CENTER_VERTICAL );
+
+        m_outerSizer->Add( scaleSizer, 0, wxEXPAND | wxALL, 2 );
+
+        m_scaleChoice->Bind( wxEVT_CHOICE, &FOOTPRINT_PREVIEW_WIDGET::onScaleChoice, this );
+    }
+
     SetSizer( m_outerSizer );
     Layout();
 
     SetStatusText( wxEmptyString );
+}
+
+
+void FOOTPRINT_PREVIEW_WIDGET::onScaleChoice( wxCommandEvent& aEvent )
+{
+    if( !m_prev_panel || !m_scaleChoice )
+        return;
+
+    int sel = m_scaleChoice->GetSelection();
+
+    if( sel >= 0 && sel < (int) scaleChoices().size() )
+        m_prev_panel->SetFixedScaleMM( scaleChoices()[sel].second );
 }
 
 

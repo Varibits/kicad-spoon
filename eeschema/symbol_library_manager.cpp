@@ -563,7 +563,10 @@ bool SYMBOL_LIBRARY_MANAGER::RevertAll()
             if( !buffer->IsModified() )
                 continue;
 
-            RevertSymbol( lib.first, buffer->GetOriginal().GetName() );
+            // RevertSymbol's signature is ( symbolName, libraryName ).  The arguments were
+            // previously swapped, so the internal m_libs.find( aLibrary ) was keyed by the
+            // symbol name, found nothing, and "Revert All" silently reverted nothing.
+            RevertSymbol( buffer->GetOriginal().GetName(), lib.first );
         }
     }
 
@@ -1079,12 +1082,18 @@ bool LIB_BUFFER::SaveBuffer( SYMBOL_BUFFER& aSymbolBuf, const wxString& aFileNam
                 return false;
             }
 
-            auto        originalParent = std::make_unique<LIB_SYMBOL>( *bufferedParent.get() );
-            LIB_SYMBOL& parentRef = *originalParent;
-            aSymbolBuf.SetOriginal( std::move( originalParent ) );
+            // Parent the stored "original" to the stable, buffer-owned parent symbol.
+            //
+            // The previous code created a temporary parent copy, stored it via
+            // SetOriginal(), kept a reference to it, then immediately called SetOriginal()
+            // again with the new symbol -- which freed that temporary parent.  The new
+            // symbol's parent weak_ptr was left dangling (use-after-free on a later
+            // GetParent().lock()).  Mirror the else-branch below and parent to the buffer.
+            auto originalBufferedParent = GetBuffer( bufferedParent->GetName() );
+            wxCHECK( originalBufferedParent, false );
 
             auto newSymbol = std::make_unique<LIB_SYMBOL>( libSymbol );
-            newSymbol->SetParent( &parentRef );
+            newSymbol->SetParent( &originalBufferedParent->GetSymbol() );
             aSymbolBuf.SetOriginal( std::move( newSymbol ) );
         }
         else
@@ -1154,7 +1163,12 @@ bool LIB_BUFFER::SaveBuffer( SYMBOL_BUFFER& aSymbolBuf, const wxString& aFileNam
 
             wxCHECK2( symbol, continue );
 
-            LIB_SYMBOL* derivedSymbol = new LIB_SYMBOL( symbol->GetSymbol() );
+            // Held in a unique_ptr so it is freed on every path.  SaveSymbol() takes
+            // ownership of the *copy* passed to it, not of derivedSymbol itself; the raw
+            // pointer used previously was never deleted (leaked on both the normal and the
+            // IO_ERROR early-return paths).
+            std::unique_ptr<LIB_SYMBOL> derivedSymbol =
+                    std::make_unique<LIB_SYMBOL>( symbol->GetSymbol() );
             derivedSymbol->SetParent( parentSymbol );
 
             try
@@ -1260,8 +1274,14 @@ size_t LIB_BUFFER::GetDerivedSymbolNames( const wxString& aSymbolName, wxArraySt
                 }
             };
 
-    // Start the recursion at the top
-    std::shared_ptr<LIB_SYMBOL> symbol = GetSymbol( aSymbolName )->SharedPtr();
+    // Start the recursion at the top.  GetSymbol() returns nullptr for a name that isn't
+    // buffered (e.g. a stale or renamed symbol); guard against dereferencing it.
+    LIB_SYMBOL* rootSymbol = GetSymbol( aSymbolName );
+
+    if( !rootSymbol )
+        return 0;
+
+    std::shared_ptr<LIB_SYMBOL> symbol = rootSymbol->SharedPtr();
     getDerived( symbol );
 
     return aList.GetCount();

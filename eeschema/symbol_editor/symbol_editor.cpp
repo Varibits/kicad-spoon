@@ -544,6 +544,12 @@ static std::pair<bool, bool> CheckSavingIntoOwnInheritance( LIB_SYMBOL_LIBRARY_M
 
     {
         LIB_SYMBOL* targetSymbol = aLibMgr.GetSymbol( aNewSymbolName, aNewLibraryName );
+
+        // SymbolNameInUse() above usually implies the symbol is buffered, but GetSymbol() can
+        // still fail (e.g. a load error).  Don't dereference a null target.
+        if( !targetSymbol )
+            return { inAncestry, false };
+
         const std::vector<std::shared_ptr<LIB_SYMBOL>> parentChainFromTarget = GetParentChain( *targetSymbol, true );
         const wxString                                 oldSymbolName = aSymbol.GetName();
 

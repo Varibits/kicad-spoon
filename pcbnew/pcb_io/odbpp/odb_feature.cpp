@@ -217,8 +217,10 @@ void FEATURES_MANAGER::AddShape( const PCB_SHAPE& aShape, PCB_LAYER_ID aLayer )
     {
         const std::vector<VECTOR2I>& points = aShape.GetBezierPoints();
 
-        for( size_t i = 0; i < points.size() - 1; i++ )
-            AddFeatureLine( points[i], points[i + 1], stroke_width );
+        // Loop from 1: points.size() - 1 would underflow (size_t) to SIZE_MAX on an empty
+        // (un-rebuilt) bezier cache, walking off the end of the vector.
+        for( size_t i = 1; i < points.size(); i++ )
+            AddFeatureLine( points[i - 1], points[i], stroke_width );
 
         break;
     }
@@ -293,6 +295,11 @@ void FEATURES_MANAGER::AddShape( const PCB_SHAPE& aShape, PCB_LAYER_ID aLayer )
 void FEATURES_MANAGER::AddFeatureSurface( const SHAPE_POLY_SET::POLYGON& aPolygon,
                                           FILL_T aFillType /*= FILL_T::FILLED_SHAPE */ )
 {
+    // A surface needs a real (>= 3 point) outline; skip degenerate polygons rather than create
+    // an ODB_SURFACE with no data.
+    if( aPolygon.empty() || aPolygon[0].PointCount() < 3 )
+        return;
+
     AddFeature<ODB_SURFACE>( aPolygon, aFillType );
 }
 
@@ -1068,6 +1075,9 @@ void ODB_PAD::WriteRecordContent( std::ostream& ost )
 ODB_SURFACE::ODB_SURFACE( uint32_t aIndex, const SHAPE_POLY_SET::POLYGON& aPolygon,
                           FILL_T aFillType /*= FILL_T::FILLED_SHAPE*/ ) : ODB_FEATURE( aIndex )
 {
+    // Never "delete this" here: the object is owned by a unique_ptr created in AddFeature(), so
+    // self-destructing would leave that unique_ptr dangling (double-free / use-after-free).
+    // AddFeatureSurface() guards against degenerate polygons before constructing us.
     if( !aPolygon.empty() && aPolygon[0].PointCount() >= 3 )
     {
         m_surfaces = std::make_unique<ODB_SURFACE_DATA>( aPolygon );
@@ -1076,15 +1086,14 @@ ODB_SURFACE::ODB_SURFACE( uint32_t aIndex, const SHAPE_POLY_SET::POLYGON& aPolyg
             m_surfaces->AddPolygonHoles( aPolygon );
         }
     }
-    else
-    {
-        delete this;
-    }
 }
 
 
 void ODB_SURFACE::WriteRecordContent( std::ostream& ost )
 {
+    if( !m_surfaces )
+        return;
+
     ost << "P 0";
     WriteAttributes( ost );
     ost << std::endl;

@@ -144,7 +144,10 @@ PANEL_FOOTPRINT_CHOOSER::PANEL_FOOTPRINT_CHOOSER( PCB_BASE_FRAME* aFrame, wxTopL
     m_RightPanel = new wxPanel( m_hsplitter );
     m_RightPanelSizer = new wxBoxSizer( wxVERTICAL );
 
-    m_preview_ctrl = new FOOTPRINT_PREVIEW_WIDGET( m_RightPanel, m_frame->Kiway() );
+    // Show the fixed-scale selector (bottom-right of the preview) so footprint sizes can be
+    // compared at a constant scale across different selections.
+    m_preview_ctrl = new FOOTPRINT_PREVIEW_WIDGET( m_RightPanel, m_frame->Kiway(),
+                                                   /* aShowScaleControl */ true );
     m_preview_ctrl->SetUserUnits( m_frame->GetUserUnits() );
     m_RightPanelSizer->Add( m_preview_ctrl, 1, wxEXPAND, 5 );
 

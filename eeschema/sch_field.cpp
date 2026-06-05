@@ -241,6 +241,10 @@ SCH_FIELD& SCH_FIELD::operator=( const SCH_FIELD& aField )
     m_showName = aField.m_showName;
     m_allowAutoPlace = aField.m_allowAutoPlace;
     m_isGeneratedField = aField.m_isGeneratedField;
+    // Keep in sync with the copy constructor: these were previously omitted here, so
+    // assignment (as opposed to copy-construction) silently dropped them.
+    m_autoAdded = aField.m_autoAdded;
+    m_showInChooser = aField.m_showInChooser;
     m_lastResolvedColor = aField.m_lastResolvedColor;
 
     m_renderCache.reset();

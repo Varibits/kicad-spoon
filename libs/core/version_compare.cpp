@@ -31,9 +31,21 @@ const std::vector<int> parseVersionString( const std::string& versionString )
         versionComponents.emplace_back( 0 );
 
         // On error, the last element will be 0
-        auto result = std::from_chars( &( *it ), end_char, versionComponents.back() );
+        const char* before = &( *it );
+        auto        result = std::from_chars( before, end_char, versionComponents.back() );
 
-        it += std::distance( &( *it ), result.ptr ); // Update the iterator
+        if( result.ptr == before )
+        {
+            // from_chars consumed no characters (a non-digit where a number was expected).
+            // Drop the placeholder and skip the offending character so the loop always makes
+            // progress -- otherwise it would spin forever, growing versionComponents until the
+            // process runs out of memory.
+            versionComponents.pop_back();
+            ++it;
+            continue;
+        }
+
+        it += std::distance( before, result.ptr ); // Update the iterator
         if( it != end && *it == '.' )
         {
             ++it; // Skip the dot separator

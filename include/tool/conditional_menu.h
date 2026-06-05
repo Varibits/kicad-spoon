@@ -168,6 +168,8 @@ private:
 
         ENTRY( const ENTRY& aEntry );
 
+        ENTRY& operator=( const ENTRY& aEntry );
+
         ~ENTRY();
 
         ///< Possible entry types.

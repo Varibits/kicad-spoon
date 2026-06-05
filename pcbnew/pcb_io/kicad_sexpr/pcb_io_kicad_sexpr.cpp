@@ -65,6 +65,7 @@
 #include <reporter.h>
 #include <string_utils.h>
 #include <trace_helpers.h>
+#include <advanced_config.h>
 #include <wildcards_and_files_ext.h>
 #include <zone.h>
 
@@ -336,8 +337,19 @@ void PCB_IO_KICAD_SEXPR::FormatBoardToFormatter( OUTPUTFORMATTER* aOut, BOARD* a
 
     m_out = aOut;
 
+    int fileVersion = SEXPR_BOARD_FILE_VERSION;
+
+    // Advanced setting: keep the board at the version it was loaded with, so the (older) KiCad
+    // that created it can still open it.  Only applies to boards actually loaded from disk; a new
+    // board has VersionAtLoad == 0 and is written at the current version.
+    if( ADVANCED_CFG::GetCfg().m_PreserveFileVersionOnSave && m_board
+            && m_board->GetFileFormatVersionAtLoad() > 0 )
+    {
+        fileVersion = m_board->GetFileFormatVersionAtLoad();
+    }
+
     m_out->Print( "(kicad_pcb (version %d) (generator \"pcbnew\") (generator_version %s)",
-                  SEXPR_BOARD_FILE_VERSION,
+                  fileVersion,
                   m_out->Quotew( GetMajorMinorVersion() ).c_str() );
 
     Format( aBoard );

@@ -215,7 +215,9 @@ FABMASTER::section_type FABMASTER::detectType( size_t aOffset )
     if( row.size() < 3 )
         return UNKNOWN_EXTRACT;
 
-    if( row[0].back() != 'A' )
+    // row[0] can be the empty string (e.g. a line that starts with the '!' delimiter), and
+    // std::string::back() on an empty string is undefined behavior.
+    if( row[0].empty() || row[0].back() != 'A' )
         return UNKNOWN_EXTRACT;
 
     std::string row1 = row[1];

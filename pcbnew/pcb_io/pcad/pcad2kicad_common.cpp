@@ -412,8 +412,10 @@ void SetFontProperty( XNODE* aNode, TTEXTVALUE* aTextValue, const wxString& aDef
         aNode = FindNode( aNode, wxT( "font" ) );
         fontType = FindNodeGetContent( aNode, wxT( "fontType" ) );
 
-        if( ( aTextValue->isTrueType && !fontType.IsSameAs( wxT( "TrueType" ), false ) ) ||
-            ( !aTextValue->isTrueType && !fontType.IsSameAs( wxT( "Stroke" ), false ) ) )
+        // aNode is null when the text style has no <font> child; guard before GetNext().
+        if( aNode
+            && ( ( aTextValue->isTrueType && !fontType.IsSameAs( wxT( "TrueType" ), false ) )
+                 || ( !aTextValue->isTrueType && !fontType.IsSameAs( wxT( "Stroke" ), false ) ) ) )
             aNode = aNode->GetNext();
 
         if( aNode )
@@ -555,6 +557,9 @@ void SetTextSizeFromTrueTypeFontHeight( EDA_TEXT* aText, int aTextHeight )
 
 XNODE* FindNode( XNODE* aChild, const wxString& aTag )
 {
+    if( !aChild )
+        return nullptr;
+
     aChild = aChild->GetChildren();
 
     while( aChild )

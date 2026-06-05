@@ -1107,8 +1107,10 @@ void SCH_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
         {
             importFormat = std::stoi( formatStr );
         }
-        catch( std::invalid_argument& )
+        catch( const std::exception& )
         {
+            // std::stoi throws std::out_of_range as well as std::invalid_argument; catch both
+            // so a malformed mail payload can't propagate an uncaught exception.
             wxFAIL;
             importFormat = -1;
         }

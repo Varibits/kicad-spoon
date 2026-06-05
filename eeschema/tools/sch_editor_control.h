@@ -137,6 +137,8 @@ public:
     int ShowCvpcb( const TOOL_EVENT& aEvent );
     int Annotate( const TOOL_EVENT& aEvent );
     int IncrementAnnotations( const TOOL_EVENT& aEvent );
+    ///< Renumber the selected symbols from a chosen start number, then forward-annotate to PCB.
+    int RenumberSelectionToPCB( const TOOL_EVENT& aEvent );
     int EditSymbolFields( const TOOL_EVENT& aEvent );
     int EditSymbolLibraryLinks( const TOOL_EVENT& aEvent );
     int ShowPcbNew( const TOOL_EVENT& aEvent );
@@ -277,6 +279,15 @@ private:
     std::map<KIID_PATH, SCH_SYMBOL_INSTANCE> m_clipboardSymbolInstances;
 
     std::set<SCH_SYMBOL*>                    m_pastedSymbols;
+
+    // Duplicate placement offset: when the same kind of item is duplicated repeatedly,
+    // remember the displacement applied to the previous placement so the next duplicate
+    // can warp the cursor to the suggested position.  Reset when a different kind of item
+    // is duplicated.
+    bool        m_duplicateOffsetValid = false;
+    VECTOR2I    m_duplicateOffset;
+    wxString    m_duplicateOffsetSignature;
+
     // Net name captured by "Link from" on a label, used by "Link to" on a pin.  The label type
     // is remembered too, so "Link to" recreates a label of the same scope (local/global/hier)
     // and the connection is actually made.

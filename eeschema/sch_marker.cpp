@@ -145,6 +145,13 @@ SCH_MARKER* SCH_MARKER::DeserializeFromString( const SCH_SHEET_LIST& aSheetList,
                                                const wxString& data )
 {
     wxArrayString props = wxSplit( data, '|' );
+
+    // The block below reads props[0..4] by fixed index.  A truncated/corrupt stored
+    // exclusion (or clipboard data) could have fewer fields, so bail out rather than index
+    // past the end of the array.  (The later props[5..7] accesses are guarded by size == 8.)
+    if( props.size() < 5 )
+        return nullptr;
+
     VECTOR2I      markerPos( (int) strtol( props[1].c_str(), nullptr, 10 ),
                              (int) strtol( props[2].c_str(), nullptr, 10 ) );
 
@@ -165,6 +172,10 @@ SCH_MARKER* SCH_MARKER::DeserializeFromString( const SCH_SHEET_LIST& aSheetList,
         {
             KIID      uuid = niluuid;
             SCH_ITEM* parent = aSheetList.ResolveItem( KIID( props[3] ) );
+
+            // ResolveItem() returns nullptr if the parent KIID no longer exists in the design.
+            if( !parent )
+                return nullptr;
 
             // Check fields and pins for a match
             parent->RunOnChildren(

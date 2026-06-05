@@ -346,6 +346,14 @@ bool SCH_TABLE::HitTest( const SHAPE_LINE_CHAIN& aPoly, bool aContained ) const
 void SCH_TABLE::DrawBorders( const std::function<void( const VECTOR2I& aPt1, const VECTOR2I& aPt2,
                                                        const STROKE_PARAMS& aStroke )>& aCallback ) const
 {
+    // GetCell() returns nullptr for an out-of-range index.  Bail out on a degenerate table
+    // (no rows/columns or an inconsistent cell count) rather than dereferencing null below.
+    if( GetRowCount() == 0 || GetColCount() == 0 || !GetCell( 0, 0 )
+            || !GetCell( GetRowCount() - 1, GetColCount() - 1 ) )
+    {
+        return;
+    }
+
     EDA_ANGLE drawAngle = GetCell( 0, 0 )->GetTextAngle();
 
     std::vector<VECTOR2I> topLeft = GetCell( 0, 0 )->GetCornersInSequence( drawAngle );

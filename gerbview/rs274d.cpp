@@ -134,8 +134,14 @@ void fillFlashedGBRITEM(  GERBER_DRAW_ITEM* aGbrItem,
     case APT_MACRO:
         aGbrItem->m_ShapeType = GBR_SPOT_MACRO;
 
-        // Cache the bounding box for aperture macros
-        aGbrItem->GetDcodeDescr()->GetMacro()->GetApertureMacroShape( aGbrItem, aPos );
+        // Cache the bounding box for aperture macros.  The descriptor (invalid/missing D-code)
+        // or its macro can be null for a malformed file, so guard before dereferencing.
+        if( D_CODE* dcode = aGbrItem->GetDcodeDescr() )
+        {
+            if( APERTURE_MACRO* macro = dcode->GetMacro() )
+                macro->GetApertureMacroShape( aGbrItem, aPos );
+        }
+
         break;
     }
 }

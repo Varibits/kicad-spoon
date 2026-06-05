@@ -75,6 +75,7 @@ static const wxChar ShowRouterDebugGraphics[] = wxT( "ShowRouterDebugGraphics" )
 static const wxChar EnableRouterDump[] = wxT( "EnableRouterDump" );
 static const wxChar HyperZoom[] = wxT( "HyperZoom" );
 static const wxChar CompactFileSave[] = wxT( "CompactSave" );
+static const wxChar PreserveFileVersionOnSave[] = wxT( "PreserveFileVersionOnSave" );
 static const wxChar DrawArcAccuracy[] = wxT( "DrawArcAccuracy" );
 static const wxChar DrawArcCenterStartEndMaxAngle[] = wxT( "DrawArcCenterStartEndMaxAngle" );
 static const wxChar MaxTangentTrackAngleDeviation[] = wxT( "MaxTangentTrackAngleDeviation" );
@@ -279,6 +280,8 @@ ADVANCED_CFG::ADVANCED_CFG()
     m_ShowEventCounters = false;
     m_AllowManualCanvasScale = false;
     m_CompactSave = false;
+
+    m_PreserveFileVersionOnSave = false;
     m_UpdateUIEventInterval = 50;
     m_EnablePcbDesignBlocks = true;
     m_EnableGenerators = false;
@@ -454,6 +457,11 @@ void ADVANCED_CFG::loadSettings( wxConfigBase& aCfg )
 
     m_entries.push_back(
             std::make_unique<PARAM_CFG_BOOL>( true, AC_KEYS::CompactFileSave, &m_CompactSave, m_CompactSave ) );
+
+    m_entries.push_back(
+            std::make_unique<PARAM_CFG_BOOL>( true, AC_KEYS::PreserveFileVersionOnSave,
+                                              &m_PreserveFileVersionOnSave,
+                                              m_PreserveFileVersionOnSave ) );
 
     m_entries.push_back( std::make_unique<PARAM_CFG_DOUBLE>( true, AC_KEYS::DrawArcAccuracy, &m_DrawArcAccuracy,
                                                              m_DrawArcAccuracy, 0.0, 100000.0 ) );

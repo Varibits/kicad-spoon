@@ -2278,6 +2278,13 @@ int SCH_EDIT_TOOL::DoDelete( const TOOL_EVENT& aEvent )
             {
                 commit.Modify( sheet, m_frame->GetScreen() );
                 sheet->RemovePin( pin );
+
+                // RemovePin() only detaches the pin from the sheet (it doesn't own it after
+                // erase), and sheet pins aren't view items, so free the orphan here to avoid a
+                // leak.  Undo is unaffected: commit.Modify() above stored a deep-copied sheet
+                // (with its own pin objects), and the selection was already cleared at the top
+                // of DoDelete, so nothing else references this pin.
+                delete pin;
             }
         }
         else if( sch_item->Type() == SCH_FIELD_T )

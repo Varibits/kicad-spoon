@@ -1761,11 +1761,23 @@ bool FIELDS_EDITOR_GRID_DATA_MODEL::DeleteRows( size_t aPosition, size_t aNumRow
     else
     {
         const auto first = m_rows.begin() + aPosition;
-        std::vector<SCH_REFERENCE> dataMapRefs = first->m_Refs;
+
+        // Collect the refs of *all* rows being deleted (not just the first), and erase each
+        // from the data store using the same composite key the store is populated with
+        // (sheet path + symbol UUID).  The previous code only handled the first row and
+        // keyed by the bare sheet path, so the store entries were never actually removed.
+        std::vector<SCH_REFERENCE> dataMapRefs;
+
+        for( auto row = first; row != first + aNumRows; ++row )
+            dataMapRefs.insert( dataMapRefs.end(), row->m_Refs.begin(), row->m_Refs.end() );
+
         m_rows.erase( first, first + aNumRows );
 
         for( const SCH_REFERENCE& ref : dataMapRefs )
-            m_dataStore.erase( ref.GetSheetPath().Path() );
+        {
+            if( ref.GetSymbol() )
+                m_dataStore.erase( makeDataStoreKey( ref.GetSheetPath(), *ref.GetSymbol() ) );
+        }
     }
 
     if( GetView() )

@@ -578,7 +578,14 @@ void SCH_EDIT_FRAME::SelectNetNavigatorItem( const NET_NAVIGATOR_ITEM_DATA* aSel
             {
                 itemData = dynamic_cast<NET_NAVIGATOR_ITEM_DATA*>( m_netNavigator->GetItemData( itemId ) );
 
-                wxCHECK2( itemData, continue );
+                // A node without item data isn't a match; skip it.  We must still advance
+                // itemId before continuing, otherwise this loop would spin forever (the old
+                // wxCHECK2( itemData, continue ) skipped the advance at the bottom of the body).
+                if( !itemData )
+                {
+                    itemId = m_netNavigator->GetNextSibling( itemId );
+                    continue;
+                }
 
                 if( *itemData == *aSelection )
                 {
@@ -594,9 +601,11 @@ void SCH_EDIT_FRAME::SelectNetNavigatorItem( const NET_NAVIGATOR_ITEM_DATA* aSel
 
                 itemId = m_netNavigator->GetNextSibling( itemId );
             }
-
-            sheetId = m_netNavigator->GetNextSibling( sheetId );
         }
+
+        // Always advance to the next sheet node.  This used to live inside the
+        // ItemHasChildren() branch, so a childless sheet node hung the loop forever.
+        sheetId = m_netNavigator->GetNextSibling( sheetId );
     }
 }
 

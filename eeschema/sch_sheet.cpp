@@ -647,9 +647,15 @@ wxString SCH_SHEET::GetFieldText( const wxString& aFieldName, const SCH_SHEET_PA
         }
         else
         {
+            // aPath must be valid to look up a variant instance, and getInstance() returns
+            // nullptr when the path isn't found.  Guard both before dereferencing, mirroring
+            // the wxCHECK in SetFieldText().
+            wxCHECK( aPath, field->GetText() );
+
             const SCH_SHEET_INSTANCE* instance = getInstance( *aPath );
 
-            if( instance->m_Variants.contains( aVariantName )
+            if( instance
+              && instance->m_Variants.contains( aVariantName )
               && instance->m_Variants.at( aVariantName ).m_Fields.contains( aFieldName ) )
                 return instance->m_Variants.at( aVariantName ).m_Fields.at( aFieldName );
         }
@@ -1627,6 +1633,15 @@ SCH_SHEET& SCH_SHEET::operator=( const SCH_ITEM& aItem )
         m_pos = sheet->m_pos;
         m_size = sheet->m_size;
         m_fields = sheet->m_fields;
+
+        // m_pins owns its SCH_SHEET_PIN pointers (they are deleted in the destructor).  Free
+        // and clear the existing pins/instances before re-populating; otherwise assigning to
+        // an already-populated sheet leaked the old pins and accumulated stale entries.
+        for( SCH_SHEET_PIN* pin : m_pins )
+            delete pin;
+
+        m_pins.clear();
+        m_instances.clear();
 
         for( SCH_SHEET_PIN* pin : sheet->m_pins )
         {

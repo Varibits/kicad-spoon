@@ -185,6 +185,9 @@ void PCB_IO_EASYEDA_PARSER::ParseToBoardItemContainer(
     {
         wxArrayString arr = wxSplit( shape, '~', '\0' );
 
+        if( arr.empty() )
+            continue;
+
         wxString elType = arr[0];
         if( elType == wxS( "LIB" ) )
         {
@@ -206,13 +209,16 @@ void PCB_IO_EASYEDA_PARSER::ParseToBoardItemContainer(
 
             wxArrayString paramParts = wxSplit( paramsRoot[3], '`', '\0' );
 
+            // paramsRoot[4] and [7] are optional fields beyond the size-4 guard above; check
+            // each index before reading it so a shorter (but otherwise valid) LIB header can't
+            // index the array out of bounds.
             EDA_ANGLE orientation;
-            if( !paramsRoot[4].IsEmpty() )
+            if( paramsRoot.size() > 4 && !paramsRoot[4].IsEmpty() )
                 orientation = EDA_ANGLE( Convert( paramsRoot[4] ), DEGREES_T ); // Already applied
 
             int layer = 1;
 
-            if( !paramsRoot[7].IsEmpty() )
+            if( paramsRoot.size() > 7 && !paramsRoot[7].IsEmpty() )
                 layer = Convert( paramsRoot[7] );
 
             std::map<wxString, wxString> innerParamMap;

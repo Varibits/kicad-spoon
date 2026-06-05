@@ -285,7 +285,7 @@ LENGTH_DELAY_STATS LENGTH_DELAY_CALCULATION::CalculateLengthDetails(
     // If this is a contiguous set of items, check if we have an inferred fanout via at either end. Note that this
     // condition only arises as a result of how PNS assembles tuning paths - for DRC / net inspector calculations these
     // fanout vias will be present in the object set and therefore do not need to be inferred
-    if( aOptimisations.InferViaInPad && useHeight )
+    if( aOptimisations.InferViaInPad && useHeight && !aItems.empty() )
     {
         if( doTrace )
             wxLogTrace( wxT( "PNS_TUNE" ), wxT( "CalculateLengthDetails: inferring vias in pads" ) );

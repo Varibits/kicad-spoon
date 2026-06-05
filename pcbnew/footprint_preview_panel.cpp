@@ -149,8 +149,19 @@ void FOOTPRINT_PREVIEW_PANEL::renderFootprint( std::shared_ptr<FOOTPRINT> aFootp
 
 void FOOTPRINT_PREVIEW_PANEL::fitToCurrentFootprint()
 {
+    if( !m_currentFootprint )
+        return;
+
     bool  includeText = m_currentFootprint->TextOnly();
     BOX2I bbox = m_currentFootprint->GetBoundingBox( includeText );
+
+    // When a fixed scale is selected, draw every footprint at the same scale (so sizes can be
+    // compared) instead of fitting it to the view.
+    if( m_fixedScaleMM > 0.0 )
+    {
+        applyFixedScale( bbox );
+        return;
+    }
 
     bbox.Inflate( pcbIUScale.mmToIU( ADVANCED_CFG::GetCfg().m_DRCEpsilon * 100 ) );
 
@@ -161,6 +172,62 @@ void FOOTPRINT_PREVIEW_PANEL::fitToCurrentFootprint()
     GetView()->SetScale( GetView()->GetScale() * 0.7 );
 
     Refresh();
+}
+
+
+void FOOTPRINT_PREVIEW_PANEL::applyFixedScale( const BOX2I& aBBox )
+{
+    KIGFX::VIEW* view = GetView();
+    KIGFX::GAL*  gal = view->GetGAL();
+
+    double viewScale = view->GetScale();
+    double worldScale = gal->GetWorldScale();
+
+    // Guard against a not-yet-initialized GAL (scale not valid until the canvas has sized).
+    if( viewScale <= 0.0 || worldScale <= 0.0 )
+        return;
+
+    // worldScale (device px per IU) == K * viewScale, where K = screenDPI * worldUnitLength is
+    // independent of the zoom level.  Recovering K lets us pick a view scale that yields a target
+    // device-pixel size regardless of DPI.
+    const double K = worldScale / viewScale;
+
+    // Draw one grid cell (m_fixedScaleMM) as a constant number of device pixels.  Because that
+    // px-per-mm is the same for every footprint, a physically larger footprint draws larger and
+    // the two can be compared by eye.
+    const double cellPixels = 40.0;
+    const double iuPerCell = pcbIUScale.mmToIU( m_fixedScaleMM );
+    const double targetWorldScale = cellPixels / iuPerCell;   // device px per IU
+
+    view->SetScale( targetWorldScale / K );
+    view->SetCenter( aBBox.GetCenter() );
+
+    Refresh();
+}
+
+
+void FOOTPRINT_PREVIEW_PANEL::SetFixedScaleMM( double aMM )
+{
+    m_fixedScaleMM = aMM;
+
+    KIGFX::GAL* gal = GetGAL();
+
+    if( m_fixedScaleMM > 0.0 )
+    {
+        // Show a grid whose squares match the chosen spacing; it stays a constant on-screen size
+        // and acts as the size reference for comparison.
+        double iu = pcbIUScale.mmToIU( m_fixedScaleMM );
+        gal->SetGridSize( VECTOR2D( iu, iu ) );
+        gal->SetGridVisibility( true );
+    }
+    else
+    {
+        // Back to a plain fit-to-view preview.
+        gal->SetGridVisibility( false );
+    }
+
+    fitToCurrentFootprint();
+    ForceRefresh();
 }
 
 

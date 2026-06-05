@@ -769,6 +769,12 @@ bool SCHEMATIC::ResolveCrossReference( wxString* token, int aDepth ) const
     wxString       remainder;
     wxString       ref = token->BeforeFirst( ':', &remainder );
     KIID_PATH      path( ref );
+
+    // KIID_PATH skips empty path steps, so a malformed cross-reference such as "${:Field}"
+    // yields an empty path; back() would then be an out-of-bounds read.
+    if( path.empty() )
+        return false;
+
     KIID           uuid = path.back();
     SCH_SHEET_PATH sheetPath;
     SCH_ITEM*      refItem = ResolveItem( KIID( uuid ), &sheetPath, true );
@@ -1074,20 +1080,26 @@ wxString SCHEMATIC::ConvertKIIDsToRefs( const wxString& aSource ) const
                 wxString       remainder;
                 wxString       ref = token.BeforeFirst( ':', &remainder );
                 KIID_PATH      path( ref );
-                KIID           uuid = path.back();
-                SCH_SHEET_PATH sheetPath;
-                SCH_ITEM*      refItem = ResolveItem( uuid, &sheetPath, true );
 
-                if( path.size() > 1 )
+                // KIID_PATH skips empty steps, so a malformed "${:Field}" yields an empty path;
+                // guard before back() (out-of-bounds otherwise) and leave the token untouched.
+                if( !path.empty() )
                 {
-                    path.pop_back();
-                    sheetPath = Hierarchy().GetSheetPathByKIIDPath( path ).value_or( sheetPath );
-                }
+                    KIID           uuid = path.back();
+                    SCH_SHEET_PATH sheetPath;
+                    SCH_ITEM*      refItem = ResolveItem( uuid, &sheetPath, true );
 
-                if( refItem && refItem->Type() == SCH_SYMBOL_T )
-                {
-                    SCH_SYMBOL* refSymbol = static_cast<SCH_SYMBOL*>( refItem );
-                    token = refSymbol->GetRef( &sheetPath, true ) + wxS( ":" ) + remainder;
+                    if( path.size() > 1 )
+                    {
+                        path.pop_back();
+                        sheetPath = Hierarchy().GetSheetPathByKIIDPath( path ).value_or( sheetPath );
+                    }
+
+                    if( refItem && refItem->Type() == SCH_SYMBOL_T )
+                    {
+                        SCH_SYMBOL* refSymbol = static_cast<SCH_SYMBOL*>( refItem );
+                        token = refSymbol->GetRef( &sheetPath, true ) + wxS( ":" ) + remainder;
+                    }
                 }
             }
 
@@ -1229,6 +1241,11 @@ void SCHEMATIC::RecomputeIntersheetRefs()
     for( SCH_GLOBALLABEL* globalLabel : currentSheetGlobalLabels )
     {
         std::vector<SCH_FIELD>& fields = globalLabel->GetFields();
+
+        // A global label read from a legacy schematic can have no fields (see the guard in
+        // SCH_SHEET_PATH); fields[0] would then be an out-of-bounds access.
+        if( fields.empty() )
+            continue;
 
         fields[0].SetVisible( show );
 

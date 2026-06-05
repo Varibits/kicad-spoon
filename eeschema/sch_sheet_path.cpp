@@ -1379,7 +1379,8 @@ void SCH_SHEET_LIST::AnnotatePowerSymbols()
         }
 
         // Possible duplicate, if the ref ends by a number:
-        if( curr_ref.Last() < '0' && curr_ref.Last() > '9' )
+        // (a char cannot be both < '0' and > '9'; the test must be OR to mean "not a digit")
+        if( curr_ref.Last() < '0' || curr_ref.Last() > '9' )
             continue;   // not annotated
 
         // Duplicate: clear annotation by removing the number ending the ref

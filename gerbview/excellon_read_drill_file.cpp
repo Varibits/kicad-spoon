@@ -757,6 +757,12 @@ void EXCELLON_IMAGE::readFileFormat( char*& aText )
 
     mantissaDigits = *aText - '0';
 
+    // m_FmtScale indexes scale_list[] (size 9); the RS274X format handling clamps the scale to
+    // 0..7, so do the same here -- otherwise a header like ";FILE_FORMAT=2:9" reads past the end
+    // of scale_list when coordinates are later parsed.
+    if( mantissaDigits > 7 )
+        mantissaDigits = 7;
+
     m_hasFormat = true;
     m_FmtLen.x = m_FmtLen.y = characteristicDigits + mantissaDigits;
     m_FmtScale.x = m_FmtScale.y = mantissaDigits;

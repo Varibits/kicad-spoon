@@ -221,6 +221,18 @@ void BEZIER_POLY::getQuadPoly( std::vector<VECTOR2D>& aOutput, double aMaxError 
             ( m_ctrlPts[2].x - m_ctrlPts[1].x ) * ddx + ( m_ctrlPts[2].y - m_ctrlPts[1].y ) * ddy;
     double cross =
             ( m_ctrlPts[2].x - m_ctrlPts[0].x ) * ddy - ( m_ctrlPts[2].y - m_ctrlPts[0].y ) * ddx;
+
+    // A zero cross product means the three control points are collinear (a degenerate
+    // quadratic that is really a straight line).  The adaptive subdivision below divides by
+    // cross, so it would produce inf/NaN coordinates and a garbage (or huge) point count.
+    // Emit a single straight segment instead.
+    if( cross == 0.0 )
+    {
+        aOutput.emplace_back( m_ctrlPts[0] );
+        aOutput.emplace_back( m_ctrlPts[2] );
+        return;
+    }
+
     double x0 = u0 / cross;
     double x2 = u2 / cross;
     double scale = std::abs( cross ) / ( std::hypot( ddx, ddy ) * std::abs( x2 - x0 ) );

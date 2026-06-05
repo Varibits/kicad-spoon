@@ -136,7 +136,6 @@ PCB_VIA::PCB_VIA( const PCB_VIA& aOther ) :
     PCB_VIA::operator=( aOther );
 
     SetUuidDirect( aOther.m_Uuid );
-    m_zoneLayerOverrides = aOther.m_zoneLayerOverrides;
 }
 
 
@@ -150,6 +149,9 @@ PCB_VIA& PCB_VIA::operator=( const PCB_VIA &aOther )
     m_viaType = aOther.m_viaType;
     m_padStack = aOther.m_padStack;
     m_isFree = aOther.m_isFree;
+    // Keep in sync with the copy constructor: assignment previously dropped this, leaving the
+    // target's per-layer zone connection overrides stale.
+    m_zoneLayerOverrides = aOther.m_zoneLayerOverrides;
 
     return *this;
 }

@@ -277,8 +277,10 @@ void D_CODE::DrawFlashedPolygon( const GERBER_DRAW_ITEM* aParent, wxDC* aDC,
     for( int ii = 0; ii < pointCount; ii++ )
     {
         VECTOR2I p( m_Polygon.CVertex( ii ).x, m_Polygon.CVertex( ii ).y );
-        points[ii] = p + aPosition;
-        points[ii] = aParent->GetABPosition( points[ii] );
+        p += aPosition;
+        // reserve() only sets capacity, not size(): use push_back so we don't write (and later
+        // read &points[0] of) elements past the vector's logical end -- undefined behavior.
+        points.push_back( aParent->GetABPosition( p ) );
     }
 
     GRClosedPoly( aDC, pointCount, &points[0], aFilled, aColor );

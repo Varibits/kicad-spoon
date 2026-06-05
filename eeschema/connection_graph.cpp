@@ -2700,7 +2700,9 @@ void CONNECTION_GRAPH::buildConnectionGraph( std::function<void( SCH_ITEM* )>* a
 
             for( CONNECTION_SUBGRAPH* parent : ii.second )
             {
-                while( parent->m_absorbed )
+                // Follow the absorbed-by chain by the pointer, not the m_absorbed flag, so a
+                // broken invariant (flag set but pointer null) can't deref null here.
+                while( parent->m_absorbed_by )
                     parent = parent->m_absorbed_by;
 
                 SCH_CONNECTION* match = matchBusMember( parent->m_driver_connection, link_member );
@@ -2731,7 +2733,8 @@ void CONNECTION_GRAPH::buildConnectionGraph( std::function<void( SCH_ITEM* )>* a
 
                     for( CONNECTION_SUBGRAPH* old_sg : old_subgraphs )
                     {
-                        while( old_sg->m_absorbed )
+                        // Follow the pointer rather than the m_absorbed flag (null-safe).
+                        while( old_sg->m_absorbed_by )
                             old_sg = old_sg->m_absorbed_by;
 
                         wxString old_sg_name = old_sg->m_driver_connection->Name();
@@ -4419,8 +4422,9 @@ void CONNECTION_GRAPH::propagateToNeighbors( CONNECTION_SUBGRAPH* aSubgraph, boo
 
             for( CONNECTION_SUBGRAPH* neighbor : kv_it->second )
             {
-                // May have been absorbed but won't have been deleted
-                while( neighbor->m_absorbed )
+                // May have been absorbed but won't have been deleted.  Follow the pointer
+                // rather than the m_absorbed flag so a broken invariant can't deref null.
+                while( neighbor->m_absorbed_by )
                     neighbor = neighbor->m_absorbed_by;
 
                 SCH_CONNECTION* parent = aParentGraph->m_driver_connection;
@@ -4932,8 +4936,10 @@ CONNECTION_SUBGRAPH* CONNECTION_GRAPH::FindFirstSubgraphByName( const wxString& 
     if( it == m_net_name_to_subgraphs_map.end() )
         return nullptr;
 
-    // Should this return a nullptr if the map entry is empty?
-    wxASSERT( !it->second.empty() );
+    // recacheSubgraphName() can leave an empty vector under a stale key (it erases the subgraph
+    // but not the map entry), so [0] would be an out-of-bounds read in release builds.
+    if( it->second.empty() )
+        return nullptr;
 
     return it->second[0];
 }

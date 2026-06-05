@@ -842,6 +842,13 @@ void SCH_REFERENCE::Split()
 
     int ll = refText.length() - 1;
 
+    if( ll < 0 )
+    {
+        // Empty reference string: nothing to split, and refText[ll] would index refText[-1].
+        m_isNew = true;
+        return;
+    }
+
     if( refText[ll] == '?' )
     {
         m_isNew = true;

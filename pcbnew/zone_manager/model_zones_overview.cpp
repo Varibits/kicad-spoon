@@ -63,6 +63,12 @@ static wxBitmap MakeBitmapForLayers( LSEQ const& layers, COLOR_SETTINGS const& s
 
     iconDC.SelectObject( bitmap );
     brush.SetStyle( wxBRUSHSTYLE_SOLID );
+
+    // A zone with no layers yields an empty sequence; the "aSize.y / layersToDraw.size()" below
+    // would then be an integer division by zero.
+    if( layers.empty() )
+        return bitmap;
+
     const int                 layer_cout = layers.size();
     std::vector<PCB_LAYER_ID> layersToDraw;
 

@@ -484,6 +484,10 @@ double SCH_GROUP::Similarity( const SCH_ITEM& aOther ) const
 
     const SCH_GROUP& other = static_cast<const SCH_GROUP&>( aOther );
 
+    // Avoid a divide-by-size below (which would yield NaN) on an empty group.
+    if( m_items.empty() )
+        return other.m_items.empty() ? 1.0 : 0.0;
+
     double similarity = 0.0;
 
     for( EDA_ITEM* item : m_items )

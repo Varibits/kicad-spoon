@@ -383,7 +383,9 @@ wxPanel* PANEL_SYMBOL_CHOOSER::constructRightPanel( wxWindow* aParent )
         m_fp_sel_ctrl = new FOOTPRINT_SELECT_WIDGET( m_frame, panel );
         sizer->Add( m_fp_sel_ctrl, 0, wxEXPAND | wxLEFT | wxRIGHT, 5 );
 
-        m_fp_preview = new FOOTPRINT_PREVIEW_WIDGET( panel, m_frame->Kiway() );
+        // Show the fixed-scale selector so footprint sizes can be compared across symbols.
+        m_fp_preview = new FOOTPRINT_PREVIEW_WIDGET( panel, m_frame->Kiway(),
+                                                     /* aShowScaleControl */ true );
         m_fp_preview->SetUserUnits( m_frame->GetUserUnits() );
 
         if( m_fp_preview )
