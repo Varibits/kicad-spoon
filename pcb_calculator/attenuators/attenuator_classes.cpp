@@ -174,6 +174,17 @@ bool ATTENUATOR_SPLITTER::Calculate()
 
 bool ATTENUATOR::Calculate()
 {
+    // Reject non-physical inputs.  Attenuation must exceed 0 dB (at 0 dB, L == 1 and the
+    // resistor formulas divide by L - 1 == 0), and both impedances must be positive (a zero
+    // impedance divides by zero in the Lmin term).  Without this the panel would display
+    // inf/NaN resistor values.  Subclasses (PI/TEE/BRIDGE) bail out when this returns false.
+    if( m_Attenuation <= 0.0 || m_Zin <= 0.0 || m_Zout <= 0.0 )
+    {
+        m_MinimumATT = 0.0;
+        m_Error = true;
+        return false;
+    }
+
     L = pow( 10, m_Attenuation / 10 );
 
     A = (L + 1) / (L - 1);
