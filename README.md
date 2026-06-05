@@ -5,6 +5,7 @@ EESCHEMA:
 * Duplication: When duplicating an item, the placed offset is stored. If the item is duplicated again, the mouse will now move the according offset. Thus, if you need to place 5 resistors with same spacing, you can duplicate, place, duplicate, click, duplicate, click, duplicate click, without moving the mouse.
 * Add symbol: The footprint preview now have scaling, so you can set a given scale, which will remain the same between different footprints.
 * Footprint chooser: Same thing, you may now set a scale for the footprint preview, for easier size comparisons.
+* Improved search pane, which supports "R1 | R2 (R1 OR R2), and will search across values, footprints, etc. So to find a 1k 0603, you just type "1k 0603".
 * Misc bugfixes/guards done by Claude.
 
 # KiCad README
