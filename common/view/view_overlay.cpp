@@ -155,7 +155,10 @@ struct VIEW_OVERLAY::COMMAND_POINT_POLYGON : public VIEW_OVERLAY::COMMAND
 
     virtual void Execute( VIEW* aView ) const override
     {
-        aView->GetGAL()->DrawPolygon( &m_pointList[0], (int)m_pointList.size() );
+        // &m_pointList[0] is undefined behavior on an empty vector (a caller may pass a
+        // zero-length point array).
+        if( !m_pointList.empty() )
+            aView->GetGAL()->DrawPolygon( m_pointList.data(), (int) m_pointList.size() );
     }
 
     std::vector<VECTOR2D> m_pointList;

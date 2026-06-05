@@ -255,6 +255,51 @@ CONDITIONAL_MENU::ENTRY::ENTRY( const ENTRY& aEntry )
 }
 
 
+CONDITIONAL_MENU::ENTRY& CONDITIONAL_MENU::ENTRY::operator=( const ENTRY& aEntry )
+{
+    if( this == &aEntry )
+        return *this;
+
+    // Free any wxItem we currently own before overwriting the union; without this user-defined
+    // operator= the compiler-generated one shallow-copies the union, leaking this entry's wxItem
+    // and leaving two entries owning the same pointer (double-free on destruction).
+    if( WXITEM == m_type )
+        delete m_data.wxItem;
+
+    m_type = aEntry.m_type;
+    m_icon = aEntry.m_icon;
+
+    switch( aEntry.m_type )
+    {
+    case ACTION:
+        m_data.action = aEntry.m_data.action;
+        break;
+
+    case MENU:
+        m_data.menu = aEntry.m_data.menu;
+        break;
+
+    case WXITEM:
+        // We own the wxItem, so we need to make a new one for this object
+        m_data.wxItem = new wxMenuItem( nullptr,
+                                        aEntry.m_data.wxItem->GetId(),
+                                        aEntry.m_data.wxItem->GetItemLabel(),
+                                        aEntry.m_data.wxItem->GetHelp(),
+                                        aEntry.m_data.wxItem->GetKind() );
+        break;
+
+    case SEPARATOR:
+        break; // No data to copy
+    }
+
+    m_condition        = aEntry.m_condition;
+    m_order            = aEntry.m_order;
+    m_isCheckmarkEntry = aEntry.m_isCheckmarkEntry;
+
+    return *this;
+}
+
+
 CONDITIONAL_MENU::ENTRY::~ENTRY()
 {
     if( WXITEM == m_type )

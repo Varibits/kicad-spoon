@@ -200,6 +200,11 @@ const std::vector<KIGFX::VIEW_ITEM*> SELECTION::updateDrawList() const
 
 bool SELECTION::AreAllItemsIdentical() const
 {
+    // begin() + 1 advances past-the-end and front() derefs an empty container if there are no
+    // items; an empty selection is trivially "all identical".
+    if( m_items.empty() )
+        return true;
+
     return std::all_of( m_items.begin() + 1, m_items.end(),
             [&]( const EDA_ITEM* r )
             {
