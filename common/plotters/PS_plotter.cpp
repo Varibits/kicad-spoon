@@ -577,8 +577,11 @@ void PS_PLOTTER::PlotPoly( const SHAPE_LINE_CHAIN& aCornerList, FILL_T aFill, in
     for( int ii = 0; ii < aCornerList.PointCount(); ii++ )
         cornerList.emplace_back( aCornerList.CPoint( ii ) );
 
-    if( aCornerList.IsClosed() && cornerList.front() != cornerList.back() )
+    if( !cornerList.empty() && aCornerList.IsClosed()
+            && cornerList.front() != cornerList.back() )
+    {
         cornerList.emplace_back( aCornerList.CPoint( 0 ) );
+    }
 
     PlotPoly( cornerList, aFill, aWidth, aData );
 }

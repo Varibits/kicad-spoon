@@ -619,6 +619,11 @@ int DS_DATA_ITEM_TEXT::GetPenSizeIU()
 
 void DS_DATA_ITEM_TEXT::IncrementLabel( int aIncr )
 {
+    // An empty text base (e.g. (tbtext "" (repeat 2)) in a malformed drawing sheet) would make
+    // Len()-1 underflow and m_TextBase[-1] an out-of-bounds read.
+    if( m_TextBase.IsEmpty() )
+        return;
+
     int last = m_TextBase.Len() -1;
 
     wxChar lbchar = m_TextBase[last];

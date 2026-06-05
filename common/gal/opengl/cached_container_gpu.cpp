@@ -56,7 +56,10 @@ CACHED_CONTAINER_GPU::CACHED_CONTAINER_GPU( unsigned int aSize ) :
 {
     m_useCopyBuffer = !!GLAD_GL_ARB_copy_buffer;
 
-    wxString vendor( glGetString( GL_VENDOR ) );
+    // glGetString returns nullptr when there is no current GL context; constructing a wxString
+    // from a null pointer is undefined behavior.
+    const GLubyte* vendorStr = glGetString( GL_VENDOR );
+    wxString       vendor( vendorStr ? reinterpret_cast<const char*>( vendorStr ) : "" );
 
     // workaround for intel GPU drivers:
     // disable glCopyBuffer, causes crashes/freezes on certain driver versions

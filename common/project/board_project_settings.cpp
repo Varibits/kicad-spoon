@@ -155,7 +155,10 @@ void PARAM_LAYER_PRESET::MigrateToV9Layers( nlohmann::json& aJson )
 
     aJson["layers"] = newLayers;
 
-    if( aJson.contains( "activeLayer" ) )
+    // Guard the type as well as presence (mirroring the layers loop above): a non-integer
+    // activeLayer in a migrated .kicad_pro would otherwise throw json::type_error, which escapes
+    // the parse_error-only catch in JSON_SETTINGS::LoadFromFile.
+    if( aJson.contains( "activeLayer" ) && aJson.at( "activeLayer" ).is_number_integer() )
         aJson["activeLayer"] = BoardLayerFromLegacyId( aJson.at( "activeLayer" ).get<int>() );
 }
 

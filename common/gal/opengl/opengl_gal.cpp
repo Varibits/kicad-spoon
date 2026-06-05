@@ -1607,7 +1607,12 @@ void OPENGL_GAL::DrawPolylines( const std::vector<std::vector<VECTOR2D>>& aPoint
     int lineQuadCount = 0;
 
     for( const std::vector<VECTOR2D>& points : aPointList )
-        lineQuadCount += points.size() - 1;
+    {
+        // Guard the size()-1: an empty contour would underflow (size_t) and corrupt the count,
+        // making reserveLineQuads request a huge allocation.
+        if( points.size() > 1 )
+            lineQuadCount += points.size() - 1;
+    }
 
     reserveLineQuads( lineQuadCount );
 
@@ -3324,7 +3329,10 @@ void OPENGL_GAL::DrawGlyphs( const std::vector<std::unique_ptr<KIFONT::GLYPH>>& 
             const auto& strokeGlyph = static_cast<const KIFONT::STROKE_GLYPH&>( *glyph );
 
             for( const std::vector<VECTOR2D>& points : strokeGlyph )
-                lineQuadCount += points.size() - 1;
+            {
+                if( points.size() > 1 )
+                    lineQuadCount += points.size() - 1;
+            }
         }
 
         reserveLineQuads( lineQuadCount );

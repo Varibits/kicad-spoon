@@ -54,6 +54,12 @@ void OUTLINE_DECOMPOSER::newContour()
 
 void OUTLINE_DECOMPOSER::addContourPoint( const VECTOR2D& p )
 {
+    // A malformed glyph outline can invoke line_to/conic_to/cubic_to before any move_to (which
+    // is what opens a contour via newContour()), leaving m_contours empty.  Bail out rather than
+    // call back() on an empty vector.
+    if( m_contours->empty() )
+        return;
+
     // don't add repeated points
     if( m_contours->back().m_Points.empty() || m_contours->back().m_Points.back() != p )
         m_contours->back().m_Points.push_back( p );
