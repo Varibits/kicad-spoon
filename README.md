@@ -1,16 +1,11 @@
 # Main fork changes:
 EESCHEMA:
-Net collision collider indication can now be disabled via Preferences -> Schematic Editor -> Display -> Show net collision markers when dragging
-
-Link from/link to: User can right click a label, choose "link from", then right click an empty pin and choose "link to". A new wire+label will then be placed.
-
-Duplication: When duplicating an item, the placed offset is stored. If the item is duplicated again, the mouse will now move the according offset. Thus, if you need to place 5 resistors with same spacing, you can duplicate, place, duplicate, click, duplicate, click, duplicate click, without moving the mouse.
-
-Add symbol: The footprint preview now have scaling, so you can set a given scale, which will remain the same between different footprints.
-
-Footprint chooser: Same thing, you may now set a scale for the footprint preview, for easier size comparisons.
-
-Misc bugfixes/guards done by Claude.
+* Net collision collider indication can now be disabled via Preferences -> Schematic Editor -> Display -> Show net collision markers when dragging
+* Link from/link to: User can right click a label, choose "link from", then right click an empty pin and choose "link to". A new wire+label will then be placed.
+* Duplication: When duplicating an item, the placed offset is stored. If the item is duplicated again, the mouse will now move the according offset. Thus, if you need to place 5 resistors with same spacing, you can duplicate, place, duplicate, click, duplicate, click, duplicate click, without moving the mouse.
+* Add symbol: The footprint preview now have scaling, so you can set a given scale, which will remain the same between different footprints.
+* Footprint chooser: Same thing, you may now set a scale for the footprint preview, for easier size comparisons.
+* Misc bugfixes/guards done by Claude.
 
 # KiCad README
 
