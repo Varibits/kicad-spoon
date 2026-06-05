@@ -278,6 +278,11 @@ wxString KICOMMON_API AlphabeticFromIndex( size_t aN, const wxString& aAlphabet,
         if( aZeroBasedNonUnitCols && !firstRound )
             modN--; // Start the "tens/hundreds/etc column" at "Ax", not "Bx"
 
+        // The decrement above can take modN to -1 (e.g. aN == radix^2); aAlphabet[-1] would be an
+        // out-of-bounds index, so wrap it back into range.
+        if( modN < 0 )
+            modN += radix;
+
         itemNum.insert( 0, 1, aAlphabet[modN] );
 
         aN /= radix;

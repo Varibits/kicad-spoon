@@ -147,6 +147,13 @@ void COMMIT::Unstage( EDA_ITEM* aItem, BASE_SCREEN* aScreen )
                            // Only new items which have never been committed can be unstaged
                            wxASSERT( line.m_item->IsNew() );
 
+                           // Also drop the key from the lookup sets; otherwise the freed pointer
+                           // lingers there and a later Stage() of an item reusing that address
+                           // gets a false "already staged" hit and is silently dropped.
+                           m_addedItems.erase( { aItem, aScreen } );
+                           m_changedItems.erase( { aItem, aScreen } );
+                           m_deletedItems.erase( { aItem, aScreen } );
+
                            delete line.m_item;
                            delete line.m_copy;
                            return true;

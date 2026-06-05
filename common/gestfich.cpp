@@ -231,6 +231,11 @@ int ExecuteFile( const wxString& aEditorName, const wxString& aFileName, wxProce
 
     pushParam();
 
+    // An empty or all-whitespace editor command yields no params; params[0] / erase(begin())
+    // below would be out-of-bounds on the empty vector.
+    if( params.empty() )
+        return -1;
+
     if( aFileForKicad )
         fullEditorName = FindKicadFile( params[0] );
     else

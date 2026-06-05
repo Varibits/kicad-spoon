@@ -2082,6 +2082,11 @@ std::vector<VECTOR2I> EDA_SHAPE::GetCornersInSequence( EDA_ANGLE angle ) const
                 corners.emplace_back( pt );
         }
 
+        // A degenerate POLY (no outlines, or empty outlines) leaves corners empty; seed a point
+        // so the fill loop below doesn't call back() on an empty vector.
+        if( corners.empty() )
+            corners.emplace_back( GetStart() );
+
         while( corners.size() < 4 )
             corners.emplace_back( corners.back() + VECTOR2I( 10, 10 ) );
 

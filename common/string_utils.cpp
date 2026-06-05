@@ -1787,7 +1787,10 @@ int CountStackedPinNotation( const wxString& aPinName, bool* aValid )
         }
     }
 
-    if( aPinName[0] != '[' || aPinName[len - 1] != ']' )
+    // Stacked notation needs at least the enclosing "[]"; the len < 2 test also keeps the
+    // indexing below from reading aPinName[0] / aPinName[len - 1] out of bounds on an empty
+    // string (len - 1 underflows to SIZE_MAX) when aValid was supplied.
+    if( len < 2 || aPinName[0] != '[' || aPinName[len - 1] != ']' )
         return 1;
 
     const wxString inner = aPinName.Mid( 1, aPinName.Length() - 2 );
