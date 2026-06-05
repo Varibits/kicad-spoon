@@ -573,6 +573,18 @@ TOOL_ACTION SCH_ACTIONS::placeHierLabel( TOOL_ACTION_ARGS()
         .Icon( BITMAPS::add_hierarchical_label )
         .Flags( AF_ACTIVATE ) );
 
+TOOL_ACTION SCH_ACTIONS::linkFrom( TOOL_ACTION_ARGS()
+        .Name( "eeschema.EditorControl.linkFrom" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Link From" ) )
+        .Tooltip( _( "Remember this label's net name as the source for a \"Link to\" on a pin" ) ) );
+
+TOOL_ACTION SCH_ACTIONS::linkTo( TOOL_ACTION_ARGS()
+        .Name( "eeschema.EditorControl.linkTo" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Link To" ) )
+        .Tooltip( _( "Create a wire and label on this pin carrying the remembered net name" ) ) );
+
 TOOL_ACTION SCH_ACTIONS::drawSheet( TOOL_ACTION_ARGS()
         .Name( "eeschema.InteractiveDrawing.drawSheet" )
         .Scope( AS_GLOBAL )
@@ -1220,6 +1232,15 @@ TOOL_ACTION SCH_ACTIONS::incrementAnnotations( TOOL_ACTION_ARGS()
         .Scope( AS_GLOBAL )
         .FriendlyName( _( "Increment Annotations From..." ) )
         .Tooltip( _( "Increment a subset of reference designators starting at a particular symbol" ) )
+        .Icon( BITMAPS::annotate_increment )
+        );
+
+TOOL_ACTION SCH_ACTIONS::renumberSelectionToPCB( TOOL_ACTION_ARGS()
+        .Name( "eeschema.EditorControl.renumberSelectionToPCB" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Renumber Selection & Update PCB..." ) )
+        .Tooltip( _( "Renumber the selected symbols from a chosen start number, then push the new "
+                     "reference designators to the board" ) )
         .Icon( BITMAPS::annotate_increment )
         );
 

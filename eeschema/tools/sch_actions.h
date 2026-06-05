@@ -79,6 +79,10 @@ public:
     static TOOL_ACTION placeClassLabel;
     static TOOL_ACTION placeGlobalLabel;
     static TOOL_ACTION placeHierLabel;
+    // Remember a label's net name as the source for a "Link to" on a pin
+    static TOOL_ACTION linkFrom;
+    // Create a wire + label on a pin carrying the remembered net name
+    static TOOL_ACTION linkTo;
     static TOOL_ACTION drawSheet;
     static TOOL_ACTION drawSheetFromFile;
     static TOOL_ACTION drawSheetFromDesignBlock;
@@ -155,6 +159,9 @@ public:
     static TOOL_ACTION runERC;
     static TOOL_ACTION annotate;
     static TOOL_ACTION incrementAnnotations;
+    // Renumber the selected symbols from a chosen start number, then push the new reference
+    // designators to the board via forward annotation.
+    static TOOL_ACTION renumberSelectionToPCB;
     static TOOL_ACTION editSymbolFields;
     static TOOL_ACTION editSymbolLibraryLinks;
     static TOOL_ACTION showLibFieldsTable;

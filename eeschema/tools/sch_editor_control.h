@@ -111,6 +111,15 @@ public:
 
     int ShowCreateNetChain( const TOOL_EVENT& aEvent );
 
+    ///< Remember a label's net name as the source for a subsequent "Link to" on a pin.
+    int LinkFrom( const TOOL_EVENT& aEvent );
+
+    ///< Create a wire + label on an unconnected pin carrying the remembered net name.
+    int LinkTo( const TOOL_EVENT& aEvent );
+
+    bool HasLinkSource() const { return m_linkFromValid; }
+    const wxString& GetLinkSourceName() const { return m_linkFromNetName; }
+
     int AssignNetclass( const TOOL_EVENT& aEvent );
     int FindNetInInspector( const TOOL_EVENT& aEvent );
 
@@ -268,6 +277,12 @@ private:
     std::map<KIID_PATH, SCH_SYMBOL_INSTANCE> m_clipboardSymbolInstances;
 
     std::set<SCH_SYMBOL*>                    m_pastedSymbols;
+    // Net name captured by "Link from" on a label, used by "Link to" on a pin.  The label type
+    // is remembered too, so "Link to" recreates a label of the same scope (local/global/hier)
+    // and the connection is actually made.
+    bool        m_linkFromValid = false;
+    wxString    m_linkFromNetName;
+    KICAD_T     m_linkFromType = SCH_LABEL_T;
 };
 
 

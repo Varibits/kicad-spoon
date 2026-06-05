@@ -62,6 +62,7 @@
 #include <sch_bitmap.h>
 #include <sch_group.h>
 #include <sch_line.h>
+#include <sch_pin.h>
 #include <sch_junction.h>
 #include <sch_bus_entry.h>
 #include <sch_shape.h>
@@ -2012,6 +2013,126 @@ int SCH_EDITOR_CONTROL::ShowCreateNetChain( const TOOL_EVENT& aEvent )
 }
 
 
+int SCH_EDITOR_CONTROL::LinkFrom( const TOOL_EVENT& aEvent )
+{
+    SCH_SELECTION_TOOL* selTool = m_toolMgr->GetTool<SCH_SELECTION_TOOL>();
+
+    if( !selTool )
+        return 0;
+
+    const SCH_SELECTION& selection = selTool->GetSelection();
+
+    if( selection.GetSize() != 1 )
+        return 0;
+
+    EDA_ITEM* front = selection.Front();
+
+    if( front->Type() == SCH_LABEL_T || front->Type() == SCH_GLOBAL_LABEL_T
+            || front->Type() == SCH_HIER_LABEL_T )
+    {
+        SCH_LABEL_BASE* label = static_cast<SCH_LABEL_BASE*>( front );
+
+        m_linkFromNetName = label->GetShownText( false );
+        m_linkFromType = front->Type();
+        m_linkFromValid = !m_linkFromNetName.IsEmpty();
+    }
+
+    return 0;
+}
+
+
+int SCH_EDITOR_CONTROL::LinkTo( const TOOL_EVENT& aEvent )
+{
+    if( !m_linkFromValid || m_linkFromNetName.IsEmpty() )
+        return 0;
+
+    SCH_SELECTION_TOOL* selTool = m_toolMgr->GetTool<SCH_SELECTION_TOOL>();
+
+    if( !selTool )
+        return 0;
+
+    const SCH_SELECTION& selection = selTool->GetSelection();
+
+    if( selection.GetSize() != 1 )
+        return 0;
+
+    SCH_PIN* pin = dynamic_cast<SCH_PIN*>( selection.Front() );
+
+    if( !pin )
+        return 0;
+
+    SCH_SCREEN* screen = m_frame->GetScreen();
+    VECTOR2I    pinPos = pin->GetPosition();
+
+    // The drawn orientation accounts for the symbol's transform (rotation/mirroring).
+    PIN_ORIENTATION orient = pin->GetOrientation();
+
+    if( SCH_SYMBOL* symbol = dynamic_cast<SCH_SYMBOL*>( pin->GetParentSymbol() ) )
+        orient = pin->PinDrawOrient( symbol->GetTransform() );
+
+    const int  stubLen = schIUScale.MilsToIU( 200 );
+    VECTOR2I   delta;
+    SPIN_STYLE spin = SPIN_STYLE::LEFT;
+
+    // Draw the wire stub away from the symbol body and justify the label text so that it
+    // extends outward (away from the pin) as well.
+    switch( orient )
+    {
+    case PIN_ORIENTATION::PIN_RIGHT:  // pin on the left side of the symbol
+        delta = VECTOR2I( -stubLen, 0 );
+        spin  = SPIN_STYLE::LEFT;     // horizontal, right-justified
+        break;
+
+    case PIN_ORIENTATION::PIN_LEFT:   // pin on the right side of the symbol
+        delta = VECTOR2I( stubLen, 0 );
+        spin  = SPIN_STYLE::RIGHT;    // horizontal, left-justified
+        break;
+
+    case PIN_ORIENTATION::PIN_DOWN:   // pin on the top side of the symbol
+        delta = VECTOR2I( 0, -stubLen );
+        spin  = SPIN_STYLE::UP;       // vertical, left-justified
+        break;
+
+    case PIN_ORIENTATION::PIN_UP:     // pin on the bottom side of the symbol
+        delta = VECTOR2I( 0, stubLen );
+        spin  = SPIN_STYLE::BOTTOM;   // vertical, right-justified
+        break;
+
+    default:
+        break;
+    }
+
+    VECTOR2I   labelPos = pinPos + delta;
+    int        textSize = m_frame->Schematic().Settings().m_DefaultTextSize;
+    SCH_COMMIT commit( m_toolMgr );
+
+    SCH_LINE* wire = new SCH_LINE( pinPos, LAYER_WIRE );
+    wire->SetEndPoint( labelPos );
+    wire->SetParent( screen );
+
+    // Recreate a label of the same scope as the "Link from" source so the connection is
+    // actually made (a local label would not connect to a global/hierarchical net).
+    SCH_LABEL_BASE* label = nullptr;
+
+    switch( m_linkFromType )
+    {
+    case SCH_GLOBAL_LABEL_T: label = new SCH_GLOBALLABEL( labelPos, m_linkFromNetName ); break;
+    case SCH_HIER_LABEL_T:   label = new SCH_HIERLABEL( labelPos, m_linkFromNetName );   break;
+    default:                 label = new SCH_LABEL( labelPos, m_linkFromNetName );       break;
+    }
+
+    label->SetTextSize( VECTOR2I( textSize, textSize ) );
+    label->SetSpinStyle( spin );
+    label->SetParent( screen );
+
+    commit.Add( wire, screen );
+    commit.Add( label, screen );
+    commit.Push( _( "Link to Net" ) );
+
+    return 0;
+}
+
+
 int SCH_EDITOR_CONTROL::Undo( const TOOL_EVENT& aEvent )
 {
     wxCHECK( m_frame, 0 );
@@ -3948,6 +4069,8 @@ void SCH_EDITOR_CONTROL::setTransitions()
     Go( &SCH_EDITOR_CONTROL::RemoveFromNetChain,        SCH_ACTIONS::removeFromNetChain.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::ReplaceTerminalPin,      SCH_ACTIONS::replaceTerminalPin.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::NameNetChain,              SCH_ACTIONS::nameNetChain.MakeEvent() );
+    Go( &SCH_EDITOR_CONTROL::LinkFrom,                  SCH_ACTIONS::linkFrom.MakeEvent() );
+    Go( &SCH_EDITOR_CONTROL::LinkTo,                    SCH_ACTIONS::linkTo.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::UpdateNetHighlighting,   EVENTS::SelectedItemsModified );
     Go( &SCH_EDITOR_CONTROL::UpdateNetHighlighting,   SCH_ACTIONS::updateNetHighlighting.MakeEvent() );
 

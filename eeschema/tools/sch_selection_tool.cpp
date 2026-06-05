@@ -243,6 +243,35 @@ private:
     KIID m_new;
 };
 
+
+class LINK_TO_MENU : public ACTION_MENU
+{
+public:
+    LINK_TO_MENU() : ACTION_MENU( true )
+    {
+        SetTitle( _( "Link to" ) );
+    }
+
+protected:
+    ACTION_MENU* create() const override { return new LINK_TO_MENU(); }
+
+    void update() override
+    {
+        Clear();
+
+        TOOL_MANAGER* toolMgr = getToolManager();
+        if( !toolMgr )
+            return;
+
+        SCH_EDITOR_CONTROL* editControl = toolMgr->GetTool<SCH_EDITOR_CONTROL>();
+        if( !editControl || !editControl->HasLinkSource() )
+            return;
+
+        wxString label = wxString::Format( _( "Link to %s" ), editControl->GetLinkSourceName() );
+        Add( SCH_ACTIONS::linkTo )->SetItemLabel( label );
+    }
+};
+
 // Forward declaration of helper used inside NET_CHAIN_MENU::update
 class NET_CHAIN_MENU;
 static bool addCreateNetChainBetweenPinsIfApplicable( NET_CHAIN_MENU* aMenu, SCH_EDIT_FRAME* aFrame, const SCH_SELECTION& aSel );
@@ -423,6 +452,10 @@ static bool addCreateNetChainBetweenPinsIfApplicable( NET_CHAIN_MENU* aMenu, SCH
     SCH_PIN* pa = dynamic_cast<SCH_PIN*>( static_cast<SCH_ITEM*>( aSel[0] ) );
     SCH_PIN* pb = dynamic_cast<SCH_PIN*>( static_cast<SCH_ITEM*>( aSel[1] ) );
     if( !pa || !pb )
+        return false;
+
+    // GetParentSymbol() can be null; guard before dereferencing it in the label below.
+    if( !pa->GetParentSymbol() || !pb->GetParentSymbol() )
         return false;
 
     CONNECTION_GRAPH* graph = aFrame->Schematic().ConnectionGraph();
@@ -692,9 +725,35 @@ bool SCH_SELECTION_TOOL::Init()
         return aSel.GetSize() >= 1 && aSel.OnlyContains( { SCH_SYMBOL_T } );
     };
 
+    SELECTION_CONDITION labelSelection = []( const SELECTION& aSel )
+    {
+        return aSel.GetSize() == 1
+               && aSel.OnlyContains( { SCH_LABEL_T, SCH_GLOBAL_LABEL_T, SCH_HIER_LABEL_T } );
+    };
+
+    // "Link to": a single unconnected pin, available only once a link source is stored.
+    SELECTION_CONDITION linkToCondition = [this]( const SELECTION& aSel )
+    {
+        if( aSel.GetSize() != 1 )
+            return false;
+
+        SCH_PIN* pin = dynamic_cast<SCH_PIN*>( aSel.Front() );
+
+        if( !pin || !pin->IsDangling() )
+            return false;
+
+        SCH_EDITOR_CONTROL* editControl = m_toolMgr->GetTool<SCH_EDITOR_CONTROL>();
+
+        return editControl && editControl->HasLinkSource();
+    };
+
     std::shared_ptr<NET_CHAIN_MENU> netChainMenu = std::make_shared<NET_CHAIN_MENU>();
     netChainMenu->SetTool( this );
     m_menu->RegisterSubMenu( netChainMenu );
+
+    std::shared_ptr<LINK_TO_MENU> linkToMenu = std::make_shared<LINK_TO_MENU>();
+    linkToMenu->SetTool( this );
+    m_menu->RegisterSubMenu( linkToMenu );
 
     // clang-format off
     menu.AddItem( ACTIONS::groupEnter,                groupEnterCondition, 1 );
@@ -737,6 +796,8 @@ bool SCH_SELECTION_TOOL::Init()
     menu.AddItem( SCH_ACTIONS::assignNetclass,        connectedSelection && SCH_CONDITIONS::Idle, 250 );
     menu.AddItem( SCH_ACTIONS::findNetInInspector,    connectedSelection && SCH_CONDITIONS::Idle, 250 );
     menu.AddItem( SCH_ACTIONS::editPageNumber,        schEditSheetPageNumberCondition, 250 );
+    menu.AddItem( SCH_ACTIONS::linkFrom,              labelSelection && schEditCondition && SCH_CONDITIONS::Idle, 250 );
+    menu.AddMenu( linkToMenu.get(),                   linkToCondition && schEditCondition && SCH_CONDITIONS::Idle, 250 );
 
     menu.AddSeparator( 400 );
     menu.AddItem( SCH_ACTIONS::symbolProperties,      haveSymbol && SCH_CONDITIONS::Empty, 400 );
