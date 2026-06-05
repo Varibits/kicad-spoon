@@ -81,6 +81,15 @@ private:
     HANDLER_RESULT<BoardLayerNameResponse> handleGetBoardLayerName(
             const HANDLER_CONTEXT<GetBoardLayerName>& aCtx );
 
+    HANDLER_RESULT<commands::GetBoundingBoxResponse> handleGetBoundingBox(
+            const HANDLER_CONTEXT<commands::GetBoundingBox>& aCtx );
+
+    HANDLER_RESULT<PadShapeAsPolygonResponse> handleGetPadShapeAsPolygon(
+            const HANDLER_CONTEXT<GetPadShapeAsPolygon>& aCtx );
+
+    HANDLER_RESULT<PadstackPresenceResponse> handleCheckPadstackPresenceOnLayers(
+            const HANDLER_CONTEXT<CheckPadstackPresenceOnLayers>& aCtx );
+
     HANDLER_RESULT<NetsResponse> handleGetNets( const HANDLER_CONTEXT<GetNets>& aCtx );
 
     HANDLER_RESULT<commands::GetItemsResponse> handleGetConnectedItems(

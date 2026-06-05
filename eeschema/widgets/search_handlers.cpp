@@ -28,7 +28,161 @@
 #include <schematic.h>
 #include <string_utils.h>
 #include <tool/tool_manager.h>
+#include <wx/regex.h>
+#include <wx/tokenzr.h>
 #include "search_handlers.h"
+
+
+namespace
+{
+
+/**
+ * A term is "designator-shaped" if it is 1-2 ASCII letters optionally followed by digits
+ * (e.g. R, R1, C12, U7, C0603).  aDigitCount receives the length of the trailing digit run.
+ */
+bool isDesignatorTerm( const wxString& aTerm, int& aDigitCount )
+{
+    auto isAlpha = []( wxUniChar c ) { return ( c >= 'A' && c <= 'Z' ) || ( c >= 'a' && c <= 'z' ); };
+    auto isDigit = []( wxUniChar c ) { return c >= '0' && c <= '9'; };
+
+    aDigitCount = 0;
+    int    letters = 0;
+    size_t i = 0;
+
+    while( i < aTerm.length() && isAlpha( aTerm[i] ) )
+    {
+        letters++;
+        i++;
+    }
+
+    if( letters < 1 || letters > 2 )
+        return false;
+
+    while( i < aTerm.length() && isDigit( aTerm[i] ) )
+    {
+        aDigitCount++;
+        i++;
+    }
+
+    return i == aTerm.length();   // letters (and optional digits) consumed the whole term
+}
+
+
+/**
+ * Parse a query string into AND-groups of OR-alternatives, honoring the user toggles.
+ * "R1 R2|R3|R4" -> [ [R1], [R2,R3,R4] ]   (R1 AND (R2 OR R3 OR R4)).
+ * Whitespace around '|' is collapsed first, so "R | C" becomes the single OR-group [R,C].
+ */
+std::vector<std::vector<wxString>> parseSearchQuery( const wxString& aQuery, bool aSpaceAnd,
+                                                     bool aPipeOr )
+{
+    wxString s = aQuery;
+    s.Trim( true ).Trim( false );
+
+    if( aPipeOr )
+    {
+        static wxRegEx re( wxT( "[[:space:]]*\\|[[:space:]]*" ) );
+        re.ReplaceAll( &s, wxT( "|" ) );
+    }
+
+    std::vector<wxString> andTerms;
+
+    if( aSpaceAnd )
+    {
+        wxStringTokenizer tok( s, wxT( " \t" ), wxTOKEN_STRTOK );
+
+        while( tok.HasMoreTokens() )
+            andTerms.push_back( tok.GetNextToken() );
+    }
+    else
+    {
+        andTerms.push_back( s );
+    }
+
+    std::vector<std::vector<wxString>> groups;
+
+    for( const wxString& term : andTerms )
+    {
+        std::vector<wxString> alts;
+
+        if( aPipeOr )
+        {
+            for( const wxString& alt : wxSplit( term, '|', '\0' ) )
+            {
+                if( !alt.IsEmpty() )
+                    alts.push_back( alt );
+            }
+        }
+        else if( !term.IsEmpty() )
+        {
+            alts.push_back( term );
+        }
+
+        if( !alts.empty() )
+            groups.push_back( alts );
+    }
+
+    return groups;
+}
+
+
+/**
+ * Does a single search term match a symbol, with designator-aware routing?
+ *  - A designator-shaped term ("R1", "C") matches the reference (prefix) only -- except a
+ *    footprint-code-shaped term (>=3 digits, e.g. "C0603") is ambiguous and also searches the
+ *    value/footprint.
+ *  - Any other term ("1k", "0603") searches the value/footprint/other fields (reusing the
+ *    per-field matcher so hidden-field/metadata options keep working).
+ */
+bool symbolMatchesTerm( SCH_SYMBOL* aSym, SCH_SHEET_PATH* aSheet, const wxString& aTerm,
+                        const SCH_SEARCH_DATA& aBaseFrp )
+{
+    int  digits = 0;
+    bool isDesig = isDesignatorTerm( aTerm, digits );
+
+    auto contains = [&]( const wxString& aHaystack ) -> bool
+    {
+        if( aBaseFrp.matchCase )
+            return aHaystack.Contains( aTerm );
+
+        return aHaystack.Lower().Contains( aTerm.Lower() );
+    };
+
+    if( isDesig )
+    {
+        const wxString ref = aSym->GetRef( aSheet, true );
+        const bool     refMatch = aBaseFrp.matchCase ? ref.StartsWith( aTerm )
+                                                     : ref.Lower().StartsWith( aTerm.Lower() );
+
+        if( refMatch )
+            return true;
+
+        // Footprint-code ambiguity (e.g. C0603 is both a designator and a footprint).
+        if( digits >= 3 )
+        {
+            if( contains( aSym->GetField( FIELD_T::VALUE )->GetShownText( aSheet, false ) )
+                || contains( aSym->GetField( FIELD_T::FOOTPRINT )->GetShownText( aSheet, false ) ) )
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    SCH_SEARCH_DATA termFrp = aBaseFrp;
+    termFrp.findString = aTerm;
+
+    for( SCH_FIELD& field : aSym->GetFields() )
+    {
+        if( field.Matches( termFrp, aSheet ) )
+            return true;
+    }
+
+    return false;
+}
+
+} // anonymous namespace
 
 
 void SCH_SEARCH_HANDLER::ActivateItem( long aItemRow )
@@ -181,31 +335,67 @@ int SYMBOL_SEARCH_HANDLER::Search( const wxString& aQuery )
 
     frp.searchAllFields = settings.search_hidden_fields;
     frp.searchMetadata = settings.search_metadata;
+    frp.matchCase = settings.case_sensitive;
     frp.findString = aQuery;
 
     // Try to handle whatever the user throws at us (substring, wildcards, regex, etc.)
     frp.matchMode = EDA_SEARCH_MATCH_MODE::PERMISSIVE;
     frp.searchCurrentSheetOnly = false;
 
+    // "Smart" mode (AND/OR + designator-aware routing) kicks in when either operator is enabled.
+    // With both off we keep the legacy behavior (whole query matched against any field).
+    const bool                         smart = settings.space_is_and || settings.pipe_is_or;
+    std::vector<std::vector<wxString>> groups;
+
+    if( smart )
+        groups = parseSearchQuery( aQuery, settings.space_is_and, settings.pipe_is_or );
+
     auto search =
-            [&frp]( SCH_ITEM* item, SCH_SHEET_PATH* sheet )
+            [&]( SCH_ITEM* item, SCH_SHEET_PATH* sheet )
             {
-                if( item && item->Type() == SCH_SYMBOL_T )
+                if( !item || item->Type() != SCH_SYMBOL_T )
+                    return false;
+
+                SCH_SYMBOL* sym = static_cast<SCH_SYMBOL*>( item );
+
+                // IsPower depends on non-missing lib symbol association
+                if( !sym->IsMissingLibSymbol() && sym->IsPower() )
+                    return false;
+
+                if( frp.findString.IsEmpty() )
+                    return true;
+
+                if( !smart || groups.empty() )
                 {
-                    SCH_SYMBOL* sym = static_cast<SCH_SYMBOL*>( item );
-
-                    // IsPower depends on non-missing lib symbol association
-                    if( !sym->IsMissingLibSymbol() && sym->IsPower() )
-                        return false;
-
+                    // Legacy behavior: whole query against any field.
                     for( SCH_FIELD& field : sym->GetFields() )
                     {
-                        if( frp.findString.IsEmpty() || field.Matches( frp, sheet ) )
+                        if( field.Matches( frp, sheet ) )
                             return true;
                     }
+
+                    return false;
                 }
 
-                return false;
+                // Every AND-group must match at least one of its OR-alternatives.
+                for( const std::vector<wxString>& orGroup : groups )
+                {
+                    bool groupMatched = false;
+
+                    for( const wxString& term : orGroup )
+                    {
+                        if( symbolMatchesTerm( sym, sheet, term, frp ) )
+                        {
+                            groupMatched = true;
+                            break;
+                        }
+                    }
+
+                    if( !groupMatched )
+                        return false;
+                }
+
+                return true;
             };
 
     FindAll( search );

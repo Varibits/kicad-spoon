@@ -35,6 +35,9 @@
 #define ID_TOGGLE_PAN_TO_SELECTION     14001
 #define ID_TOGGLE_SEARCH_HIDDEN_FIELDS 14002
 #define ID_TOGGLE_SEARCH_METADATA      14003
+#define ID_TOGGLE_SPACE_IS_AND         14004
+#define ID_TOGGLE_PIPE_IS_OR           14005
+#define ID_TOGGLE_CASE_SENSITIVE       14006
 
 
 class SEARCH_PANE_MENU : public ACTION_MENU
@@ -55,6 +58,16 @@ public:
              ID_TOGGLE_SEARCH_HIDDEN_FIELDS, BITMAPS::invisible_text, true );
         Add( _( "Search Metadata" ), _( "Search library links, descriptions and keywords" ),
              ID_TOGGLE_SEARCH_METADATA, BITMAPS::library, true );
+
+        AppendSeparator();
+        Add( _( "Use Space as AND" ),
+             _( "Treat spaces as AND between search terms (all terms must match)" ),
+             ID_TOGGLE_SPACE_IS_AND, BITMAPS::INVALID_BITMAP, true );
+        Add( _( "Use | as OR" ),
+             _( "Treat '|' as OR between alternatives (any alternative may match)" ),
+             ID_TOGGLE_PIPE_IS_OR, BITMAPS::INVALID_BITMAP, true );
+        Add( _( "Case Sensitive" ), _( "Match the search text case exactly" ),
+             ID_TOGGLE_CASE_SENSITIVE, BITMAPS::INVALID_BITMAP, true );
 
         updateZoomPanCheckboxes();
     }
@@ -90,6 +103,24 @@ public:
             updateZoomPanCheckboxes();
             m_searchPane->RefreshSearch();
             break;
+
+        case ID_TOGGLE_SPACE_IS_AND:
+            settings.space_is_and = item->IsChecked();
+            updateZoomPanCheckboxes();
+            m_searchPane->RefreshSearch();
+            break;
+
+        case ID_TOGGLE_PIPE_IS_OR:
+            settings.pipe_is_or = item->IsChecked();
+            updateZoomPanCheckboxes();
+            m_searchPane->RefreshSearch();
+            break;
+
+        case ID_TOGGLE_CASE_SENSITIVE:
+            settings.case_sensitive = item->IsChecked();
+            updateZoomPanCheckboxes();
+            m_searchPane->RefreshSearch();
+            break;
         }
 
         return OPT_TOOL_EVENT();
@@ -109,6 +140,15 @@ private:
         panCb->Check( settings.selection_zoom == APP_SETTINGS_BASE::SEARCH_PANE::SELECTION_ZOOM::PAN );
         hiddenFieldsCb->Check( settings.search_hidden_fields );
         metadataCb->Check( settings.search_metadata );
+
+        if( wxMenuItem* cb = FindItem( ID_TOGGLE_SPACE_IS_AND ) )
+            cb->Check( settings.space_is_and );
+
+        if( wxMenuItem* cb = FindItem( ID_TOGGLE_PIPE_IS_OR ) )
+            cb->Check( settings.pipe_is_or );
+
+        if( wxMenuItem* cb = FindItem( ID_TOGGLE_CASE_SENSITIVE ) )
+            cb->Check( settings.case_sensitive );
     }
 
 private:

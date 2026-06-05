@@ -140,6 +140,9 @@ public:
         SELECTION_ZOOM selection_zoom;
         bool           search_hidden_fields;
         bool           search_metadata;
+        bool           space_is_and;     ///< Treat spaces as AND between terms.
+        bool           pipe_is_or;        ///< Treat '|' as OR between alternatives.
+        bool           case_sensitive;    ///< Match case exactly.
     };
 
     struct GRAPHICS

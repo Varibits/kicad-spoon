@@ -215,6 +215,15 @@ APP_SETTINGS_BASE::APP_SETTINGS_BASE( const std::string& aFilename, int aSchemaV
     m_params.emplace_back( new PARAM<bool>( "search_pane.search_metadata",
             &m_SearchPane.search_metadata, false ) );
 
+    m_params.emplace_back( new PARAM<bool>( "search_pane.space_is_and",
+            &m_SearchPane.space_is_and, true ) );
+
+    m_params.emplace_back( new PARAM<bool>( "search_pane.pipe_is_or",
+            &m_SearchPane.pipe_is_or, true ) );
+
+    m_params.emplace_back( new PARAM<bool>( "search_pane.case_sensitive",
+            &m_SearchPane.case_sensitive, false ) );
+
     m_params.emplace_back( new PARAM<bool>( "system.first_run_shown",
             &m_System.first_run_shown, false ) ); //@todo RFB remove? - not used
 
