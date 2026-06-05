@@ -1233,6 +1233,12 @@ bool processFace( const TopoDS_Face& face, DATA& data, SGNODE* parent, std::vect
         }
     }
 
+    // A non-null triangulation can still have zero nodes/triangles (a degenerate face mesh).
+    // &vertices[0] / &indices[0] on an empty vector is undefined behavior, so bail out and let
+    // the caller move on to the next face.
+    if( vertices.empty() || indices.empty() )
+        return false;
+
     vcoords.SetCoordsList( vertices.size(), &vertices[0] );
     coordIdx.SetIndices( indices.size(), &indices[0] );
     vface.CalcNormals( nullptr );
