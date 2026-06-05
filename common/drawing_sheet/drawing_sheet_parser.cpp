@@ -174,7 +174,12 @@ wxString convertLegacyVariableRefs( const wxString& aTextbase )
             case 'Y': msg += wxT( "${COMPANY}" );       break;
             case 'T': msg += wxT( "${TITLE}" );         break;
             case 'C':
-                format = aTextbase[++ii];
+                // Unlike the cases above, this reads a second character; bounds-check it so a
+                // text base ending in "%C" can't index past the end.
+                if( ++ii >= aTextbase.Len() )
+                    break;
+
+                format = aTextbase[ii];
 
                 switch( format )
                 {
