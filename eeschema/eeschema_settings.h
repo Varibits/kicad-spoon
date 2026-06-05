@@ -195,6 +195,7 @@ public:
         bool highlight_netclass_colors;
         int    highlight_netclass_colors_thickness;
         double highlight_netclass_colors_alpha;
+        bool drag_net_collision_markers;
         int  drag_net_collision_width;
     };
 

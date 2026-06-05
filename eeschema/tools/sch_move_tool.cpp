@@ -649,8 +649,12 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
 
     refreshTraits();
 
-    if( !selection.Empty() )
+    bool netCollisionMarkersEnabled = true;
 
+    if( EESCHEMA_SETTINGS* cfg = m_frame->eeconfig() )
+        netCollisionMarkersEnabled = cfg->m_Selection.drag_net_collision_markers;
+
+    if( !selection.Empty() && netCollisionMarkersEnabled )
     {
         netCollisionMonitor = std::make_unique<SCH_DRAG_NET_COLLISION_MONITOR>( m_frame, m_view );
         netCollisionMonitor->Initialize( selection );

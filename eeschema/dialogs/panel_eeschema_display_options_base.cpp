@@ -172,6 +172,12 @@ PANEL_EESCHEMA_DISPLAY_OPTIONS_BASE::PANEL_EESCHEMA_DISPLAY_OPTIONS_BASE( wxWind
 	m_checkSelFillShapes = new wxCheckBox( this, wxID_ANY, _("Fill selected shapes"), wxDefaultPosition, wxDefaultSize, 0 );
 	bSelectionSizer->Add( m_checkSelFillShapes, 0, wxEXPAND|wxBOTTOM|wxRIGHT|wxLEFT, 5 );
 
+	m_checkShowNetCollisions = new wxCheckBox( this, wxID_ANY, _("Show net collision markers when dragging"), wxDefaultPosition, wxDefaultSize, 0 );
+	m_checkShowNetCollisions->SetValue(true);
+	m_checkShowNetCollisions->SetToolTip( _("Highlight connections that would be created or broken while dragging items") );
+
+	bSelectionSizer->Add( m_checkShowNetCollisions, 0, wxEXPAND|wxBOTTOM|wxRIGHT|wxLEFT, 5 );
+
 	wxGridBagSizer* gbSizer1;
 	gbSizer1 = new wxGridBagSizer( 2, 5 );
 	gbSizer1->SetFlexibleDirection( wxBOTH );

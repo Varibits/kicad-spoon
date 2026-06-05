@@ -450,6 +450,9 @@ EESCHEMA_SETTINGS::EESCHEMA_SETTINGS() :
     m_params.emplace_back( new PARAM<double>( "selection.highlight_netclass_colors_alpha",
             &m_Selection.highlight_netclass_colors_alpha, 0.6, 0, 1 ) );
 
+    m_params.emplace_back( new PARAM<bool>( "selection.drag_net_collision_markers",
+            &m_Selection.drag_net_collision_markers, true ) );
+
     m_params.emplace_back( new PARAM<int>( "selection.drag_net_collision_width",
             &m_Selection.drag_net_collision_width, 4, 1, 50 ) );
 
