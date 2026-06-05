@@ -847,7 +847,9 @@ SCH_SHAPE* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadArc( LINE_READER& aReader )
 
     wxCHECK_MSG( strCompare( "A", line, &line ), nullptr, "Invalid arc definition" );
 
-    SCH_SHAPE* arc = new SCH_SHAPE( SHAPE_T::ARC, LAYER_DEVICE );
+    // unique_ptr so a THROW_IO_ERROR from any parseInt() below frees the partially-built
+    // shape instead of leaking it.
+    std::unique_ptr<SCH_SHAPE> arc = std::make_unique<SCH_SHAPE>( SHAPE_T::ARC, LAYER_DEVICE );
 
     VECTOR2I center;
 
@@ -924,7 +926,7 @@ SCH_SHAPE* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadArc( LINE_READER& aReader )
     // causing false ERC "symbol mismatch" warnings after save and reopen.
     arc->SetArcGeometry( arc->GetStart(), arc->GetArcMid(), arc->GetEnd() );
 
-    return arc;
+    return arc.release();
 }
 
 
@@ -934,7 +936,9 @@ SCH_SHAPE* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadCircle( LINE_READER& aReader )
 
     wxCHECK_MSG( strCompare( "C", line, &line ), nullptr, "Invalid circle definition" );
 
-    SCH_SHAPE* circle = new SCH_SHAPE( SHAPE_T::CIRCLE, LAYER_DEVICE );
+    // unique_ptr so a THROW_IO_ERROR from any parseInt() below frees the partially-built
+    // shape instead of leaking it.
+    std::unique_ptr<SCH_SHAPE> circle = std::make_unique<SCH_SHAPE>( SHAPE_T::CIRCLE, LAYER_DEVICE );
 
     VECTOR2I center;
 
@@ -956,7 +960,7 @@ SCH_SHAPE* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadCircle( LINE_READER& aReader )
     if( *line != 0 )
         circle->SetFillMode( parseFillMode( aReader, line, &line ) );
 
-    return circle;
+    return circle.release();
 }
 
 
@@ -1005,19 +1009,22 @@ SCH_ITEM* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadText( LINE_READER& aReader,
         str.Replace( "''", "\"" );
     }
 
-    SCH_ITEM* sch_item = nullptr;
-    EDA_TEXT* eda_text = nullptr;
+    // Owned via unique_ptr so the property parsing further down (which can THROW via
+    // SCH_PARSE_ERROR / parseChar) frees the item instead of leaking it.  eda_text is a
+    // non-owning view of the same object.
+    std::unique_ptr<SCH_ITEM> sch_item;
+    EDA_TEXT*                 eda_text = nullptr;
 
     if( !visible )
     {
         SCH_FIELD* field = new SCH_FIELD( nullptr, FIELD_T::USER );
-        sch_item = field;
+        sch_item.reset( field );
         eda_text = field;
     }
     else
     {
         SCH_TEXT* sch_text = new SCH_TEXT( center, str, LAYER_DEVICE );
-        sch_item = sch_text;
+        sch_item.reset( sch_text );
         eda_text = sch_text;
     }
 
@@ -1070,7 +1077,7 @@ SCH_ITEM* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadText( LINE_READER& aReader,
         }
     }
 
-    return sch_item;
+    return sch_item.release();
 }
 
 
@@ -1080,7 +1087,9 @@ SCH_SHAPE* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadRect( LINE_READER& aReader )
 
     wxCHECK_MSG( strCompare( "S", line, &line ), nullptr, "Invalid rectangle definition" );
 
-    SCH_SHAPE* rectangle = new SCH_SHAPE( SHAPE_T::RECTANGLE, LAYER_DEVICE );
+    // unique_ptr so a THROW_IO_ERROR from any parseInt()/parseFillMode() below frees the
+    // partially-built shape instead of leaking it.
+    std::unique_ptr<SCH_SHAPE> rectangle = std::make_unique<SCH_SHAPE>( SHAPE_T::RECTANGLE, LAYER_DEVICE );
 
     VECTOR2I pos;
 
@@ -1106,7 +1115,7 @@ SCH_SHAPE* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadRect( LINE_READER& aReader )
     if( *line != 0 )
         rectangle->SetFillMode( parseFillMode( aReader, line, &line ) );
 
-    return rectangle;
+    return rectangle.release();
 }
 
 
@@ -1268,7 +1277,9 @@ SCH_PIN* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadPin( std::unique_ptr<LIB_SYMBOL>& aS
                            aReader.LineNumber(), pos );
     }
 
-    SCH_PIN* pin = new SCH_PIN( aSymbol.get(),
+    // unique_ptr so a THROW_PARSE_ERROR from the attribute parsing below frees the pin
+    // instead of leaking it.
+    std::unique_ptr<SCH_PIN> pin = std::make_unique<SCH_PIN>( aSymbol.get(),
                                 ConvertToNewOverbarNotation( name ),
                                 ConvertToNewOverbarNotation( number ),
                                 orientation,
@@ -1331,7 +1342,7 @@ SCH_PIN* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadPin( std::unique_ptr<LIB_SYMBOL>& aS
         }
     }
 
-    return pin;
+    return pin.release();
 }
 
 
@@ -1341,7 +1352,9 @@ SCH_SHAPE* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadPolyLine( LINE_READER& aReader )
 
     wxCHECK_MSG( strCompare( "P", line, &line ), nullptr, "Invalid poly definition" );
 
-    SCH_SHAPE* polyLine = new SCH_SHAPE( SHAPE_T::POLY, LAYER_DEVICE );
+    // unique_ptr so a THROW_IO_ERROR from any parseInt() below (e.g. a truncated point list)
+    // frees the partially-built shape instead of leaking it.
+    std::unique_ptr<SCH_SHAPE> polyLine = std::make_unique<SCH_SHAPE>( SHAPE_T::POLY, LAYER_DEVICE );
 
     int points = parseInt( aReader, line, &line );
     polyLine->SetUnit( parseInt( aReader, line, &line ) );
@@ -1363,7 +1376,7 @@ SCH_SHAPE* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadPolyLine( LINE_READER& aReader )
     if( *line != 0 )
         polyLine->SetFillMode( parseFillMode( aReader, line, &line ) );
 
-    return polyLine;
+    return polyLine.release();
 }
 
 
@@ -1377,7 +1390,9 @@ SCH_SHAPE* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadBezier( LINE_READER& aReader )
 
     wxCHECK_MSG( points == 4, NULL, "Invalid Bezier curve definition" );
 
-    SCH_SHAPE* bezier = new SCH_SHAPE( SHAPE_T::BEZIER, LAYER_DEVICE );
+    // unique_ptr so a THROW_IO_ERROR from any parseInt() below frees the partially-built
+    // shape instead of leaking it.
+    std::unique_ptr<SCH_SHAPE> bezier = std::make_unique<SCH_SHAPE>( SHAPE_T::BEZIER, LAYER_DEVICE );
 
     bezier->SetUnit( parseInt( aReader, line, &line ) );
     bezier->SetBodyStyle( parseInt( aReader, line, &line ) );
@@ -1409,7 +1424,7 @@ SCH_SHAPE* SCH_IO_KICAD_LEGACY_LIB_CACHE::loadBezier( LINE_READER& aReader )
     if( *line != 0 )
         bezier->SetFillMode( parseFillMode( aReader, line, &line ) );
 
-    return bezier;
+    return bezier.release();
 }
 
 

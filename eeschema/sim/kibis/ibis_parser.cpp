@@ -1191,7 +1191,9 @@ bool IbisParser::parseDvdt( dvdt& aDest, std::string& aString )
             break;
     }
 
-    if( aString.at( i ) == '/' )
+    // If the loop ran to the end without finding '/', i == length(); guard before at( i )
+    // so a slash-less token (anything not "NA") can't throw std::out_of_range.
+    if( i < (int) aString.length() && aString.at( i ) == '/' )
     {
         std::string str1 = aString.substr( 0, i );
         std::string str2 = aString.substr( i + 1, aString.size() - i - 1 );
@@ -3046,8 +3048,12 @@ bool IbisParser::readWaveform( IbisWaveform* aDest, IBIS_WAVEFORM_TYPE aType )
 
     if( m_continue != IBIS_PARSER_CONTINUE::WAVEFORM )
     {
-        wf = new IbisWaveform( m_Reporter );
-        wf->m_type = aType;
+        // Owned by the model/submodel waveform vectors.  wf is a non-owning view of it; it
+        // stays valid because the vector retains a shared_ptr copy after wfPtr goes out of
+        // scope.  On an invalid type/context we simply return (wfPtr frees itself), which
+        // also fixes the previous leak in those error branches.
+        std::shared_ptr<IbisWaveform> wfPtr = std::make_shared<IbisWaveform>( m_Reporter );
+        wfPtr->m_type = aType;
 
         switch( m_context )
         {
@@ -3055,34 +3061,36 @@ bool IbisParser::readWaveform( IbisWaveform* aDest, IBIS_WAVEFORM_TYPE aType )
             switch( aType )
             {
             case IBIS_WAVEFORM_TYPE::FALLING:
-                m_currentModel->m_fallingWaveforms.push_back( wf );
+                m_currentModel->m_fallingWaveforms.push_back( wfPtr );
                 break;
             case IBIS_WAVEFORM_TYPE::RISING:
-                m_currentModel->m_risingWaveforms.push_back( wf );
+                m_currentModel->m_risingWaveforms.push_back( wfPtr );
                 break;
             default:
                 wxLogMessage( "Invalid waveform type: %i", (int) aType );
-                status = false;
+                return false;
             }
             break;
         case IBIS_PARSER_CONTEXT::SUBMODEL:
             switch( aType )
             {
             case IBIS_WAVEFORM_TYPE::FALLING:
-                m_currentSubmodel->m_fallingWaveforms.push_back( wf );
+                m_currentSubmodel->m_fallingWaveforms.push_back( wfPtr );
                 break;
             case IBIS_WAVEFORM_TYPE::RISING:
-                m_currentSubmodel->m_risingWaveforms.push_back( wf );
+                m_currentSubmodel->m_risingWaveforms.push_back( wfPtr );
                 break;
             default:
                 wxLogMessage( "Invalid waveform type: %i", (int) aType );
-                status = false;
+                return false;
             }
             break;
         default:
             wxLogMessage( "Invalid context for waveform: %i", (int) m_context );
             return false;
         }
+
+        wf = wfPtr.get();
     }
     else
     {

@@ -181,7 +181,18 @@ static inline void handleNodeForParse( tao::pegtl::parse_tree::node& aNode,
     }
     else if( aNode.is_type<SIM_VALUE_PARSER::exponent>() )
     {
-        aParseResult.exponent = std::stoi( aNode.string() );
+        // The grammar accepts arbitrarily long digit runs, so a huge exponent (e.g. "1e999...")
+        // makes std::stoi throw std::out_of_range.  Catch it like the significand parse above
+        // (the outer Parse() catch only handles std::invalid_argument).
+        try
+        {
+            aParseResult.exponent = std::stoi( aNode.string() );
+        }
+        catch( const std::exception& )
+        {
+            aParseResult.isOk = false;
+        }
+
         aParseResult.isEmpty = false;
     }
     else if( aNode.is_type<SIM_VALUE_PARSER::unitPrefix<ValueType, Notation>>() )

@@ -760,6 +760,15 @@ LTSPICE_SCHEMATIC::LT_SYMBOL LTSPICE_SCHEMATIC::SymbolBuilder( const wxString& a
             wxString name = tokens[1];
             wxString Value = tokens[2];
 
+            // A PINATTR must follow a PIN.  Guard against a malformed .asy whose PINATTR
+            // appears with no preceding PIN, which would make .back() undefined behavior.
+            if( lt_symbol.Pins.empty() )
+            {
+                THROW_IO_ERROR( wxString::Format(
+                        _( "Unexpected PINATTR with no preceding PIN at line %d in file %s" ),
+                        lineNumber, aAscFileName ) );
+            }
+
             lt_symbol.Pins.back().PinAttribute.insert( { name, Value } );
         }
         else if( element == "SYMBOLTYPE" )
@@ -926,6 +935,16 @@ std::vector<LTSPICE_SCHEMATIC::LT_ASC> LTSPICE_SCHEMATIC::StructureBuilder()
             {
                 tokensSizeRangeCheck( tokens.size(), 6, 6, lineNumber, fileName );
 
+                // A WINDOW modifies the most recently declared SYMBOL.  Guard against a
+                // malformed .asc with a WINDOW before any SYMBOL, which would make the
+                // ascFile.Symbols.back() accesses below undefined behavior.
+                if( ascFile.Symbols.empty() )
+                {
+                    THROW_IO_ERROR( wxString::Format(
+                            _( "Unexpected WINDOW with no preceding SYMBOL at line %d in file %s" ),
+                            lineNumber, fileName ) );
+                }
+
                 wxString number = tokens[1];
                 wxString windowPosX = tokens[2];
                 wxString windowPosY = tokens[3];
@@ -961,6 +980,16 @@ std::vector<LTSPICE_SCHEMATIC::LT_ASC> LTSPICE_SCHEMATIC::StructureBuilder()
             else if( element == "SYMATTR" )
             {
                 tokensSizeRangeCheck( tokens.size(), 3, INT_MAX, lineNumber, fileName );
+
+                // A SYMATTR modifies the most recently declared SYMBOL.  Guard against a
+                // malformed .asc with a SYMATTR before any SYMBOL (ascFile.Symbols.back()
+                // below would otherwise be undefined behavior).
+                if( ascFile.Symbols.empty() )
+                {
+                    THROW_IO_ERROR( wxString::Format(
+                            _( "Unexpected SYMATTR with no preceding SYMBOL at line %d in file %s" ),
+                            lineNumber, fileName ) );
+                }
 
                 aggregateAttributeValue( tokens, 2 );
 
@@ -1162,6 +1191,10 @@ std::vector<LTSPICE_SCHEMATIC::LT_ASC> LTSPICE_SCHEMATIC::StructureBuilder()
             }
             else if( element == "VERSION" )
             {
+                // Unlike the other branches, this one reads tokens[1] directly; validate the
+                // token count first so a bare "VERSION" line can't read out of bounds.
+                tokensSizeRangeCheck( tokens.size(), 2, INT_MAX, lineNumber, fileName );
+
                 wxString versionNumber = tokens[1];
                 if( versionNumber.Contains( '.' ) )
                 {

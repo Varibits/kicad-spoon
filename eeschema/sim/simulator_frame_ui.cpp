@@ -3386,12 +3386,20 @@ void SIMULATOR_FRAME_UI::OnSimRefresh( bool aFinal )
             // The simulator will create noise1 & noise2 on the first run, noise3 and noise4
             // on the second, etc.  The first plot for each run contains the spectral density
             // noise vectors and second contains the integrated noise.
-            long number;
+            // Initialize: ToLong() leaves the target untouched if the name doesn't parse.
+            long number = 0;
             simulator()->CurrentPlotName().Mid( 5 ).ToLong( &number );
 
             for( const std::string& vec : simulator()->AllVectors() )
             {
                 std::vector<double> val_list = simulator()->GetRealVector( vec, 1 );
+
+                // GetRealVector() returns an empty vector for a zero-length or non-real
+                // vector; skip rather than read val_list[0] out of bounds (matches the
+                // guard already present in the ST_OP branch).
+                if( val_list.empty() )
+                    continue;
+
                 wxString            value = SPICE_VALUE( val_list[ 0 ] ).ToSpiceString();
 
                 msg.Printf( wxS( "%s: %sV\n" ), vec, value );

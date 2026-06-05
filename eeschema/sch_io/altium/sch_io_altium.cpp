@@ -858,6 +858,11 @@ void SCH_IO_ALTIUM::CreateAliases()
 
     for( auto& [_, harness] : m_altiumHarnesses )
     {
+        // A harness with no ports has nothing to alias or draw, and the bus-drawing code below
+        // unconditionally dereferences harness.m_ports.front() when isVertical (its default).
+        if( harness.m_ports.empty() )
+            continue;
+
         std::shared_ptr<BUS_ALIAS> alias = std::make_shared<BUS_ALIAS>();
         alias->SetName( harness.m_name );
 
@@ -2827,6 +2832,11 @@ void SCH_IO_ALTIUM::ParsePolygon( const std::map<wxString, wxString>& aPropertie
                                   std::vector<LIB_SYMBOL*>& aSymbol )
 {
     ASCH_POLYGON elem( aProperties );
+
+    // Both branches below close the polygon with elem.points.front(); a malformed record with
+    // no points would make that an out-of-bounds access on an empty vector.
+    if( elem.points.empty() )
+        return;
 
     if( aSymbol.empty() && ShouldPutItemOnSheet( elem.ownerindex ) )
     {

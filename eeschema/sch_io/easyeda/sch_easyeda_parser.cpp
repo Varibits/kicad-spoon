@@ -399,9 +399,17 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
     {
         wxArrayString arr = wxSplit( shapeStr, '~', '\0' );
 
+        // The fields below are read by fixed index; a malformed (truncated) shape string
+        // would otherwise index past the end of arr (out-of-bounds / UB in release builds).
+        if( arr.empty() )
+            continue;
+
         wxString elType = arr[0];
         if( elType == wxS( "PL" ) || elType == wxS( "PG" ) )
         {
+            if( arr.size() < 6 )
+                continue;
+
             wxArrayString  ptArr = wxSplit( arr[1], ' ', '\0' );
             wxString       strokeColor = arr[2];
             double         lineWidth = Convert( arr[3] );
@@ -448,6 +456,9 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
         }
         else if( elType == wxS( "PT" ) ) // Freedraw
         {
+            if( arr.size() < 6 )
+                continue;
+
             wxString   pointsData = arr[1];
             wxString   strokeColor = arr[2];
             double     lineWidth = Convert( arr[3] );
@@ -486,6 +497,9 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
         }
         else if( elType == wxS( "Pimage" ) )
         {
+            if( arr.size() < 11 )
+                continue;
+
             //double   angle = Convert( arr[4] ); // TODO
             VECTOR2D start( Convert( arr[6] ), Convert( arr[7] ) );
             VECTOR2D size( Convert( arr[8] ), Convert( arr[9] ) );
@@ -561,6 +575,9 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
         }
         else if( elType == wxS( "A" ) )
         {
+            if( arr.size() < 7 )
+                continue;
+
             wxString   data = arr[1];
             wxString   strokeColor = arr[3];
             double     lineWidth = Convert( arr[4] );
@@ -626,6 +643,9 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
         }
         else if( elType == wxS( "R" ) )
         {
+            if( arr.size() < 11 )
+                continue;
+
             VECTOR2D start( Convert( arr[1] ), Convert( arr[2] ) );
 
             VECTOR2D cr;
@@ -665,6 +685,9 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
         }
         else if( elType == wxS( "E" ) )
         {
+            if( arr.size() < 9 )
+                continue;
+
             auto circle = std::make_unique<SCH_SHAPE>( SHAPE_T::CIRCLE, LAYER_DEVICE );
 
             VECTOR2D   center( Convert( arr[1] ), Convert( arr[2] ) );
@@ -699,11 +722,23 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
             sepShapeStr.Replace( wxS( "^^" ), wxS( "\n" ) );
 
             wxArrayString segments = wxSplit( sepShapeStr, '\n', '\0' );
+
+            // A pin is described by 5 '^^'-separated segments, each split into '~' fields
+            // below.  Bail out on a malformed/truncated pin rather than index out of bounds.
+            if( segments.size() < 5 )
+                continue;
+
             wxArrayString mainParts = wxSplit( segments[0], '~', '\0' );
             wxArrayString pinDotParts = wxSplit( segments[1], '~', '\0' );
             wxArrayString pinPathColorParts = wxSplit( segments[2], '~', '\0' );
             wxArrayString pinNameParts = wxSplit( segments[3], '~', '\0' );
             wxArrayString pinNumParts = wxSplit( segments[4], '~', '\0' );
+
+            if( mainParts.size() < 6 || pinDotParts.size() < 2 || pinPathColorParts.size() < 1
+                    || pinNameParts.size() < 5 || pinNumParts.size() < 1 )
+            {
+                continue;
+            }
 
             //bool               show = mainParts[1].Lower() != wxS( "none" );
             ELECTRICAL_PINTYPE elecType = ConvertElecType( mainParts[2] );
@@ -775,7 +810,9 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
             int pinUnit = 0;
             int kPinLen = ScaleSize( std::abs( pinLen ) );
 
-            if( segments.size() > 5 )
+            // Need both segments[5] and segments[6], so require at least 7 segments.  The
+            // previous "> 5" test allowed size == 6, reading segments[6] out of bounds.
+            if( segments.size() > 6 )
             {
                 wxArrayString dotParts = wxSplit( segments[5], '~', '\0' );
                 wxArrayString clockParts = wxSplit( segments[6], '~', '\0' );
@@ -843,6 +880,9 @@ void SCH_EASYEDA_PARSER::ParseSymbolShapes( LIB_SYMBOL*                  aSymbol
         }
         else if( elType == wxS( "T" ) )
         {
+            if( arr.size() < 15 )
+                continue;
+
             wxString textType = arr[1];
             VECTOR2D pos( Convert( arr[2] ), Convert( arr[3] ) );
             int      angle = Convert( arr[4] );

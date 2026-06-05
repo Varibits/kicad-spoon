@@ -2143,6 +2143,11 @@ int ERC_TESTER::TestOffGridEndpoints()
     const int gridSize = m_schematic->Settings().m_ConnectionGridSize;
     int       err_count = 0;
 
+    // The modulo operations below would be integer division by zero if the grid size were
+    // ever zero (corrupted settings); bail out defensively.
+    if( gridSize <= 0 )
+        return 0;
+
     for( SCH_SCREEN* screen = m_screens.GetFirst(); screen; screen = m_screens.GetNext() )
     {
         std::vector<SCH_MARKER*> markers;

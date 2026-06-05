@@ -29,6 +29,7 @@
 #include <wx/log.h>
 #include <wx/mstream.h>
 
+#include <advanced_config.h>
 #include <base_units.h>
 #include <bitmap_base.h>
 #include <wildcards_and_files_ext.h>
@@ -453,8 +454,19 @@ void SCH_IO_KICAD_SEXPR::Format( SCH_SHEET* aSheet )
     else
         m_schematic->GetEmbeddedFiles()->ClearEmbeddedFonts();
 
+    int fileVersion = SEXPR_SCHEMATIC_FILE_VERSION;
+
+    // Advanced setting: keep the file at the version it was loaded with, so the (older) KiCad
+    // that created it can still open it.  Only applies to files actually loaded from disk; a new
+    // file has VersionAtLoad == 0 and is written at the current version.
+    if( ADVANCED_CFG::GetCfg().m_PreserveFileVersionOnSave
+            && screen->GetFileFormatVersionAtLoad() > 0 )
+    {
+        fileVersion = screen->GetFileFormatVersionAtLoad();
+    }
+
     m_out->Print( "(kicad_sch (version %d) (generator \"eeschema\") (generator_version %s)",
-                  SEXPR_SCHEMATIC_FILE_VERSION,
+                  fileVersion,
                   m_out->Quotew( GetMajorMinorVersion() ).c_str() );
 
     KICAD_FORMAT::FormatUuid( m_out, screen->m_uuid );

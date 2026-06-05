@@ -48,6 +48,7 @@
 #include <map>
 #include <math.h>
 #include <cstring>
+#include <memory>
 
 
 class IBIS_BASE
@@ -672,8 +673,11 @@ public:
     IVtable                    m_ISSO_PU;
     IVtable                    m_ISSO_PD;
     IVtable                    m_compositeCurrent;
-    std::vector<IbisWaveform*> m_risingWaveforms;
-    std::vector<IbisWaveform*> m_fallingWaveforms;
+    // shared_ptr so these can be copied into KIBIS_MODEL (see KIBIS_MODEL ctor) with shared
+    // ownership instead of aliased raw pointers.  Previously these were raw owning pointers
+    // that were never deleted (one leak per [Rising/Falling Waveform] on every file load).
+    std::vector<std::shared_ptr<IbisWaveform>> m_risingWaveforms;
+    std::vector<std::shared_ptr<IbisWaveform>> m_fallingWaveforms;
     IbisRamp                   m_ramp;
 
     /* Series and Series_switch model data.  For Series models, m_series holds
@@ -730,8 +734,9 @@ public:
     IVtable                    m_GNDPulse;
     IVtable                    m_POWERPulse;
     IbisRamp                   m_ramp;
-    std::vector<IbisWaveform*> m_risingWaveforms;
-    std::vector<IbisWaveform*> m_fallingWaveforms;
+    // shared_ptr to give these owning semantics (they were leaked raw pointers before).
+    std::vector<std::shared_ptr<IbisWaveform>> m_risingWaveforms;
+    std::vector<std::shared_ptr<IbisWaveform>> m_fallingWaveforms;
 
     bool Check() override;
 };

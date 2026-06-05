@@ -594,7 +594,9 @@ void NGSPICE::init_dll()
 #ifdef __WXMAC__
         stdPaths.GetPluginsDir().ToStdString() + "/sim/ngspice/scripts",
         wxFileName( stdPaths.GetExecutablePath() ).GetPath().ToStdString() +
-                "/../../../../../Contents/PlugIns/sim/ngspice/scripts"
+                "/../../../../../Contents/PlugIns/sim/ngspice/scripts",
+        // ^ trailing comma is required: without it this string literal was concatenated
+        //   with "../share/kicad" below into a single malformed path on macOS.
 #endif
         "../share/kicad",
         "../share",

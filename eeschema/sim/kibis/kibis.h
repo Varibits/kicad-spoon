@@ -296,8 +296,10 @@ public:
     IVtable                     m_POWERClamp;
     IVtable                     m_pullup;
     IVtable                     m_pulldown;
-    std::vector<IbisWaveform*>  m_risingWaveforms;
-    std::vector<IbisWaveform*>  m_fallingWaveforms;
+    // shared_ptr: copied (with shared ownership) from the IbisModel these are built from,
+    // rather than aliasing now-owning raw pointers.
+    std::vector<std::shared_ptr<IbisWaveform>>  m_risingWaveforms;
+    std::vector<std::shared_ptr<IbisWaveform>>  m_fallingWaveforms;
     IbisRamp                    m_ramp;
     std::vector<KIBIS_SUBMODEL> m_submodels;
 

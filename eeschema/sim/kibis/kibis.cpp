@@ -450,8 +450,8 @@ std::vector<std::pair<IbisWaveform*, IbisWaveform*>> KIBIS_MODEL::waveformPairs(
     {
         for( size_t j = 0; j < m_fallingWaveforms.size(); j++ )
         {
-            wf1 = m_risingWaveforms.at( i );
-            wf2 = m_fallingWaveforms.at( j );
+            wf1 = m_risingWaveforms.at( i ).get();
+            wf2 = m_fallingWaveforms.at( j ).get();
 
             if( wf1->m_R_fixture == wf2->m_R_fixture && wf1->m_L_fixture == wf2->m_L_fixture
                 && wf1->m_C_fixture == wf2->m_C_fixture && wf1->m_V_fixture == wf2->m_V_fixture
@@ -705,8 +705,10 @@ IbisWaveform KIBIS_MODEL::TrimWaveform( const IbisWaveform& aIn ) const
     const double DCmin = aIn.m_table.m_entries[0].V.value[IBIS_CORNER::MIN];
     const double DCmax = aIn.m_table.m_entries[0].V.value[IBIS_CORNER::MAX];
 
-    if( nbPoints == 2 )
-        return out;
+    // NOTE: a previous "if( nbPoints == 2 ) return out;" here returned an empty waveform for
+    // a perfectly valid 2-point V-T table.  Callers then called .back()/.at(0) on the empty
+    // entries vector (undefined behavior / std::out_of_range).  A 2-point waveform is handled
+    // correctly by the DC-offset loop below, so the special case is removed.
 
     out.m_table.m_entries.clear();
 
@@ -760,6 +762,15 @@ std::string KIBIS_MODEL::generateSquareWave( const std::string& aNode1, const st
 
     IbisWaveform risingWF = TrimWaveform( *( aPair.first ) );
     IbisWaveform fallingWF = TrimWaveform( *( aPair.second ) );
+
+    // TrimWaveform returns an empty waveform for an input with fewer than two points.  Guard
+    // before the .back()/.at() accesses below so a degenerate waveform can't crash us.
+    if( risingWF.m_table.m_entries.size() < 2 || fallingWF.m_table.m_entries.size() < 2 )
+    {
+        Report( _( "Waveform has too few points to generate a square wave" ),
+                RPT_SEVERITY_ERROR );
+        return simul;
+    }
 
     double deltaR = risingWF.m_table.m_entries.back().V.value[supply]
                     - risingWF.m_table.m_entries.at( 0 ).V.value[supply];

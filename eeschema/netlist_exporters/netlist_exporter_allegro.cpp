@@ -306,18 +306,24 @@ void NETLIST_EXPORTER_ALLEGRO::toAllegroPackages()
         m_componentGroups.insert( std::pair<int, std::pair<SCH_SYMBOL*,
                                   SCH_SHEET_PATH>>( groupCount, first_ele ) );
 
-        for( auto it = m_orderedSymbolsSheetpath.begin(); it != m_orderedSymbolsSheetpath.end();
-             ++it )
+        // Manual iterator management: erase() returns the next element, so we must not also
+        // ++it in that case.  The previous code did "it = erase(it); it--;" which, when it
+        // was begin(), decremented before begin() -- undefined behavior on a deque iterator.
+        auto it = m_orderedSymbolsSheetpath.begin();
+
+        while( it != m_orderedSymbolsSheetpath.end() )
         {
             if( it->first->GetValue( false, &it->second, false )
                 != first_ele.first->GetValue( false, &first_ele.second, false ) )
             {
+                ++it;
                 continue;
             }
 
             if( it->first->GetFootprintFieldText( false, &it->second, false )
                 != first_ele.first->GetFootprintFieldText( false, &first_ele.second, false ) )
             {
+                ++it;
                 continue;
             }
 
@@ -329,11 +335,10 @@ void NETLIST_EXPORTER_ALLEGRO::toAllegroPackages()
                 m_componentGroups.insert( std::pair<int, std::pair<SCH_SYMBOL*,
                                           SCH_SHEET_PATH>>( groupCount, ( *it ) ) );
                 it = m_orderedSymbolsSheetpath.erase( it );
-
-                if( m_orderedSymbolsSheetpath.size() == 0 )
-                    break;
-                else
-                    it--;   // we want to test the new it element, so compensate the next ++it
+            }
+            else
+            {
+                ++it;
             }
         }
         groupCount++;
@@ -362,7 +367,9 @@ void NETLIST_EXPORTER_ALLEGRO::toAllegroPackages()
         wxString footprintText = sym->GetFootprintFieldText( false, &sheetPath, false);
         wxString deviceType = valueText + wxString("_") + footprintText;
 
-        while( deviceType.GetChar(deviceType.Length()-1) == '_' )
+        // Guard against an empty string: when both value and footprint are empty deviceType
+        // is "_", and after removing it Length()-1 would underflow to (size_t)-1.
+        while( !deviceType.IsEmpty() && deviceType.GetChar( deviceType.Length() - 1 ) == '_' )
         {
             deviceType.RemoveLast();
         }
@@ -761,7 +768,10 @@ void NETLIST_EXPORTER_ALLEGRO::toAllegroNets()
 
 wxString NETLIST_EXPORTER_ALLEGRO::removeTailDigits( wxString aString )
 {
-    while( ( aString.GetChar( aString.Length() - 1 ) >= '0' )
+    // !IsEmpty() guard: an empty or all-digit string would otherwise underflow Length()-1
+    // to (size_t)-1 and read out of bounds.
+    while( !aString.IsEmpty()
+           && ( aString.GetChar( aString.Length() - 1 ) >= '0' )
            && ( aString.GetChar( aString.Length() - 1 ) <= '9' ) )
     {
         aString.RemoveLast();
@@ -775,7 +785,9 @@ unsigned int NETLIST_EXPORTER_ALLEGRO::extractTailNumber( wxString aString )
 {
     wxString numString;
 
-    while( ( aString.GetChar( aString.Length() - 1 ) >= '0' )
+    // !IsEmpty() guard: an all-digit (or empty) string would otherwise underflow Length()-1.
+    while( !aString.IsEmpty()
+           && ( aString.GetChar( aString.Length() - 1 ) >= '0' )
            && ( aString.GetChar( aString.Length() - 1 ) <= '9' ) )
     {
         numString.insert( 0, aString.GetChar( aString.Length() - 1 ) );
