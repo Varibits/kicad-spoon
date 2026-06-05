@@ -631,6 +631,33 @@ bool SCH_SELECTION_TOOL::Init()
     auto crossProbingSelection = SCH_CONDITIONS::MoreThan( 0 ) && SCH_CONDITIONS::HasTypes( crossProbingTypes );
     auto tableCellSelection =    SCH_CONDITIONS::MoreThan( 0 ) && SCH_CONDITIONS::OnlyTypes( tableCellTypes );
     auto multiplePinsSelection = SCH_CONDITIONS::MoreThan( 1 ) && SCH_CONDITIONS::OnlyTypes( { SCH_PIN_T } );
+
+    // True if a single selected subsheet's symbols already carry stored PCB placement data.
+    SELECTION_CONDITION sheetHasPlacements =
+            []( const SELECTION& aSel ) -> bool
+            {
+                if( aSel.GetSize() != 1 )
+                    return false;
+
+                SCH_SHEET* sheet = dynamic_cast<SCH_SHEET*>( aSel.Front() );
+
+                if( !sheet || !sheet->GetScreen() )
+                    return false;
+
+                for( SCH_ITEM* item : sheet->GetScreen()->Items().OfType( SCH_SYMBOL_T ) )
+                {
+                    if( static_cast<SCH_SYMBOL*>( item )->GetField( wxT( "PCB_Placement" ) ) )
+                        return true;
+                }
+
+                return false;
+            };
+
+    SELECTION_CONDITION sheetNoPlacements =
+            [sheetHasPlacements]( const SELECTION& aSel )
+            {
+                return !sheetHasPlacements( aSel );
+            };
     // clang-format on
 
     auto schEditSheetPageNumberCondition =
@@ -799,6 +826,9 @@ bool SCH_SELECTION_TOOL::Init()
     menu.AddItem( SCH_ACTIONS::placeSheetPin,         sheetSelection && SCH_CONDITIONS::Idle, 250 );
     menu.AddItem( SCH_ACTIONS::autoplaceAllSheetPins, sheetSelection && SCH_CONDITIONS::Idle, 250 );
     menu.AddItem( SCH_ACTIONS::syncSheetPins,         sheetSelection && SCH_CONDITIONS::Idle, 250 );
+    menu.AddItem( SCH_ACTIONS::importPcbPlacements,   sheetSelection && sheetNoPlacements && SCH_CONDITIONS::Idle, 250 );
+    menu.AddItem( SCH_ACTIONS::syncPcbPlacements,     sheetSelection && sheetHasPlacements && SCH_CONDITIONS::Idle, 250 );
+    menu.AddItem( SCH_ACTIONS::placeComponentsOnPcb,  sheetSelection && sheetHasPlacements && SCH_CONDITIONS::Idle, 250 );
     menu.AddItem( SCH_ACTIONS::swapPinLabels,         multiplePinsSelection && schEditCondition && SCH_CONDITIONS::Idle, 250 );
     menu.AddItem( SCH_ACTIONS::swapUnitLabels,        multipleUnitsSelection && schEditCondition && SCH_CONDITIONS::Idle, 250 );
     menu.AddItem( SCH_ACTIONS::swapPins,              multiplePinsSelection && schEditCondition && SCH_CONDITIONS::Idle && allowPinSwaps, 250 );

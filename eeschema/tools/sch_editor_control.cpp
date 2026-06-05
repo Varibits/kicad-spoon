@@ -3674,6 +3674,204 @@ int SCH_EDITOR_CONTROL::RenumberSelectionToPCB( const TOOL_EVENT& aEvent )
 }
 
 
+// Hidden symbol field that stores a component's PCB placement relative to its sheet's top-left
+// component, as "dx,dy,rot,side" (dx/dy in board internal units, rot in degrees, side F/B).
+static const wxString PCB_PLACEMENT_FIELD = wxT( "PCB_Placement" );
+
+
+bool SCH_EDITOR_CONTROL::SheetHasStoredPlacements( SCH_SHEET* aSheet )
+{
+    if( !aSheet || !aSheet->GetScreen() )
+        return false;
+
+    for( SCH_ITEM* item : aSheet->GetScreen()->Items().OfType( SCH_SYMBOL_T ) )
+    {
+        if( static_cast<SCH_SYMBOL*>( item )->GetField( PCB_PLACEMENT_FIELD ) )
+            return true;
+    }
+
+    return false;
+}
+
+
+int SCH_EDITOR_CONTROL::ImportPcbPlacements( const TOOL_EVENT& aEvent )
+{
+    SCH_SELECTION_TOOL* selTool = m_toolMgr->GetTool<SCH_SELECTION_TOOL>();
+
+    if( !selTool || selTool->GetSelection().GetSize() != 1 )
+        return 0;
+
+    SCH_SHEET* sheet = dynamic_cast<SCH_SHEET*>( selTool->GetSelection().Front() );
+
+    if( !sheet || !sheet->GetScreen() )
+        return 0;
+
+    SCH_SHEET_PATH subPath = m_frame->GetCurrentSheet();
+    subPath.push_back( sheet );
+
+    std::vector<std::pair<SCH_SYMBOL*, wxString>> syms;
+
+    for( SCH_ITEM* item : sheet->GetScreen()->Items().OfType( SCH_SYMBOL_T ) )
+    {
+        SCH_SYMBOL* sym = static_cast<SCH_SYMBOL*>( item );
+        wxString    ref = sym->GetRef( &subPath, true );
+
+        if( !ref.IsEmpty() )
+            syms.emplace_back( sym, ref );
+    }
+
+    if( syms.empty() )
+        return 0;
+
+    // Ask the board editor for the current footprint positions.
+    std::string payload;
+
+    for( const auto& [sym, ref] : syms )
+        payload += ref.ToStdString() + "\n";
+
+    m_frame->Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_PCB_GET_PLACEMENTS, payload, m_frame );
+
+    struct PLACEMENT { wxLongLong_t x = 0, y = 0; double rot = 0.0; wxString side; };
+    std::map<wxString, PLACEMENT> placements;
+
+    for( const wxString& line : wxSplit( wxString::FromUTF8( payload ), '\n', '\0' ) )
+    {
+        wxArrayString tok = wxSplit( line, ' ', '\0' );
+
+        if( tok.GetCount() < 5 )
+            continue;
+
+        PLACEMENT p;
+        tok[1].ToLongLong( &p.x );
+        tok[2].ToLongLong( &p.y );
+        tok[3].ToDouble( &p.rot );
+        p.side = tok[4];
+        placements[tok[0]] = p;
+    }
+
+    if( placements.empty() )
+    {
+        m_frame->ShowInfoBarError( _( "No matching footprints found on the board. Make sure the "
+                                      "PCB editor is open and the board is up to date." ) );
+        return 0;
+    }
+
+    // Anchor on the top-left-most footprint (smallest x + y).
+    wxLongLong_t anchorX = 0, anchorY = 0;
+    bool         first = true;
+
+    for( const auto& [ref, p] : placements )
+    {
+        if( first || ( p.x + p.y ) < ( anchorX + anchorY ) )
+        {
+            anchorX = p.x;
+            anchorY = p.y;
+            first = false;
+        }
+    }
+
+    SCH_COMMIT commit( m_toolMgr );
+    int        stored = 0;
+
+    for( const auto& [sym, ref] : syms )
+    {
+        auto it = placements.find( ref );
+
+        if( it == placements.end() )
+            continue;
+
+        const PLACEMENT& p = it->second;
+        wxString value = wxString::Format( wxT( "%lld,%lld,%g,%s" ),
+                                           (long long) ( p.x - anchorX ),
+                                           (long long) ( p.y - anchorY ), p.rot, p.side );
+
+        commit.Modify( sym, sheet->GetScreen() );
+
+        SCH_FIELD* field = sym->GetField( PCB_PLACEMENT_FIELD );
+
+        if( !field )
+            field = sym->AddField( SCH_FIELD( sym, FIELD_T::USER, PCB_PLACEMENT_FIELD ) );
+
+        if( field )
+        {
+            field->SetText( value );
+            field->SetVisible( false );
+        }
+
+        stored++;
+    }
+
+    if( stored )
+        commit.Push( _( "Import PCB Placements" ) );
+
+    m_frame->ShowInfoBarMsg( wxString::Format( _( "Stored PCB placement for %d component(s)." ),
+                                               stored ) );
+
+    return 0;
+}
+
+
+int SCH_EDITOR_CONTROL::PlaceComponentsOnPcb( const TOOL_EVENT& aEvent )
+{
+    SCH_SELECTION_TOOL* selTool = m_toolMgr->GetTool<SCH_SELECTION_TOOL>();
+
+    if( !selTool || selTool->GetSelection().GetSize() != 1 )
+        return 0;
+
+    SCH_SHEET* sheet = dynamic_cast<SCH_SHEET*>( selTool->GetSelection().Front() );
+
+    if( !sheet || !sheet->GetScreen() )
+        return 0;
+
+    SCH_SHEET_PATH subPath = m_frame->GetCurrentSheet();
+    subPath.push_back( sheet );
+
+    wxString body;
+    wxString anchorRef;
+
+    for( SCH_ITEM* item : sheet->GetScreen()->Items().OfType( SCH_SYMBOL_T ) )
+    {
+        SCH_SYMBOL* sym = static_cast<SCH_SYMBOL*>( item );
+        SCH_FIELD*  field = sym->GetField( PCB_PLACEMENT_FIELD );
+
+        if( !field )
+            continue;
+
+        wxString ref = sym->GetRef( &subPath, true );
+
+        if( ref.IsEmpty() )
+            continue;
+
+        wxArrayString tok = wxSplit( field->GetText(), ',', '\0' );
+
+        if( tok.GetCount() < 4 )
+            continue;
+
+        long dx = 0, dy = 0;
+        tok[0].ToLong( &dx );
+        tok[1].ToLong( &dy );
+
+        body += wxString::Format( wxT( "%s %s %s %s %s\n" ), ref, tok[0], tok[1], tok[2], tok[3] );
+
+        if( dx == 0 && dy == 0 )
+            anchorRef = ref;
+    }
+
+    if( anchorRef.IsEmpty() || body.IsEmpty() )
+    {
+        m_frame->ShowInfoBarError( _( "This sheet has no stored PCB placements yet." ) );
+        return 0;
+    }
+
+    std::string payload = ( anchorRef + wxT( "\n" ) + body ).ToStdString();
+    m_frame->Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_PCB_PLACE_FOOTPRINTS, payload, m_frame );
+
+    m_frame->ShowInfoBarMsg( _( "Sent component placements to the board editor." ) );
+
+    return 0;
+}
+
+
 int SCH_EDITOR_CONTROL::ShowCvpcb( const TOOL_EVENT& aEvent )
 {
     m_frame->OnOpenCvpcb();
@@ -4275,6 +4473,9 @@ void SCH_EDITOR_CONTROL::setTransitions()
     Go( &SCH_EDITOR_CONTROL::Annotate,                SCH_ACTIONS::annotate.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::IncrementAnnotations,    SCH_ACTIONS::incrementAnnotations.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::RenumberSelectionToPCB,  SCH_ACTIONS::renumberSelectionToPCB.MakeEvent() );
+    Go( &SCH_EDITOR_CONTROL::ImportPcbPlacements,      SCH_ACTIONS::importPcbPlacements.MakeEvent() );
+    Go( &SCH_EDITOR_CONTROL::ImportPcbPlacements,      SCH_ACTIONS::syncPcbPlacements.MakeEvent() );
+    Go( &SCH_EDITOR_CONTROL::PlaceComponentsOnPcb,     SCH_ACTIONS::placeComponentsOnPcb.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::EditSymbolFields,        SCH_ACTIONS::editSymbolFields.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::EditSymbolLibraryLinks,  SCH_ACTIONS::editSymbolLibraryLinks.MakeEvent() );
     Go( &SCH_EDITOR_CONTROL::ShowPcbNew,              SCH_ACTIONS::showPcbNew.MakeEvent() );

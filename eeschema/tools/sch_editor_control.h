@@ -139,6 +139,14 @@ public:
     int IncrementAnnotations( const TOOL_EVENT& aEvent );
     ///< Renumber the selected symbols from a chosen start number, then forward-annotate to PCB.
     int RenumberSelectionToPCB( const TOOL_EVENT& aEvent );
+    ///< Store the selected subsheet's components' PCB placements (relative) into hidden fields.
+    int ImportPcbPlacements( const TOOL_EVENT& aEvent );
+    ///< Re-apply the selected subsheet's stored relative placements to the board.
+    int PlaceComponentsOnPcb( const TOOL_EVENT& aEvent );
+
+    /// True if the given subsheet's symbols already carry stored PCB placement data.
+    static bool SheetHasStoredPlacements( SCH_SHEET* aSheet );
+
     int EditSymbolFields( const TOOL_EVENT& aEvent );
     int EditSymbolLibraryLinks( const TOOL_EVENT& aEvent );
     int ShowPcbNew( const TOOL_EVENT& aEvent );

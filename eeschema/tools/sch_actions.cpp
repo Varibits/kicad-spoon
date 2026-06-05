@@ -1244,6 +1244,26 @@ TOOL_ACTION SCH_ACTIONS::renumberSelectionToPCB( TOOL_ACTION_ARGS()
         .Icon( BITMAPS::annotate_increment )
         );
 
+TOOL_ACTION SCH_ACTIONS::importPcbPlacements( TOOL_ACTION_ARGS()
+        .Name( "eeschema.EditorControl.importPcbPlacements" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Import PCB Placements" ) )
+        .Tooltip( _( "Store each component's PCB position (relative to the sheet's top-left "
+                     "component) in a hidden field so the layout can be re-applied later" ) ) );
+
+TOOL_ACTION SCH_ACTIONS::syncPcbPlacements( TOOL_ACTION_ARGS()
+        .Name( "eeschema.EditorControl.syncPcbPlacements" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Sync Placement from PCB" ) )
+        .Tooltip( _( "Re-read the current PCB positions and update this sheet's stored relative "
+                     "placements" ) ) );
+
+TOOL_ACTION SCH_ACTIONS::placeComponentsOnPcb( TOOL_ACTION_ARGS()
+        .Name( "eeschema.EditorControl.placeComponentsOnPcb" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Place Components on PCB" ) )
+        .Tooltip( _( "Apply this sheet's stored relative component placements to the board" ) ) );
+
 TOOL_ACTION SCH_ACTIONS::schematicSetup( TOOL_ACTION_ARGS()
         .Name( "eeschema.EditorControl.schematicSetup" )
         .Scope( AS_GLOBAL )

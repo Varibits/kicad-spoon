@@ -162,6 +162,12 @@ public:
     // Renumber the selected symbols from a chosen start number, then push the new reference
     // designators to the board via forward annotation.
     static TOOL_ACTION renumberSelectionToPCB;
+    // Store a subsheet's components' PCB positions (relative to the top-left one) in hidden fields.
+    static TOOL_ACTION importPcbPlacements;
+    // Same as importPcbPlacements, but shown (re-labeled) when placements already exist.
+    static TOOL_ACTION syncPcbPlacements;
+    // Re-apply a subsheet's stored relative component placements to the board.
+    static TOOL_ACTION placeComponentsOnPcb;
     static TOOL_ACTION editSymbolFields;
     static TOOL_ACTION editSymbolLibraryLinks;
     static TOOL_ACTION showLibFieldsTable;

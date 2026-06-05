@@ -33,6 +33,7 @@
 
 #include <wx/tokenzr.h>
 #include <board.h>
+#include <board_commit.h>
 #include <board_design_settings.h>
 #include <fmt.h>
 #include <footprint.h>
@@ -623,6 +624,95 @@ void PCB_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
 
         netlist.Format( "pcb_netlist", &sf, 0, CTL_OMIT_FILTERS );
         payload = sf.GetString();
+        break;
+    }
+
+    case MAIL_PCB_GET_PLACEMENTS:
+    {
+        // Reply with one "ref x y rot side" line per requested reference that exists on the board.
+        // Coordinates are raw board internal units; the schematic treats them opaquely (it only
+        // subtracts to make them relative and sends them back), so no unit conversion is needed.
+        wxString out;
+
+        for( const wxString& line : wxSplit( wxString::FromUTF8( payload ), '\n', '\0' ) )
+        {
+            wxString ref = line;
+            ref.Trim( true ).Trim( false );
+
+            if( ref.IsEmpty() )
+                continue;
+
+            if( FOOTPRINT* fp = GetBoard()->FindFootprintByReference( ref ) )
+            {
+                out += wxString::Format( wxT( "%s %lld %lld %g %s\n" ), ref,
+                                         (long long) fp->GetPosition().x,
+                                         (long long) fp->GetPosition().y,
+                                         fp->GetOrientation().AsDegrees(),
+                                         fp->IsFlipped() ? wxT( "B" ) : wxT( "F" ) );
+            }
+        }
+
+        payload = out.ToStdString();
+        break;
+    }
+
+    case MAIL_PCB_PLACE_FOOTPRINTS:
+    {
+        // payload: first line is the anchor reference, then "ref dx dy rot side" lines (dx/dy are
+        // relative to the anchor in board internal units).  Each footprint is placed at the
+        // anchor's *current* board position plus its offset, preserving the stored group layout.
+        wxArrayString lines = wxSplit( wxString::FromUTF8( payload ), '\n', '\0' );
+
+        if( lines.IsEmpty() )
+            break;
+
+        wxString anchorRef = lines[0];
+        anchorRef.Trim( true ).Trim( false );
+
+        FOOTPRINT* anchor = GetBoard()->FindFootprintByReference( anchorRef );
+
+        if( !anchor )
+            break;
+
+        VECTOR2I     anchorPos = anchor->GetPosition();
+        BOARD_COMMIT commit( this );
+        bool         changed = false;
+
+        for( size_t ii = 1; ii < lines.GetCount(); ++ii )
+        {
+            wxArrayString tok = wxSplit( lines[ii], ' ', '\0' );
+
+            if( tok.GetCount() < 5 )
+                continue;
+
+            FOOTPRINT* fp = GetBoard()->FindFootprintByReference( tok[0] );
+
+            if( !fp )
+                continue;
+
+            long   dx = 0, dy = 0;
+            double rot = 0.0;
+            tok[1].ToLong( &dx );
+            tok[2].ToLong( &dy );
+            tok[3].ToDouble( &rot );
+            bool back = tok[4] == wxT( "B" );
+
+            commit.Modify( fp );
+
+            if( fp->IsFlipped() != back )
+                fp->SetLayerAndFlip( back ? B_Cu : F_Cu );
+
+            fp->SetPosition( VECTOR2I( anchorPos.x + dx, anchorPos.y + dy ) );
+            fp->SetOrientation( EDA_ANGLE( rot, DEGREES_T ) );
+            changed = true;
+        }
+
+        if( changed )
+        {
+            commit.Push( _( "Place Components from Schematic" ) );
+            GetCanvas()->Refresh();
+        }
+
         break;
     }
 

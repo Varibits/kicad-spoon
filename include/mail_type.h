@@ -58,7 +58,9 @@ enum MAIL_T
     MAIL_RELOAD_LIB,           // Reload Library List if one was added
     MAIL_RELOAD_PLUGINS,       // Reload python plugins
     MAIL_REFRESH_SYMBOL,       // Refresh symbol in symbol viewer
-    MAIL_SCH_NAVIGATE_TO_SHEET // Navigate to sheet by filename if in hierarchy
+    MAIL_SCH_NAVIGATE_TO_SHEET,// Navigate to sheet by filename if in hierarchy
+    MAIL_PCB_GET_PLACEMENTS,   // SCH->PCB: fetch footprint x/y/rot/side for given references
+    MAIL_PCB_PLACE_FOOTPRINTS  // SCH->PCB: place footprints from stored relative positions
 };
 
 #endif  // MAIL_TYPE_H_
