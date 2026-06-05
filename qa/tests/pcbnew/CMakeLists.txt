@@ -53,9 +53,10 @@ set( QA_PCBNEW_SRCS
     test_graphics_load_save.cpp
     test_graphics_import_mgr.cpp
     test_group_load_save.cpp
-    test_headless_board_context.cpp
+    test_headless_pcb_context.cpp
     test_history_autosave.cpp
     test_footprint.cpp
+    test_footprint_library_adapter.cpp
     test_footprint_load_save.cpp
     test_footprint_realignment.cpp
     test_footprint_rescue_layer.cpp
@@ -115,6 +116,7 @@ set( QA_PCBNEW_SRCS
     drc/test_drc_courtyard_overlap.cpp
     drc/test_drc_regressions.cpp
     drc/test_drc_issue23469.cpp
+    drc/test_drc_issue24525.cpp
     drc/test_drc_solder_mask_expansion.cpp
     drc/test_drc_copper_conn.cpp
     drc/test_drc_copper_graphics.cpp
@@ -154,6 +156,7 @@ set( QA_PCBNEW_SRCS
     drc/test_drc_creepage_issue23658.cpp
     drc/test_drc_creepage_issue23578.cpp
     drc/test_drc_creepage_issue24286.cpp
+    drc/test_drc_creepage_issue24523.cpp
     drc/test_drc_invalid_outline_issue24078.cpp
     drc/test_drc_invalid_outline_issue24241.cpp
     drc/test_drc_silk_rule_area_issue24177.cpp
@@ -203,6 +206,12 @@ set( QA_PCBNEW_SRCS
 
     group_saveload.cpp
 )
+
+# DipTrace PCB benchmark tests that exercise proprietary reference designs kept outside the source
+# tree. The file is intentionally not committed; include it only when a developer has it.
+if( EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pcb_io/diptrace/test_diptrace_benchmarks_local.cpp" )
+    list( APPEND QA_PCBNEW_SRCS pcb_io/diptrace/test_diptrace_benchmarks_local.cpp )
+endif()
 
 if( WIN32 )
     # We want to declare a resource manifest on Windows to enable UTF8 mode
@@ -353,7 +362,8 @@ set( PCBNEW_CREEPAGE_TESTS
 :CreepagePerformanceIssue21482\
 :CreepageDualSlotsIssue23364\
 :CreepageNPTHSlotIssue23389\
-:CreepagePathStartPointIssue23576" )
+:CreepagePathStartPointIssue23576\
+:CreepageTwoNPTHSlotsIssue24523" )
 
 # IPC-2581 export tests (~15s)
 set( PCBNEW_IPC2581_TESTS "Ipc2581Export" )
@@ -433,6 +443,7 @@ set( PCBNEW_EXCLUDED_FROM_OTHER
 :!CreepageDualSlotsIssue23364\
 :!CreepageNPTHSlotIssue23389\
 :!CreepagePathStartPointIssue23576\
+:!CreepageTwoNPTHSlotsIssue24523\
 :!Ipc2581Export\
 :!FailedToCleanRegressionTests\
 :!TrackCleanerRegressionTests\
