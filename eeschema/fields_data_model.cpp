@@ -22,6 +22,7 @@
 #include <wx/debug.h>
 #include <wx/grid.h>
 #include <wx/settings.h>
+#include <wx/tokenzr.h>
 #include <common.h>
 #include <widgets/wx_grid.h>
 #include <sch_reference_list.h>
@@ -1057,14 +1058,60 @@ void FIELDS_EDITOR_GRID_DATA_MODEL::RebuildRows()
 
     m_rows.clear();
 
-    EDA_COMBINED_MATCHER matcher( m_filter.Lower(), CTX_SEARCH );
+    // The filter searches a concatenation of Reference, Footprint and Value.  Space-separated
+    // terms act as a logical AND: every term must be found somewhere in that concatenation.
+    // As a special case a single-character filter matches the reference designator only, so that
+    // quick designator filtering (e.g. "R" or "U") stays narrow.
+    const wxString filter = m_filter.Lower();
+    const bool     refOnly = filter.length() == 1;
+
+    std::vector<std::unique_ptr<EDA_COMBINED_MATCHER>> matchers;
+
+    if( refOnly )
+    {
+        matchers.emplace_back( std::make_unique<EDA_COMBINED_MATCHER>( filter, CTX_SEARCH ) );
+    }
+    else
+    {
+        wxStringTokenizer tokenizer( filter, wxT( " " ), wxTOKEN_STRTOK );
+
+        while( tokenizer.HasMoreTokens() )
+            matchers.emplace_back( std::make_unique<EDA_COMBINED_MATCHER>( tokenizer.GetNextToken(),
+                                                                          CTX_SEARCH ) );
+    }
 
     for( unsigned i = 0; i < m_symbolsList.GetCount(); ++i )
     {
         SCH_REFERENCE ref = m_symbolsList[i];
 
-        if( !m_filter.IsEmpty() && !matcher.Find( ref.GetFullRef().Lower() ) )
-            continue;
+        if( !m_filter.IsEmpty() && !matchers.empty() )
+        {
+            wxString haystack;
+
+            if( refOnly )
+            {
+                haystack = ref.GetFullRef().Lower();
+            }
+            else
+            {
+                haystack = ( ref.GetFullRef() + wxT( " " ) + ref.GetFootprint() + wxT( " " )
+                             + ref.GetValue() ).Lower();
+            }
+
+            bool matched = true;
+
+            for( const std::unique_ptr<EDA_COMBINED_MATCHER>& matcher : matchers )
+            {
+                if( !matcher->Find( haystack ) )
+                {
+                    matched = false;
+                    break;
+                }
+            }
+
+            if( !matched )
+                continue;
+        }
 
         if( m_excludeDNP )
         {

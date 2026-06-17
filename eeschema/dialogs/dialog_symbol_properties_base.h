@@ -72,6 +72,7 @@ class DIALOG_SYMBOL_PROPERTIES_BASE : public DIALOG_SHIM
 		wxButton* m_updateSymbolBtn;
 		wxButton* m_changeSymbolBtn;
 		wxButton* m_editSchematicSymbolBtn;
+		wxButton* m_fetchLcscBtn;
 		wxButton* m_editLibrarySymbolBtn;
 		wxPanel* m_pinTablePage;
 		WX_GRID* m_pinGrid;
@@ -98,6 +99,8 @@ class DIALOG_SYMBOL_PROPERTIES_BASE : public DIALOG_SHIM
 		virtual void OnExchangeSymbol( wxCommandEvent& event ) { event.Skip(); }
 		virtual void OnEditSymbol( wxCommandEvent& event ) { event.Skip(); }
 		virtual void onUpdateEditSymbol( wxUpdateUIEvent& event ) { event.Skip(); }
+		virtual void OnFetchLcsc( wxCommandEvent& event ) { event.Skip(); }
+		virtual void onUpdateFetchLcsc( wxUpdateUIEvent& event ) { event.Skip(); }
 		virtual void OnEditLibrarySymbol( wxCommandEvent& event ) { event.Skip(); }
 		virtual void onUpdateEditLibrarySymbol( wxUpdateUIEvent& event ) { event.Skip(); }
 		virtual void OnPinTableCellEdited( wxGridEvent& event ) { event.Skip(); }

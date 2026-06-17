@@ -393,6 +393,7 @@ set( EESCHEMA_SRCS
     generate_alias_info.cpp
     gfx_import_utils.cpp
     junction_helpers.cpp
+    lcsc_database.cpp
     lib_fields_data_model.cpp
     lib_symbol.cpp
     menubar.cpp

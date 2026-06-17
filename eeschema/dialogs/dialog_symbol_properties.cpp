@@ -49,6 +49,7 @@
 
 #include <dialog_sim_model.h>
 #include <panel_embedded_files.h>
+#include <lcsc_database.h>
 
 
 wxDEFINE_EVENT( SYMBOL_DELAY_FOCUS, wxCommandEvent );
@@ -321,6 +322,10 @@ DIALOG_SYMBOL_PROPERTIES::DIALOG_SYMBOL_PROPERTIES( SCH_EDIT_FRAME* aParent, SCH
 {
     m_symbol = aSymbol;
     m_part = m_symbol->GetLibSymbolRef().get();
+
+    // Refresh the in-memory LCSC lookup table from lcsc.csv (cheap unless the file changed) so the
+    // "Fetch LCSC" button can resolve and enable itself without any further file access.
+    LCSC_DATABASE::Instance().EnsureLoaded( aParent->Prj().GetProjectPath() );
 
     // GetLibSymbolRef() now points to the cached part in the schematic, which should always be
     // there for usual cases, but can be null when opening old schematics not storing the part
@@ -1043,6 +1048,59 @@ void DIALOG_SYMBOL_PROPERTIES::OnExchangeSymbol( wxCommandEvent&  )
 }
 
 
+wxString DIALOG_SYMBOL_PROPERTIES::lookupLcsc() const
+{
+    if( !m_fields )
+        return wxEmptyString;
+
+    SCH_FIELD* footprintField = m_fields->GetField( FIELD_T::FOOTPRINT );
+    SCH_FIELD* valueField = m_fields->GetField( FIELD_T::VALUE );
+
+    if( !footprintField || !valueField )
+        return wxEmptyString;
+
+    return LCSC_DATABASE::Instance().Lookup( footprintField->GetText(), valueField->GetText() );
+}
+
+
+void DIALOG_SYMBOL_PROPERTIES::OnFetchLcsc( wxCommandEvent&  )
+{
+    if( !m_fieldsGrid->CommitPendingChanges() )
+        return;
+
+    wxString lcsc = lookupLcsc();
+
+    if( lcsc.IsEmpty() )
+        return;
+
+    // Replace the LCSC field if it already exists, otherwise add a new (hidden) one.
+    for( SCH_FIELD& field : *m_fields )
+    {
+        if( field.GetName() == wxT( "LCSC" ) )
+        {
+            field.SetText( lcsc );
+
+            OnModify();
+            m_fieldsGrid->ForceRefresh();
+            return;
+        }
+    }
+
+    SCH_FIELD newField( m_symbol, FIELD_T::USER, wxT( "LCSC" ) );
+    newField.SetTextAngle( m_fields->GetField( FIELD_T::REFERENCE )->GetTextAngle() );
+    newField.SetVisible( false );
+    newField.SetText( lcsc );
+
+    m_fields->push_back( newField );
+
+    wxGridTableMessage msg( m_fields, wxGRIDTABLE_NOTIFY_ROWS_APPENDED, 1 );
+    m_fieldsGrid->ProcessTableMessage( msg );
+
+    OnModify();
+    m_fieldsGrid->ForceRefresh();
+}
+
+
 void DIALOG_SYMBOL_PROPERTIES::OnPinTableCellEdited( wxGridEvent& aEvent )
 {
     int row = aEvent.GetRow();
@@ -1226,6 +1284,13 @@ void DIALOG_SYMBOL_PROPERTIES::onUpdateEditSymbol( wxUpdateUIEvent& event )
 void DIALOG_SYMBOL_PROPERTIES::onUpdateEditLibrarySymbol( wxUpdateUIEvent& event )
 {
     event.Enable( m_symbol && m_symbol->GetLibSymbolRef() );
+}
+
+
+void DIALOG_SYMBOL_PROPERTIES::onUpdateFetchLcsc( wxUpdateUIEvent& event )
+{
+    // Only offer the action when the loaded lcsc.csv actually has an entry for this symbol.
+    event.Enable( !lookupLcsc().IsEmpty() );
 }
 
 

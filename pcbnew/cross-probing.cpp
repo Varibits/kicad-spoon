@@ -31,6 +31,8 @@
  * Note: these ports must be enabled for firewall protection
  */
 
+#include <cmath>
+
 #include <wx/tokenzr.h>
 #include <board.h>
 #include <board_commit.h>
@@ -644,10 +646,11 @@ void PCB_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
 
             if( FOOTPRINT* fp = GetBoard()->FindFootprintByReference( ref ) )
             {
-                out += wxString::Format( wxT( "%s %lld %lld %g %s\n" ), ref,
+                // FromCDouble: the payload must not depend on the user locale's decimal separator
+                out += wxString::Format( wxT( "%s %lld %lld %s %s\n" ), ref,
                                          (long long) fp->GetPosition().x,
                                          (long long) fp->GetPosition().y,
-                                         fp->GetOrientation().AsDegrees(),
+                                         wxString::FromCDouble( fp->GetOrientation().AsDegrees() ),
                                          fp->IsFlipped() ? wxT( "B" ) : wxT( "F" ) );
             }
         }
@@ -692,9 +695,15 @@ void PCB_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
 
             long   dx = 0, dy = 0;
             double rot = 0.0;
+
             tok[1].ToLong( &dx );
             tok[2].ToLong( &dy );
-            tok[3].ToDouble( &rot );
+
+            // The rotation comes from a user-editable symbol field; a non-finite value would
+            // make EDA_ANGLE::Normalize180() loop forever.
+            if( !tok[3].ToCDouble( &rot ) || !std::isfinite( rot ) )
+                rot = 0.0;
+
             bool back = tok[4] == wxT( "B" );
 
             commit.Modify( fp );

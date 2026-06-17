@@ -1163,6 +1163,12 @@ bool processFace( const TopoDS_Face& face, DATA& data, SGNODE* parent, std::vect
     if( triangulation.IsNull() == true )
         return false;
 
+    // A non-null triangulation can still have zero nodes/triangles (a degenerate face mesh).
+    // &vertices[0] / &indices[0] on an empty vector below is undefined behavior, so bail out
+    // here, before the SGSHAPE subtree is constructed (bailing out later would leak it).
+    if( triangulation->NbNodes() < 1 || triangulation->NbTriangles() < 1 )
+        return false;
+
     Quantity_ColorRGBA lcolor;
 
     // check for a face color; this has precedence over SOLID colors
@@ -1232,12 +1238,6 @@ bool processFace( const TopoDS_Face& face, DATA& data, SGNODE* parent, std::vect
             indices2.push_back( c );
         }
     }
-
-    // A non-null triangulation can still have zero nodes/triangles (a degenerate face mesh).
-    // &vertices[0] / &indices[0] on an empty vector is undefined behavior, so bail out and let
-    // the caller move on to the next face.
-    if( vertices.empty() || indices.empty() )
-        return false;
 
     vcoords.SetCoordsList( vertices.size(), &vertices[0] );
     coordIdx.SetIndices( indices.size(), &indices[0] );

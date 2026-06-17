@@ -3744,7 +3744,7 @@ int SCH_EDITOR_CONTROL::ImportPcbPlacements( const TOOL_EVENT& aEvent )
         PLACEMENT p;
         tok[1].ToLongLong( &p.x );
         tok[2].ToLongLong( &p.y );
-        tok[3].ToDouble( &p.rot );
+        tok[3].ToCDouble( &p.rot );
         p.side = tok[4];
         placements[tok[0]] = p;
     }
@@ -3781,9 +3781,13 @@ int SCH_EDITOR_CONTROL::ImportPcbPlacements( const TOOL_EVENT& aEvent )
             continue;
 
         const PLACEMENT& p = it->second;
-        wxString value = wxString::Format( wxT( "%lld,%lld,%g,%s" ),
+
+        // FromCDouble: a locale decimal comma in the rotation would collide with the field's
+        // comma delimiter and corrupt the stored placement
+        wxString value = wxString::Format( wxT( "%lld,%lld,%s,%s" ),
                                            (long long) ( p.x - anchorX ),
-                                           (long long) ( p.y - anchorY ), p.rot, p.side );
+                                           (long long) ( p.y - anchorY ),
+                                           wxString::FromCDouble( p.rot ), p.side );
 
         commit.Modify( sym, sheet->GetScreen() );
 
@@ -3844,7 +3848,9 @@ int SCH_EDITOR_CONTROL::PlaceComponentsOnPcb( const TOOL_EVENT& aEvent )
 
         wxArrayString tok = wxSplit( field->GetText(), ',', '\0' );
 
-        if( tok.GetCount() < 4 )
+        // Exactly 4 tokens: a locale decimal comma in the rotation of an older stored value
+        // would split into extra tokens and shift the side flag; skip such fields entirely.
+        if( tok.GetCount() != 4 )
             continue;
 
         long dx = 0, dy = 0;

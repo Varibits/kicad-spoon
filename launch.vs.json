@@ -1,0 +1,56 @@
+{
+    "version":  "0.2.1",
+    "defaults":  {
+
+                 },
+    "configurations":  [
+                           {
+                               "type":  "default",
+                               "project":  "CMakeLists.txt",
+                               "projectTarget":  "kicad.exe (kicad\\kicad.exe)",
+                               "name":  "Debug kicad (build, with DLL+lib env)",
+                               "program":  "${workspaceRoot}\\build\\kicad\\kicad.exe",
+                               "env":  {
+                                           "KICAD_RUN_FROM_BUILD_DIR":  "1",
+                                           "KICAD_STOCK_DATA_HOME":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad",
+                                           "KICAD10_SYMBOL_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\symbols",
+                                           "KICAD10_FOOTPRINT_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\footprints",
+                                           "KICAD10_3DMODEL_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\3dmodels",
+                                           "KICAD10_TEMPLATE_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\template",
+                                           "PATH":  "${workspaceRoot}\\build\\3d-viewer\\3d_cache\\sg;${workspaceRoot}\\build\\api;${workspaceRoot}\\build\\bitmap2component;${workspaceRoot}\\build\\common;${workspaceRoot}\\build\\common\\gal;${workspaceRoot}\\build\\cvpcb;${workspaceRoot}\\build\\eeschema;${workspaceRoot}\\build\\gerbview;${workspaceRoot}\\build\\kicad;${workspaceRoot}\\build\\pagelayout_editor;${workspaceRoot}\\build\\pcbnew;${workspaceRoot}\\build\\pcb_calculator;${workspaceRoot}\\build\\plugins\\3d\\idf;${workspaceRoot}\\build\\plugins\\3d\\oce;${workspaceRoot}\\build\\plugins\\3d\\vrml;${workspaceRoot}\\build\\utils\\idftools;${workspaceRoot}\\build\\vcpkg_installed\\x64-windows\\debug\\bin;${env.PATH}"
+                                       }
+                           },
+                           {
+                               "type":  "default",
+                               "project":  "CMakeLists.txt",
+                               "projectTarget":  "pcbnew.exe (pcbnew\\pcbnew.exe)",
+                               "name":  "Debug pcbnew (build, with DLL+lib env)",
+                               "program":  "${workspaceRoot}\\build\\pcbnew\\pcbnew.exe",
+                               "env":  {
+                                           "KICAD_RUN_FROM_BUILD_DIR":  "1",
+                                           "KICAD_STOCK_DATA_HOME":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad",
+                                           "KICAD10_SYMBOL_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\symbols",
+                                           "KICAD10_FOOTPRINT_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\footprints",
+                                           "KICAD10_3DMODEL_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\3dmodels",
+                                           "KICAD10_TEMPLATE_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\template",
+                                           "PATH":  "${workspaceRoot}\\build\\3d-viewer\\3d_cache\\sg;${workspaceRoot}\\build\\api;${workspaceRoot}\\build\\bitmap2component;${workspaceRoot}\\build\\common;${workspaceRoot}\\build\\common\\gal;${workspaceRoot}\\build\\cvpcb;${workspaceRoot}\\build\\eeschema;${workspaceRoot}\\build\\gerbview;${workspaceRoot}\\build\\kicad;${workspaceRoot}\\build\\pagelayout_editor;${workspaceRoot}\\build\\pcbnew;${workspaceRoot}\\build\\pcb_calculator;${workspaceRoot}\\build\\plugins\\3d\\idf;${workspaceRoot}\\build\\plugins\\3d\\oce;${workspaceRoot}\\build\\plugins\\3d\\vrml;${workspaceRoot}\\build\\utils\\idftools;${workspaceRoot}\\build\\vcpkg_installed\\x64-windows\\debug\\bin;${env.PATH}"
+                                       }
+                           },
+                           {
+                               "type":  "default",
+                               "project":  "CMakeLists.txt",
+                               "projectTarget":  "eeschema.exe (eeschema\\eeschema.exe)",
+                               "name":  "Debug eeschema (build, with DLL+lib env)",
+                               "program":  "${workspaceRoot}\\build\\eeschema\\eeschema.exe",
+                               "env":  {
+                                           "KICAD_RUN_FROM_BUILD_DIR":  "1",
+                                           "KICAD_STOCK_DATA_HOME":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad",
+                                           "KICAD10_SYMBOL_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\symbols",
+                                           "KICAD10_FOOTPRINT_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\footprints",
+                                           "KICAD10_3DMODEL_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\3dmodels",
+                                           "KICAD10_TEMPLATE_DIR":  "C:\\Program Files\\KiCad\\10.0\\share\\kicad\\template",
+                                           "PATH":  "${workspaceRoot}\\build\\3d-viewer\\3d_cache\\sg;${workspaceRoot}\\build\\api;${workspaceRoot}\\build\\bitmap2component;${workspaceRoot}\\build\\common;${workspaceRoot}\\build\\common\\gal;${workspaceRoot}\\build\\cvpcb;${workspaceRoot}\\build\\eeschema;${workspaceRoot}\\build\\gerbview;${workspaceRoot}\\build\\kicad;${workspaceRoot}\\build\\pagelayout_editor;${workspaceRoot}\\build\\pcbnew;${workspaceRoot}\\build\\pcb_calculator;${workspaceRoot}\\build\\plugins\\3d\\idf;${workspaceRoot}\\build\\plugins\\3d\\oce;${workspaceRoot}\\build\\plugins\\3d\\vrml;${workspaceRoot}\\build\\utils\\idftools;${workspaceRoot}\\build\\vcpkg_installed\\x64-windows\\debug\\bin;${env.PATH}"
+                                       }
+                           }
+                       ]
+}

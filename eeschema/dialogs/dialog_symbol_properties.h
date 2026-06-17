@@ -89,6 +89,7 @@ private:
     void OnEditLibrarySymbol( wxCommandEvent&  ) override;
     void OnUpdateSymbol( wxCommandEvent&  ) override;
     void OnExchangeSymbol( wxCommandEvent&  ) override;
+    void OnFetchLcsc( wxCommandEvent&  ) override;
 
     void AdjustPinsGridColumns();
     void HandleDelayedFocus( wxCommandEvent& event );
@@ -96,6 +97,10 @@ private:
 
     virtual void onUpdateEditSymbol( wxUpdateUIEvent& event ) override;
     virtual void onUpdateEditLibrarySymbol( wxUpdateUIEvent& event ) override;
+    virtual void onUpdateFetchLcsc( wxUpdateUIEvent& event ) override;
+
+    /// Look up the LCSC part number for the symbol's current footprint/value, or empty if none.
+    wxString lookupLcsc() const;
 
 private:
     SCH_SYMBOL*               m_symbol;

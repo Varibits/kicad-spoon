@@ -361,9 +361,16 @@ void CADSTAR_PCB_ARCHIVE_LOADER::loadBoardStackup()
         cadstarBoardStackup.back().ConstructionLayers.clear();
     }
 
+    // The balancing below reads (and pops) the last two blocks, so a single-layer stackup is
+    // balanced by appending a dummy layer instead.
+    if( ( m_numCopperLayers % 2 ) != 0 && cadstarBoardStackup.size() < 2 )
+    {
+        cadstarBoardStackup.push_back( LAYER_BLOCK() );
+        ++m_numCopperLayers;
+    }
+
     // Make sure it is an even number of layers (KiCad doesn't yet support unbalanced stack-ups)
-    // This balancing reads (and pops) the last two blocks, so it needs at least two of them.
-    if( ( m_numCopperLayers % 2 ) != 0 && cadstarBoardStackup.size() >= 2 )
+    if( ( m_numCopperLayers % 2 ) != 0 )
     {
         LAYER_BLOCK bottomLayer = cadstarBoardStackup.back();
         cadstarBoardStackup.pop_back();

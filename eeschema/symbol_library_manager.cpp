@@ -566,7 +566,9 @@ bool SYMBOL_LIBRARY_MANAGER::RevertAll()
             // RevertSymbol's signature is ( symbolName, libraryName ).  The arguments were
             // previously swapped, so the internal m_libs.find( aLibrary ) was keyed by the
             // symbol name, found nothing, and "Revert All" silently reverted nothing.
-            RevertSymbol( buffer->GetOriginal().GetName(), lib.first );
+            // RevertSymbol looks the buffer up by its *current* name (it handles restoring a
+            // renamed symbol internally), so don't pass the original name here.
+            RevertSymbol( buffer->GetSymbol().GetName(), lib.first );
         }
     }
 

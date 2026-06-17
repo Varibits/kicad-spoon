@@ -1312,7 +1312,21 @@ HANDLER_RESULT<PadstackPresenceResponse> API_HANDLER_PCB::handleCheckPadstackPre
     LSET layers;
 
     for( const int layer : aCtx.Request.layers() )
-        layers.set( FromProtoEnum<PCB_LAYER_ID, BoardLayer>( static_cast<BoardLayer>( layer ) ) );
+    {
+        PCB_LAYER_ID layerId =
+                FromProtoEnum<PCB_LAYER_ID, BoardLayer>( static_cast<BoardLayer>( layer ) );
+
+        if( layerId == PCB_LAYER_ID::UNDEFINED_LAYER
+            || layerId == PCB_LAYER_ID::UNSELECTED_LAYER )
+        {
+            ApiResponseStatus e;
+            e.set_status( ApiStatusCode::AS_BAD_REQUEST );
+            e.set_error_message( "the request contains an invalid layer" );
+            return tl::unexpected( e );
+        }
+
+        layers.set( layerId );
+    }
 
     for( const types::KIID& padRequest : aCtx.Request.items() )
     {
