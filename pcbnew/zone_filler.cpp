@@ -58,6 +58,7 @@
 #include <math/util.h>      // for KiROUND
 #include "zone_filler.h"
 #include "project.h"
+#include "project/net_settings.h"
 #include "project/project_local_settings.h"
 #include "pcb_barcode.h"
 
@@ -396,6 +397,23 @@ bool ZONE_FILLER::Fill( const std::vector<ZONE*>& aZones, bool aCheck, wxWindow*
     connectivity->Build( m_board, m_progressReporter );
 
     m_worstClearance = m_board->GetMaxClearanceValue();
+
+    // Netclass zone fill clearances are not fed to the DRC engine, so they are not included
+    // in GetMaxClearanceValue(); account for them here so item search areas are large enough.
+    if( const std::shared_ptr<NET_SETTINGS>& netSettings = m_board->GetDesignSettings().m_NetSettings )
+    {
+        if( netSettings->GetDefaultNetclass()->HasZoneFillClearance() )
+        {
+            m_worstClearance = std::max( m_worstClearance,
+                                         netSettings->GetDefaultNetclass()->GetZoneFillClearance() );
+        }
+
+        for( const auto& [name, netclass] : netSettings->GetNetclasses() )
+        {
+            if( netclass->HasZoneFillClearance() )
+                m_worstClearance = std::max( m_worstClearance, netclass->GetZoneFillClearance() );
+        }
+    }
 
     if( m_progressReporter )
     {
@@ -2181,7 +2199,21 @@ void ZONE_FILLER::buildCopperItemClearances( const ZONE* aZone, PCB_LAYER_ID aLa
                     }
 
                     if( !sameNet )
+                    {
                         gap = std::max( gap, evalRulesForItems( CLEARANCE_CONSTRAINT, aZone, aTrack, aLayer ) );
+
+                        // Netclass zone fill clearance (e.g. for non-coplanar impedance control):
+                        // fills keep this distance from the netclass' tracks without affecting
+                        // DRC clearances.
+                        if( aTrack->Type() != PCB_VIA_T )
+                        {
+                            if( NETCLASS* netclass = aTrack->GetEffectiveNetClass() )
+                            {
+                                if( netclass->HasZoneFillClearance() )
+                                    gap = std::max( gap, netclass->GetZoneFillClearance() );
+                            }
+                        }
+                    }
 
                     if( aTrack->Type() == PCB_VIA_T )
                     {

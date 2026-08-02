@@ -52,6 +52,10 @@ message NetClassBoardSettings
 
   // Since 10.0.0
   optional string tuning_profile = 9;
+
+  // Clearance kept by copper zone fills of other nets around this netclass' tracks.
+  // Only affects zone filling; not enforced by DRC.  Since 10.0.0
+  optional kiapi.common.types.Distance zone_fill_clearance = 10;
 }
 
 message NetClassSchematicSettings

@@ -89,6 +89,7 @@ NETCLASS::NETCLASS( const wxString& aName, bool aInitWithDefaults ) : m_isDefaul
 void NETCLASS::ResetParents()
 {
     SetClearanceParent( this );
+    SetZoneFillClearanceParent( this );
     SetTrackWidthParent( this );
     SetViaDiameterParent( this );
     SetViaDrillParent( this );
@@ -111,6 +112,7 @@ void NETCLASS::ResetParameters()
     SetPcbColor( COLOR4D::UNSPECIFIED );
     SetSchematicColor( COLOR4D::UNSPECIFIED );
     SetClearance( std::optional<int>() );
+    SetZoneFillClearance( std::optional<int>() );
     SetViaDrill( std::optional<int>() );
     SetuViaDrill( std::optional<int>() );
     SetTrackWidth( std::optional<int>() );
@@ -150,6 +152,9 @@ void NETCLASS::Serialize( google::protobuf::Any &aContainer ) const
 
     if( m_Clearance )
         board->mutable_clearance()->set_value_nm( *m_Clearance );
+
+    if( m_zoneFillClearance )
+        board->mutable_zone_fill_clearance()->set_value_nm( *m_zoneFillClearance );
 
     if( m_TrackWidth )
         board->mutable_track_width()->set_value_nm( *m_TrackWidth );
@@ -224,6 +229,9 @@ bool NETCLASS::Deserialize( const google::protobuf::Any &aContainer )
 
     if( nc.board().has_clearance() )
         m_Clearance = nc.board().clearance().value_nm();
+
+    if( nc.board().has_zone_fill_clearance() )
+        m_zoneFillClearance = nc.board().zone_fill_clearance().value_nm();
 
     if( nc.board().has_track_width() )
         m_TrackWidth = nc.board().track_width().value_nm();

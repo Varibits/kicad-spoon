@@ -118,6 +118,14 @@ public:
     void    SetClearanceParent( NETCLASS* parent) { m_clearanceParent = parent; }
     NETCLASS* GetClearanceParent() const { return m_clearanceParent; }
 
+    bool    HasZoneFillClearance() const { return (bool) m_zoneFillClearance; }
+    int     GetZoneFillClearance() const { return m_zoneFillClearance.value_or( -1 ); }
+    std::optional<int> GetZoneFillClearanceOpt() const { return m_zoneFillClearance; }
+    void    SetZoneFillClearance( int aClearance ) { m_zoneFillClearance = aClearance; }
+    void    SetZoneFillClearance( std::optional<int> aClearance ) { m_zoneFillClearance = aClearance; }
+    void    SetZoneFillClearanceParent( NETCLASS* parent ) { m_zoneFillClearanceParent = parent; }
+    NETCLASS* GetZoneFillClearanceParent() const { return m_zoneFillClearanceParent; }
+
     bool    HasTrackWidth() const { return (bool) m_TrackWidth; }
     int     GetTrackWidth() const           { return m_TrackWidth.value_or( -1 ); }
     std::optional<int> GetTrackWidthOpt() const { return m_TrackWidth; }
@@ -255,6 +263,10 @@ protected:
 
     std::optional<int> m_Clearance;         ///< clearance when routing
 
+    /// Clearance kept by copper zone fills of other nets around this netclass' tracks.
+    /// Only affects zone filling; not enforced by DRC.
+    std::optional<int> m_zoneFillClearance;
+
     std::optional<int> m_TrackWidth;        ///< track width used to route nets
     std::optional<int> m_ViaDia;            ///< via diameter
     std::optional<int> m_ViaDrill;          ///< via drill hole diameter
@@ -277,6 +289,7 @@ protected:
 
     // The NETCLASS providing each parameter
     NETCLASS* m_clearanceParent;
+    NETCLASS* m_zoneFillClearanceParent;
     NETCLASS* m_trackWidthParent;
     NETCLASS* m_viaDiameterParent;
     NETCLASS* m_viaDrillParent;

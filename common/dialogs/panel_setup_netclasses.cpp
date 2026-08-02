@@ -62,6 +62,7 @@ enum
     GRID_uVIADRILL,
     GRID_DIFF_PAIR_WIDTH,
     GRID_DIFF_PAIR_GAP,
+    GRID_ZONE_FILL_CLEARANCE,
     GRID_DELAY_PROFILE,
     GRID_PCB_COLOR,
 
@@ -152,9 +153,9 @@ PANEL_SETUP_NETCLASSES::PANEL_SETUP_NETCLASSES( wxWindow* aParentWindow, EDA_DRA
     }
 
     if( m_isEEschema )
-        m_netclassGrid->ShowHideColumns( "0 11 12 13 14" );
+        m_netclassGrid->ShowHideColumns( "0 12 13 14 15" );
     else
-        m_netclassGrid->ShowHideColumns( "0 1 2 3 4 5 6 7 8 9 10" );
+        m_netclassGrid->ShowHideColumns( "0 1 2 3 4 5 6 7 8 9 10 11" );
 
     m_shownColumns = m_netclassGrid->GetShownColumns();
 
@@ -194,7 +195,8 @@ PANEL_SETUP_NETCLASSES::PANEL_SETUP_NETCLASSES( wxWindow* aParentWindow, EDA_DRA
                                        GRID_uVIASIZE,
                                        GRID_uVIADRILL,
                                        GRID_DIFF_PAIR_WIDTH,
-                                       GRID_DIFF_PAIR_GAP } );
+                                       GRID_DIFF_PAIR_GAP,
+                                       GRID_ZONE_FILL_CLEARANCE } );
 
     // Be sure the column labels are readable
     m_netclassGrid->EnsureColLabelsVisible();
@@ -307,6 +309,7 @@ void PANEL_SETUP_NETCLASSES::loadNetclasses()
                 m_netclassGrid->SetOptionalUnitValue( aRow, GRID_uVIADRILL, nc->GetuViaDrillOpt() );
                 m_netclassGrid->SetOptionalUnitValue( aRow, GRID_DIFF_PAIR_WIDTH, nc->GetDiffPairWidthOpt() );
                 m_netclassGrid->SetOptionalUnitValue( aRow, GRID_DIFF_PAIR_GAP, nc->GetDiffPairGapOpt() );
+                m_netclassGrid->SetOptionalUnitValue( aRow, GRID_ZONE_FILL_CLEARANCE, nc->GetZoneFillClearanceOpt() );
 
                 colorAsString = nc->GetPcbColor().ToCSSString();
                 m_netclassGrid->SetCellValue( aRow, GRID_PCB_COLOR, colorAsString );
@@ -391,6 +394,11 @@ void PANEL_SETUP_NETCLASSES::setNetclassRowNullableEditors( int aRowId, bool aIs
     setCellEditor( GRID_uVIADRILL );
     setCellEditor( GRID_DIFF_PAIR_WIDTH );
     setCellEditor( GRID_DIFF_PAIR_GAP );
+
+    // The zone fill clearance is opt-in, so it is nullable even on the default netclass
+    wxGridCellAttr* attr = m_netclassGrid->GetOrCreateCellAttr( aRowId, GRID_ZONE_FILL_CLEARANCE );
+    attr->SetEditor( new GRID_CELL_MARK_AS_NULLABLE( true ) );
+    attr->DecRef();
 }
 
 
@@ -499,6 +507,7 @@ bool PANEL_SETUP_NETCLASSES::TransferDataFromWindow()
                 nc->SetuViaDrill( m_netclassGrid->GetOptionalUnitValue( aRow, GRID_uVIADRILL ) );
                 nc->SetDiffPairWidth( m_netclassGrid->GetOptionalUnitValue( aRow, GRID_DIFF_PAIR_WIDTH ) );
                 nc->SetDiffPairGap( m_netclassGrid->GetOptionalUnitValue( aRow, GRID_DIFF_PAIR_GAP ) );
+                nc->SetZoneFillClearance( m_netclassGrid->GetOptionalUnitValue( aRow, GRID_ZONE_FILL_CLEARANCE ) );
                 // clang-format on
 
                 if( !nc->IsDefault() )
@@ -574,19 +583,19 @@ bool PANEL_SETUP_NETCLASSES::validateNetclassName( int aRow, const wxString& aNa
 }
 
 
-bool PANEL_SETUP_NETCLASSES::validateNetclassClearance( int aRow )
+bool PANEL_SETUP_NETCLASSES::validateNetclassClearance( int aRow, int aCol )
 {
     // Clip clearance.  This is not a nag; we can end up with overflow errors and very poor
     // performance if the clearance is too large.
 
-    std::optional<int> clearance = m_netclassGrid->GetOptionalUnitValue( aRow, GRID_CLEARANCE );
+    std::optional<int> clearance = m_netclassGrid->GetOptionalUnitValue( aRow, aCol );
 
     if( clearance.has_value() && clearance.value() > MAXIMUM_CLEARANCE )
     {
         wxString msg = wxString::Format( _( "Clearance was too large.  It has been clipped to %s." ),
                                          m_frame->StringFromValue( MAXIMUM_CLEARANCE, true ) );
-        PAGED_DIALOG::GetDialog( this )->SetError( msg, this, m_netclassGrid, aRow, GRID_CLEARANCE );
-        m_netclassGrid->SetUnitValue( aRow, GRID_CLEARANCE, MAXIMUM_CLEARANCE );
+        PAGED_DIALOG::GetDialog( this )->SetError( msg, this, m_netclassGrid, aRow, aCol );
+        m_netclassGrid->SetUnitValue( aRow, aCol, MAXIMUM_CLEARANCE );
         return false;
     }
 
@@ -619,9 +628,9 @@ void PANEL_SETUP_NETCLASSES::OnNetclassGridCellChanging( wxGridEvent& event )
             event.Veto();
         }
     }
-    else if( event.GetCol() == GRID_CLEARANCE )
+    else if( event.GetCol() == GRID_CLEARANCE || event.GetCol() == GRID_ZONE_FILL_CLEARANCE )
     {
-        validateNetclassClearance( event.GetRow() );
+        validateNetclassClearance( event.GetRow(), event.GetCol() );
     }
 }
 
@@ -708,6 +717,10 @@ void PANEL_SETUP_NETCLASSES::OnNetclassGridMouseEvent( wxMouseEvent& aEvent )
         case GRID_uVIADRILL:        tip = _( "Microvia plated hole diameter" ); break;
         case GRID_DIFF_PAIR_WIDTH:  tip = _( "Differential pair track width" ); break;
         case GRID_DIFF_PAIR_GAP:    tip = _( "Differential pair gap" );         break;
+        case GRID_ZONE_FILL_CLEARANCE:
+            tip = _( "Clearance kept by copper zone fills of other nets around this netclass' "
+                     "tracks.  Only affects zone filling; not checked by DRC." );
+            break;
         case GRID_WIREWIDTH:        tip = _( "Schematic wire thickness" );      break;
         case GRID_BUSWIDTH:         tip = _( "Bus wire thickness" );            break;
         case GRID_SCHEMATIC_COLOR:  tip = _( "Schematic wire color" );          break;
@@ -943,7 +956,10 @@ bool PANEL_SETUP_NETCLASSES::Validate()
         if( !validateNetclassName( row, netclassName, false ) )
             return false;
 
-        if( !validateNetclassClearance( row ) )
+        if( !validateNetclassClearance( row, GRID_CLEARANCE ) )
+            return false;
+
+        if( !validateNetclassClearance( row, GRID_ZONE_FILL_CLEARANCE ) )
             return false;
     }
 

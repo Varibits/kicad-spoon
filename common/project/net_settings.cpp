@@ -98,6 +98,9 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
                 if( nc->HasClearance() )
                     saveInPcbUnits( nc_json, "clearance", nc->GetClearance() );
 
+                if( nc->HasZoneFillClearance() )
+                    saveInPcbUnits( nc_json, "zone_fill_clearance", nc->GetZoneFillClearance() );
+
                 if( nc->HasTrackWidth() )
                     saveInPcbUnits( nc_json, "track_width", nc->GetTrackWidth() );
 
@@ -140,6 +143,9 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
 
                 if( auto value = getInPcbUnits( entry, "clearance" ) )
                     nc->SetClearance( *value );
+
+                if( auto value = getInPcbUnits( entry, "zone_fill_clearance" ) )
+                    nc->SetZoneFillClearance( *value );
 
                 if( auto value = getInPcbUnits( entry, "track_width" ) )
                     nc->SetTrackWidth( *value );
@@ -994,6 +1000,12 @@ void NET_SETTINGS::makeEffectiveNetclass( std::shared_ptr<NETCLASS>& effectiveNe
             effectiveNetclass->SetClearanceParent( nc );
         }
 
+        if( nc->HasZoneFillClearance() )
+        {
+            effectiveNetclass->SetZoneFillClearance( nc->GetZoneFillClearance() );
+            effectiveNetclass->SetZoneFillClearanceParent( nc );
+        }
+
         if( nc->HasTrackWidth() )
         {
             effectiveNetclass->SetTrackWidth( nc->GetTrackWidth() );
@@ -1098,6 +1110,14 @@ bool NET_SETTINGS::addMissingDefaults( NETCLASS* nc ) const
         addedDefault = true;
         nc->SetClearance( m_defaultNetClass->GetClearance() );
         nc->SetClearanceParent( m_defaultNetClass.get() );
+    }
+
+    // The zone fill clearance is optional - only fill if the default netclass has one set
+    if( !nc->HasZoneFillClearance() && m_defaultNetClass->HasZoneFillClearance() )
+    {
+        addedDefault = true;
+        nc->SetZoneFillClearance( m_defaultNetClass->GetZoneFillClearance() );
+        nc->SetZoneFillClearanceParent( m_defaultNetClass.get() );
     }
 
     if( !nc->HasTrackWidth() )
