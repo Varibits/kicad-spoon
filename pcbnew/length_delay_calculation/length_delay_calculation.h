@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef PCBNEW_LENGTH_DELAY_CALCULATION_H
@@ -213,6 +209,13 @@ public:
      */
     int64_t CalculateLengthForDelay( int64_t aDesiredDelay, const TUNING_PROFILE_GEOMETRY_CONTEXT& aCtx ) const;
 
+    /**
+     * Returns true if a track length can be derived from a delay in a specific geometry context
+     *
+     * @param aCtx is the track geometry context to calculate propagation velocity against
+     */
+    bool CanCalculateLengthForDelay( const TUNING_PROFILE_GEOMETRY_CONTEXT& aCtx ) const;
+
     /// Optimises the given trace / line to minimise the electrical path length within the given pad
     static void OptimiseTraceInPad( SHAPE_LINE_CHAIN& aLine, const PAD* aPad, PCB_LAYER_ID aPcbLayer );
 
@@ -268,15 +271,20 @@ protected:
     /// Clips the given line to the minimal direct electrical length within the via
     static void clipLineToVia( SHAPE_LINE_CHAIN& aLine, const PCB_VIA* aVia, PCB_LAYER_ID aLayer, bool aForward );
 
+    /// Spatial index over the vias of one calculation, keyed by index into the via list
+    class VIA_INDEX;
+
+    /// Clips every in-use line end that lands inside a via pad
+    static void clipLinesInVias( const std::vector<LENGTH_DELAY_CALCULATION_ITEM*>& aVias, const VIA_INDEX& aViaIndex,
+                                 const std::vector<LENGTH_DELAY_CALCULATION_ITEM*>& aLines );
+
     /**
      * Optimises the via layers. Ensures that vias that are routed through only on one layer do not count towards total
      * length calculations.
      */
     void optimiseVias(
-            const std::vector<LENGTH_DELAY_CALCULATION_ITEM*>&                            aVias,
-            std::vector<LENGTH_DELAY_CALCULATION_ITEM*>&                                  aLines,
-            std::map<VECTOR2I, std::unordered_set<LENGTH_DELAY_CALCULATION_ITEM*>>&       aLinesPositionMap,
-            const std::map<VECTOR2I, std::unordered_set<LENGTH_DELAY_CALCULATION_ITEM*>>& aPadsPositionMap ) const;
+            const std::vector<LENGTH_DELAY_CALCULATION_ITEM*>& aVias, const VIA_INDEX& aViaIndex,
+            const std::map<VECTOR2I, std::unordered_set<LENGTH_DELAY_CALCULATION_ITEM*>>& aLinesPositionMap ) const;
 
     /**
      * Merges any lines (traces) that are contiguous, on one layer, and with no junctions

@@ -14,17 +14,20 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <mouse_drag_action.h>
+#include <project/board_opacity_defaults.h>
 #include <settings/environment.h>
 #include <settings/json_settings.h>
+#include <template_fieldnames.h>
 
 struct COMMON_SETTINGS_INTERNALS;
 
@@ -52,6 +55,12 @@ enum class BACKUP_LOCATION
 {
     PROJECT_DIR = 0,    ///< Inside the project directory (default)
     USER_DIR    = 1     ///< Under the KiCad user data directory
+};
+
+enum class TOUCHPAD_MODE
+{
+    NATIVE_GESTURES = 0,
+    SCROLL_GESTURES = 1
 };
 
 class KICOMMON_API COMMON_SETTINGS : public JSON_SETTINGS
@@ -85,6 +94,8 @@ public:
 
         /// Maximum total size of backups (bytes), 0 for unlimited
         unsigned long long limit_total_size;
+
+        constexpr static unsigned long long UNLIMITED_SIZE = 0; ///< Value representing unlimited total size
     };
 
     struct ENVIRONMENT
@@ -106,6 +117,8 @@ public:
         bool zoom_acceleration;
         int  zoom_speed;
         bool zoom_speed_auto;
+
+        TOUCHPAD_MODE touchpad_mode;
 
         int scroll_modifier_zoom;
         int scroll_modifier_pan_h;
@@ -147,7 +160,6 @@ public:
 
     struct SYSTEM
     {
-        bool local_history_enabled;
         int local_history_debounce;
         wxString text_editor;
         wxString file_explorer;
@@ -167,6 +179,22 @@ public:
         bool data_collection_prompt;
         bool update_check_prompt;
         bool migrate_wrl_prompt;
+    };
+
+    // Sticky "Embed file" choice, remembered per file-picker context.
+    struct EMBED_FILE_DEFAULTS
+    {
+        bool datasheet;
+        bool drawing_sheet;
+        bool model_3d;
+        bool sim_model;
+    };
+
+    // Sticky "Use relative path" choice, remembered per file-picker context.
+    struct RELATIVE_PATH_DEFAULTS
+    {
+        bool drawing_sheet;
+        bool jobset_destination;
     };
 
     struct PACKAGE_MANAGER
@@ -193,6 +221,7 @@ public:
         bool                        useDefaultAuthor;
         wxString                    authorName;
         wxString                    authorEmail;
+        bool                        showContributorAvatars;
     };
 
     struct API
@@ -201,9 +230,19 @@ public:
         bool enable_server;
     };
 
+    struct WORKSPACE
+    {
+        bool                         enable_integration;
+        wxString                     default_backend_id;
+        std::map<wxString, wxString> accounts; ///< Username by KIGIT::CredentialRealm(), under AccountsMutex()
+    };
+
     COMMON_SETTINGS();
 
     virtual ~COMMON_SETTINGS();
+
+    /// Held by every read of m_Workspace.accounts or the m_Git author off the UI thread and every write of them
+    static std::mutex& AccountsMutex();
 
     COMMON_SETTINGS_INTERNALS& CsInternals()             { return *m_csInternals; }
     const COMMON_SETTINGS_INTERNALS& CsInternals() const { return *m_csInternals; }
@@ -215,6 +254,18 @@ public:
      */
     void InitializeEnvironment();
 
+    /**
+     * The backup format is the single switch that selects the autosave mechanism: the
+     * incremental format records git local history while the zip format falls back to
+     * legacy recovery files.  Either mechanism requires backups to be enabled.
+     *
+     * @return true when autosave should commit to the git local history.
+     */
+    bool AutosaveUsesLocalHistory() const
+    {
+        return m_Backup.enabled && m_Backup.format == BACKUP_FORMAT::INCREMENTAL;
+    }
+
 private:
     bool migrateSchema0to1();
     bool migrateSchema1to2();
@@ -222,6 +273,7 @@ private:
     bool migrateSchema3to4();
     bool migrateSchema4to5();
     bool migrateSchema5to6();
+    bool migrateSchema6to7();
 
     struct LEGACY_3D_SEARCH_PATH
     {
@@ -237,22 +289,32 @@ private:
                                   std::vector<LEGACY_3D_SEARCH_PATH>& aSearchPaths );
 
 public:
-    APPEARANCE        m_Appearance;
-    AUTO_BACKUP       m_Backup;
-    ENVIRONMENT       m_Env;
-    INPUT             m_Input;
-    SPACEMOUSE        m_SpaceMouse;
-    GRAPHICS          m_Graphics;
-    SESSION           m_Session;
-    SYSTEM            m_System;
-    DO_NOT_SHOW_AGAIN m_DoNotShowAgain;
-    PACKAGE_MANAGER   m_PackageManager;
-    GIT               m_Git;
-    API               m_Api;
+    APPEARANCE          m_Appearance;
+    AUTO_BACKUP         m_Backup;
+    ENVIRONMENT         m_Env;
+    INPUT               m_Input;
+    SPACEMOUSE          m_SpaceMouse;
+    GRAPHICS            m_Graphics;
+    SESSION             m_Session;
+    SYSTEM              m_System;
+    DO_NOT_SHOW_AGAIN   m_DoNotShowAgain;
+    EMBED_FILE_DEFAULTS m_EmbedFileDefaults;
+    RELATIVE_PATH_DEFAULTS m_RelativePathDefaults;
+    BOARD_OPACITY_DEFAULTS m_BoardOpacityDefaults;
+    PACKAGE_MANAGER     m_PackageManager;
+    GIT                 m_Git;
+    API                 m_Api;
+    WORKSPACE           m_Workspace;
+
+    /// Global field name templates shared by all project editors.
+    TEMPLATES           m_FieldNameTemplates;
 
     /// Extra directories to search for 3D models, added by the user through
     /// the 3D model migration dialog.  Persists across sessions.
     std::vector<wxString> m_Extra3DSearchDirs;
+
+    /// Preview-component requirements explicitly dismissed by the user.
+    std::vector<wxString> m_DeclinedModelPreviewRequirements;
 
     std::unique_ptr<COMMON_SETTINGS_INTERNALS> m_csInternals;
 };

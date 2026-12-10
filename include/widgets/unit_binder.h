@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef __UNIT_BINDER_H_
@@ -33,6 +29,7 @@
 #include <libeval/numeric_evaluator.h>
 #include <wx/event.h>
 
+class DIALOG_SHIM;
 class EDA_BASE_FRAME;
 class EDA_DRAW_FRAME;
 class wxTextEntry;
@@ -69,6 +66,8 @@ public:
      * used to set to DEGREES for angular controls.
      */
     virtual void SetUnits( EDA_UNITS aUnits );
+
+    EDA_UNITS GetUnits() const { return m_units; }
 
     bool UnitsInvariant() const
     {
@@ -182,6 +181,32 @@ public:
      */
     virtual bool Validate( double aMin, double aMax, EDA_UNITS aUnits = EDA_UNITS::UNSCALED );
 
+    /**
+     * A range bound converted to internal units together with its user-facing display string.
+     */
+    struct RANGE_BOUND
+    {
+        double   internalUnits;
+        wxString displayText;
+    };
+
+    /**
+     * Convert a range bound and format its display string honoring @p aDataType.
+     *
+     * Area and volume bounds scale by the square and cube of the unit factor respectively, and
+     * the display string carries the matching data type (so it reads "mm²" rather than "mm").
+     * Kept static and free of any control state so the range validation math can be exercised
+     * without constructing wx widgets.
+     *
+     * @param aIuScale the internal units scale.
+     * @param aBoundUnits the units the bound is expressed in (UNSCALED for internal units).
+     * @param aBound the bound value in @p aBoundUnits.
+     * @param aDisplayUnits the units the display string should be rendered in.
+     * @param aDataType the measurement type governing conversion power and units label.
+     */
+    static RANGE_BOUND ConvertRangeBound( const EDA_IU_SCALE& aIuScale, EDA_UNITS aBoundUnits,
+                                          double aBound, EDA_UNITS aDisplayUnits, EDA_DATA_TYPE aDataType );
+
     void SetLabel( const wxString& aLabel );
 
     /**
@@ -216,6 +241,31 @@ public:
     }
 
     /**
+     * Return the expression the user entered if it is more than a plain number, otherwise an
+     * empty string.
+     */
+    virtual wxString GetFormula() const;
+
+    /**
+     * Show the result of an expression returned by GetFormula() and retain the expression so
+     * that it reappears for editing when the control gains focus.
+     *
+     * @return false if the expression cannot be evaluated, leaving the control untouched.
+     */
+    virtual bool RestoreFormula( const wxString& aFormula );
+
+    /**
+     * Set a value (in Internal Units) as ChangeValue() does and reinstate the expression that
+     * produced it.
+     *
+     * The expression is dropped when it no longer evaluates to \a aValue, which happens when the
+     * units it was entered in have since changed.  SetValue() and ChangeValue() apply the same
+     * rule, so a dialog may load its own copy of the value afterwards without losing the
+     * expression.
+     */
+    virtual void RestoreValue( int aValue, const wxString& aFormula );
+
+    /**
      * Force the binder to evaluate the text.
      */
     void RequireEval()
@@ -231,6 +281,8 @@ protected:
     void onKillFocus( wxFocusEvent& aEvent );
     void delayedFocusHandler( wxCommandEvent& aEvent );
 
+    void onValueCtrlDestroyed( wxWindowDestroyEvent& aEvent );
+
     void onUnitsChanged( wxCommandEvent& aEvent );
 
     /**
@@ -245,6 +297,11 @@ protected:
      * @return the "rounded" value.
      */
     double setPrecision( double aValue, bool aValueUsesUserUnits ) const;
+
+    /**
+     * Return the retained expression if it evaluates to \a aValue, otherwise an empty string.
+     */
+    wxString formulaYielding( long long int aValue ) const;
 
     wxString getTextForValue( long long int aValue ) const;
     wxString getTextForDoubleValue( double aValue ) const;
@@ -281,6 +338,18 @@ protected:
 
     /// Type of coordinate for display origin transforms.
     ORIGIN_TRANSFORMS::COORD_TYPES_T m_coordType;
+
+    /// The dialog this binder registered itself with, or nullptr if it isn't owned by a dialog.
+    DIALOG_SHIM*        m_dialogShim;
+
+public:
+    /**
+     * Sever the back-reference to the owning dialog.
+     *
+     * Called by DIALOG_SHIM while it is being destroyed so that this binder, which outlives the
+     * dialog's member teardown, does not call back into the half-destroyed dialog.
+     */
+    void DetachFromDialogShim() { m_dialogShim = nullptr; }
 };
 
 

@@ -17,11 +17,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -382,12 +378,11 @@ void OPENGL_COMPOSITOR::bindFb( unsigned int aFb )
     // Currently there are only 2 valid FBOs
     wxASSERT( aFb == DIRECT_RENDERING || aFb == m_mainFbo );
 
-    if( m_curFbo != aFb )
-    {
-        glBindFramebuffer( GL_FRAMEBUFFER, aFb );
-        checkGlError( "switching framebuffer", __FILE__, __LINE__ );
-        m_curFbo = aFb;
-    }
+    // Another canvas' teardown can run inside this context and rebind, so a cached value
+    // here can claim a binding that the context no longer has
+    glBindFramebuffer( GL_FRAMEBUFFER, aFb );
+    checkGlError( "switching framebuffer", __FILE__, __LINE__ );
+    m_curFbo = aFb;
 }
 
 
@@ -416,6 +411,17 @@ void OPENGL_COMPOSITOR::clean()
         m_differenceShaderInitialized = false;
     }
 
+    m_initialized = false;
+}
+
+
+void OPENGL_COMPOSITOR::Abandon()
+{
+    m_buffers.clear();
+    m_mainFbo = 0;
+    m_depthBuffer = 0;
+    m_differenceShader = 0;
+    m_differenceShaderInitialized = false;
     m_initialized = false;
 }
 

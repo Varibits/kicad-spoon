@@ -17,11 +17,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
@@ -116,7 +112,7 @@ private:
      * @warning This routine is reentrant!
      *
      * @param[in] aList is the #SCH_SHEET_PATH list to explore.
-     * @param aPreviousmenu is the wxTreeItemId used as parent to add sub items.
+     * @param[in] aParent is the wxTreeItemId used as parent to add sub items.
      */
     void buildHierarchyTree( SCH_SHEET_PATH* aList, const wxTreeItemId& aParent );
 
@@ -128,10 +124,20 @@ private:
 
     void onTreeItemRightClick( wxTreeEvent& aEvent );
     void onRightClick( wxTreeItemId aItem );
+
+    /**
+     * Bring the editor back in sync after a top-level sheet was added or removed.
+     *
+     * @param aPreviousSheet is the sheet path that was displayed before the change.
+     */
+    void resyncAfterTopLevelSheetChange( const SCH_SHEET_PATH& aPreviousSheet );
+
     void onContextMenu( wxContextMenuEvent& aEvent );
     void onCharHook( wxKeyEvent& aKeyStroke );
     void onTreeRightClick( wxTreeEvent& event );
     void onTreeEditFinished( wxTreeEvent& event );
+
+    void renameSheet( const SCH_SHEET_PATH& aPath, const wxString& aNewName );
 
     /**
      * @return String with page number in parenthesis
@@ -142,6 +148,9 @@ private:
      * @return String with page number in parenthesis
     */
     wxString formatPageString( const wxString& aName, const wxString& aPage );
+
+    /// The sheet's name, or its file's name when it has none, with the page number in parentheses.
+    wxString formatSheetLabel( const SCH_SHEET_PATH& aPath );
 
     /**
      * When renaming the sheets in tree it is helpful to highlight

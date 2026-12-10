@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <pgm_base.h>
@@ -67,8 +67,13 @@ void FP_TREE_MODEL_ADAPTER::AddLibraries( EDA_BASE_FRAME* aParent )
         for( FOOTPRINT* fp : footprints )
             treeItems.push_back( fp );
 
-        DoAddLibrary( libName, *m_libs->GetLibraryDescription( libName ), treeItems, pinned, true );
+        LIB_TREE_NODE_LIBRARY& node =
+                DoAddLibrary( libName, *m_libs->GetLibraryDescription( libName ), treeItems, pinned, true );
+
+        RefreshLifecycle( node );
     }
+
+    FollowLifecycle();
 
     m_tree.AssignIntrinsicRanks( m_shownColumns );
 }
@@ -76,5 +81,5 @@ void FP_TREE_MODEL_ADAPTER::AddLibraries( EDA_BASE_FRAME* aParent )
 
 wxString FP_TREE_MODEL_ADAPTER::GenerateInfo( LIB_ID const& aLibId, int aUnit )
 {
-    return GenerateFootprintInfo( m_libs, aLibId );
+    return GenerateFootprintInfo( m_libs, aLibId ) + lifecycleInfo( aLibId );
 }

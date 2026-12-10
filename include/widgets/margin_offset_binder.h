@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef MARGIN_OFFSET_BINDER_H
@@ -49,6 +45,11 @@ class wxStaticText;
 class MARGIN_OFFSET_BINDER : public wxEvtHandler
 {
 public:
+    /**
+     * Format the offset and ratio values into a display string.
+     */
+    wxString formatValue( std::optional<int> aOffset, std::optional<double> aRatio ) const;
+
     /**
      * @param aParent is the parent EDA_DRAW_FRAME, used to fetch units and coordinate systems.
      * @param aLabel is the static text used to label the text input widget
@@ -102,9 +103,15 @@ public:
      */
     void Show( bool aShow, bool aResize = false );
 
+    /**
+     * @return an error message if the value couldn't be parsed, else an empty string
+     */
+    wxString Validate();
+
 protected:
     void onSetFocus( wxFocusEvent& aEvent );
     void onKillFocus( wxFocusEvent& aEvent );
+    void onTextChanged( wxCommandEvent& aEvent );
     void onUnitsChanged( wxCommandEvent& aEvent );
 
     /**
@@ -114,10 +121,6 @@ protected:
     bool parseInput( const wxString& aInput, std::optional<int>& aOffset,
                      std::optional<double>& aRatio ) const;
 
-    /**
-     * Format the offset and ratio values into a display string.
-     */
-    wxString formatValue( std::optional<int> aOffset, std::optional<double> aRatio ) const;
 
     /**
      * Get the current text from the control.

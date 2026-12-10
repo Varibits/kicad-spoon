@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef KICAD_API_HANDLER_EDITOR_H
@@ -80,6 +80,9 @@ protected:
     HANDLER_RESULT<commands::HitTestResponse> handleHitTest(
         const HANDLER_CONTEXT<commands::HitTest>& aCtx );
 
+    virtual HANDLER_RESULT<commands::GetDocumentModifiedStateResponse>
+    handleGetDocumentModifiedState( const HANDLER_CONTEXT<commands::GetDocumentModifiedState>& aCtx );
+
     HANDLER_RESULT<types::TitleBlockInfo> handleGetTitleBlockInfo(
             const HANDLER_CONTEXT<commands::GetTitleBlockInfo>& aCtx );
 
@@ -129,11 +132,11 @@ protected:
 
     static std::vector<KICAD_T> parseRequestedItemTypes( const google::protobuf::RepeatedField<int>& aTypes );
 
-    virtual std::optional<TITLE_BLOCK*> getTitleBlock() { return std::nullopt; }
+    virtual std::optional<TITLE_BLOCK*> getTitleBlock( const DocumentSpecifier& aDocument ) { return std::nullopt; }
 
-    virtual std::optional<PAGE_INFO> getPageSettings() { return std::nullopt; }
+    virtual std::optional<PAGE_INFO> getPageSettings( const DocumentSpecifier& aDocument ) { return std::nullopt; }
 
-    virtual bool setPageSettings( const PAGE_INFO& aPageInfo ) { return false; }
+    virtual bool setPageSettings( const DocumentSpecifier& aDocument, const PAGE_INFO& aPageInfo ) { return false; }
 
     virtual wxString getDrawingSheetFileName() { return wxEmptyString; }
 

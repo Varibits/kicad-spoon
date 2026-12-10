@@ -15,14 +15,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
+
+#include <set>
 
 #include <layer_ids.h>
 #include <view/view.h>
@@ -47,7 +45,6 @@ public:
     /// @copydoc VIEW::Update()
     virtual void Update( const VIEW_ITEM* aItem, int aUpdateFlags ) const override;
 
-    /// @copydoc VIEW::Update()
     virtual void Update( const VIEW_ITEM* aItem ) const override;
 
     /**
@@ -57,6 +54,23 @@ public:
                                std::initializer_list<KICAD_T> aTypes );
 
     void UpdateDisplayOptions( const PCB_DISPLAY_OPTIONS& aOptions );
+
+    /**
+     * Recolor \a aLayer and every view layer whose items take their color from it.
+     */
+    void UpdateBoardLayerColor( int aLayer );
+
+    /**
+     * Recolor items after the net highlight in the render settings changed. A canvas that fades
+     * layers dims the items a highlight leaves out by itself, so only the nets entering or leaving
+     * the highlight and the layers the canvas does not fade need new colors. Nothing is recolored
+     * when the highlight did not change.
+     *
+     * @param aWasEnabled is whether the highlight was on before the change.
+     * @param aWasNetcodes are the nets highlighted before the change.
+     * @return true if every item was recolored.
+     */
+    bool UpdateNetHighlightColors( bool aWasEnabled, const std::set<int>& aWasNetcodes );
 };
 
 }

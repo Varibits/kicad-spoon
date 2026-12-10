@@ -15,21 +15,19 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <wx/grid.h>
 
 #include <api/api_plugin_manager.h>
 #include <pgm_base.h>
+#include <reporter.h>
 #include <string_utils.h>
 #include <kiface_base.h>
 #include <dialog_footprint_wizard_list.h>
 #include <footprint_wizard_frame.h>
+#include <widgets/kistatusbar.h>
 
 
 enum FPGeneratorRowNames
@@ -63,10 +61,19 @@ void DIALOG_FOOTPRINT_WIZARD_LIST::initLists()
     m_selectedWizard = wxEmptyString;
     m_footprintGeneratorsGrid->ClearGrid();
 
-    FOOTPRINT_WIZARD_MANAGER* manager = ParentFrame()->Manager();
-
-    manager->ReloadWizards();
+    FOOTPRINT_WIZARD_MANAGER*      manager = ParentFrame()->Manager();
     std::vector<FOOTPRINT_WIZARD*> wizards = manager->Wizards();
+
+    if( wizards.empty() )
+    {
+        std::shared_ptr<REPORTER> reporter;
+
+        if( KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( ParentFrame()->GetStatusBar() ) )
+            reporter = std::make_shared<STATUSBAR_WARNING_REPORTER>( statusBar, wxS( "plugin" ) );
+
+        manager->ReloadWizards( reporter );
+        wizards = manager->Wizards();
+    }
 
     m_footprintGeneratorsGrid->SetSelectionMode( wxGrid::wxGridSelectRows );
 

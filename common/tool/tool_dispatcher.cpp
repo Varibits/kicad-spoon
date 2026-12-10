@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "tool/tool_dispatcher.h"
@@ -41,6 +37,7 @@
 #include <tool/action_menu.h>
 #include <view/view.h>
 #include <view/wx_view_controls.h>
+#include <geometry/geometry_utils.h>
 #include <eda_draw_frame.h>
 #include <core/kicad_algo.h>
 
@@ -129,6 +126,8 @@ struct TOOL_DISPATCHER::BUTTON_STATE
 
 
 TOOL_DISPATCHER::TOOL_DISPATCHER( TOOL_MANAGER* aToolMgr ) :
+    m_lastKeyCode( 0 ),
+    m_lastKeyTime( 0 ),
     m_toolMgr( aToolMgr )
 {
     m_sysDragMinX = wxSystemSettings::GetMetric( wxSYS_DRAG_X );
@@ -200,12 +199,21 @@ void TOOL_DISPATCHER::ResetState()
 {
     for( BUTTON_STATE* st : m_buttons )
         st->Reset();
+
+    m_lastKeyCode = 0;
+    m_lastKeyTime = 0;
 }
 
 
 KIGFX::VIEW* TOOL_DISPATCHER::getView()
 {
     return m_toolMgr->GetView();
+}
+
+
+bool TOOL_DISPATCHER::IsPastDragThreshold( const VECTOR2D& aOffset, int aDragMinX, int aDragMinY )
+{
+    return abs( aOffset.x ) > aDragMinX || abs( aOffset.y ) > aDragMinY;
 }
 
 
@@ -221,6 +229,24 @@ bool TOOL_DISPATCHER::handleMouseButton( wxEvent& aEvent, int aIndex, bool aMoti
     bool up = false, down = false;
     bool dblClick = type == st->dblClickEvent;
     bool state = st->GetState();
+
+    if( dblClick )
+    {
+        // If the mouse moved significantly between clicks, this is a fast click-drag, not a
+        // double-click. Demote to a regular mouse-down so drag detection works normally.
+        VECTOR2D offset = m_lastMousePosScreen - st->dragOriginScreen;
+
+        if( IsPastDragThreshold( offset, m_sysDragMinX, m_sysDragMinY ) )
+        {
+            dblClick = false;
+            down = true;
+
+            // Treat this as a fresh press so a stale pressed state from a missed button-up
+            // does not keep the previous drag origin.
+            st->pressed = false;
+            st->dragging = false;
+        }
+    }
 
     if( !dblClick )
     {
@@ -279,7 +305,7 @@ bool TOOL_DISPATCHER::handleMouseButton( wxEvent& aEvent, int aIndex, bool aMoti
 #endif
             VECTOR2D offset = m_lastMousePosScreen - st->dragOriginScreen;
 
-            if( abs( offset.x ) > m_sysDragMinX || abs( offset.y ) > m_sysDragMinY )
+            if( IsPastDragThreshold( offset, m_sysDragMinX, m_sysDragMinY ) )
                 st->dragging = true;
 
         }
@@ -496,6 +522,34 @@ void TOOL_DISPATCHER::flushPendingClicks()
 }
 
 
+bool TOOL_DISPATCHER::ShouldDropAutoRepeat( int aKeyCode, wxLongLong aNowMs, bool aKeyIsDown,
+                                            int& aLastKey, wxLongLong& aLastTimeMs )
+{
+    bool sameBurst = aKeyCode == aLastKey && ( aNowMs - aLastTimeMs ) < AutoRepeatWindowMs;
+
+    aLastKey = aKeyCode;
+    aLastTimeMs = aNowMs;
+
+    return sameBurst && !aKeyIsDown;
+}
+
+
+const int MAX_MOUSE_BUTTON = 0x04;
+
+bool TOOL_DISPATCHER::isStaleAutoRepeat( const wxKeyEvent& aKeyEvent )
+{
+    // On Wayland, wxGetKeyState() only supports modifiers and lock keys.  Keep all hotkey
+    // events when the backend cannot determine whether an ordinary key is still held.
+    if( !KIPLATFORM::UI::SupportsKeyState() )
+        return false;
+
+    int  key = aKeyEvent.GetKeyCode();
+    bool keyIsDown = key > MAX_MOUSE_BUTTON && wxGetKeyState( static_cast<wxKeyCode>( key ) );
+
+    return ShouldDropAutoRepeat( key, wxGetLocalTimeMillis(), keyIsDown, m_lastKeyCode, m_lastKeyTime );
+}
+
+
 void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
 {
     bool            motion = false;
@@ -504,6 +558,7 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
     std::optional<TOOL_EVENT> evt;
     bool            keyIsEscape  = false;  // True if the keypress was the escape key
     bool            keyIsSpecial = false;  // True if the key is a special key code
+    bool            droppedStaleAutoRepeat = false;  // True if a backlogged repeat was discarded
     wxWindow*       focus = wxWindow::FindFocus();
 
     // Required in win32 to ensure wxTimer events get scheduled in between other events
@@ -512,6 +567,13 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
     KIPLATFORM::APP::ForceTimerMessagesToBeCreatedIfNecessary();
 
     wxEventType type = aEvent.GetEventType();
+
+    if( aEvent.IsKindOf( wxCLASSINFO( wxMouseEvent ) ) || aEvent.IsKindOf( wxCLASSINFO( wxKeyEvent ) ) )
+        m_lastInputTime = wxGetLocalTimeMillis();
+
+    if( m_lastKeyCode > MAX_MOUSE_BUTTON && KIPLATFORM::UI::SupportsKeyState()
+        && !wxGetKeyState( static_cast<wxKeyCode>( m_lastKeyCode ) ) )
+        m_lastKeyCode = 0;
 
     // Sometimes there is no window that has the focus (it happens when another PCB_BASE_FRAME
     // is opened and is iconized on Windows).
@@ -535,8 +597,9 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
 
     if( isMouseClick( type ) )
     {
-        if( m_toolMgr->GetToolHolder() && m_toolMgr->GetToolHolder()->GetToolCanvas() &&
-            !m_toolMgr->GetToolHolder()->GetToolCanvas()->HasFocus() )
+        if( m_toolMgr->GetToolHolder()
+                && m_toolMgr->GetToolHolder()->GetToolCanvas()
+                && !m_toolMgr->GetToolHolder()->GetToolCanvas()->HasFocus() )
         {
             m_toolMgr->GetToolHolder()->GetToolCanvas()->SetFocus();
         }
@@ -544,20 +607,30 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
 
     // Mouse handling
     // Note: wxEVT_LEFT_DOWN event must always be skipped.
-    if( type == wxEVT_MOTION || type == wxEVT_MOUSEWHEEL ||
-        type == wxEVT_MAGNIFY ||
-        isMouseClick( type ) ||
-        // Event issued when mouse retains position in screen coordinates,
-        // but changes in world coordinates (e.g. autopanning)
-        type == KIGFX::WX_VIEW_CONTROLS::EVT_REFRESH_MOUSE )
+    if( type == wxEVT_MOTION
+            || type == wxEVT_MOUSEWHEEL
+            || type == wxEVT_MAGNIFY
+            || isMouseClick( type )
+            // Event issued when mouse retains position in screen coordinates,
+            // but changes in world coordinates (e.g. autopanning)
+            || type == KIGFX::WX_VIEW_CONTROLS::EVT_REFRESH_MOUSE )
     {
         wxMouseEvent* me = static_cast<wxMouseEvent*>( &aEvent );
         int mods = decodeModifiers( me );
 
         if( m_toolMgr->GetViewControls() )
         {
-            pos = m_toolMgr->GetViewControls()->GetMousePosition();
-            m_lastMousePosScreen = m_toolMgr->GetViewControls()->GetMousePosition( false );
+            if( type == wxEVT_MOTION || isMouseClick( type ) )
+            {
+                const wxPoint eventPos = me->GetPosition();
+                m_lastMousePosScreen = VECTOR2D( eventPos.x, eventPos.y );
+                pos = GetClampedCoords( m_toolMgr->GetView()->ToWorld( m_lastMousePosScreen ) );
+            }
+            else
+            {
+                pos = m_toolMgr->GetViewControls()->GetMousePosition();
+                m_lastMousePosScreen = m_toolMgr->GetViewControls()->GetMousePosition( false );
+            }
 
             if( pos != m_lastMousePos )
             {
@@ -585,8 +658,7 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
         // when WX_VIEW_CONTROLS is not in use, like in the 3D viewer)
         if( !evt && me->GetWheelRotation() != 0 )
         {
-            const unsigned modBits =
-                    static_cast<unsigned>( mods ) & MD_MODIFIER_MASK;
+            const unsigned modBits = static_cast<unsigned>( mods ) & MD_MODIFIER_MASK;
             const bool shouldHandle = std::popcount( modBits ) > 1;
 
             if( shouldHandle )
@@ -639,6 +711,16 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
         }
 
         evt = GetToolEvent( ke, &keyIsSpecial );
+
+        // Drop backlogged OS key auto-repeat events that arrive after the key was released so a
+        // slow hotkey action (e.g. Rotate on a large selection) stops when the key is let go
+        // instead of running the whole queued burst. Only ordinary hotkey presses are filtered;
+        // cancel (escape) is always honoured.
+        if( evt && !evt->IsCancel() && !keyIsEscape && isStaleAutoRepeat( *ke ) )
+        {
+            evt.reset();
+            droppedStaleAutoRepeat = true;
+        }
 
         if( evt && !evt->IsCancel() && m_toolMgr->GetViewControls() )
         {
@@ -709,14 +791,18 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
 
     if( evt )
     {
-        wxLogTrace( kicadTraceToolStack, wxS( "TOOL_DISPATCHER::DispatchWxEvent %s" ),
-                    evt->Format() );
+        wxLogTrace( kicadTraceToolStack, wxS( "TOOL_DISPATCHER::DispatchWxEvent %s" ), evt->Format() );
 
         handled = m_toolMgr->ProcessEvent( *evt );
 
-        wxLogTrace( kicadTraceToolStack,
-                    wxS( "TOOL_DISPATCHER::DispatchWxEvent - Handled: %s  %s" ),
+        wxLogTrace( kicadTraceToolStack, wxS( "TOOL_DISPATCHER::DispatchWxEvent - Handled: %s  %s" ),
                     ( handled ? wxS( "true" ) : wxS( "false" ) ), evt->Format() );
+    }
+    else if( type == KIGFX::WX_VIEW_CONTROLS::EVT_REFRESH_MOUSE )
+    {
+        // A zoom anchored at the cursor leaves the cursor's world position where it was, so no
+        // motion follows, yet the zoom the status bar shows has changed
+        m_toolMgr->UpdateUI( TOOL_EVENT( TC_MOUSE, TA_MOUSE_MOTION ) );
     }
 
     // pass the event to the GUI, it might still be interested in it
@@ -733,7 +819,9 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
     // (PAGE_UP, PAGE_DOWN) have predefined actions (like move thumbtrack cursor), and we do
     // not want these actions executed (most are handled by KiCad)
 
-    if( !evt || type == wxEVT_LEFT_DOWN )
+    // A dropped stale auto-repeat must be fully swallowed; skipping it would let wx menu
+    // accelerators re-run the same hotkey after the key was released.
+    if( ( !evt && !droppedStaleAutoRepeat ) || type == wxEVT_LEFT_DOWN )
         aEvent.Skip();
 
     // Not handled wxEVT_CHAR must be Skipped (sent to GUI).
@@ -744,7 +832,8 @@ void TOOL_DISPATCHER::DispatchWxEvent( wxEvent& aEvent )
     if( ( type == wxEVT_CHAR || type == wxEVT_CHAR_HOOK )
              && !keyIsSpecial
              && !handled
-             && !keyIsEscape )
+             && !keyIsEscape
+             && !droppedStaleAutoRepeat )
     {
         aEvent.Skip();
     }

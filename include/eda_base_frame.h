@@ -17,11 +17,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -43,6 +39,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <wx/aui/aui.h>
+#include <wx/datetime.h>
 #include <layer_ids.h>
 #include <frame_type.h>
 #include <hotkeys_basic.h>
@@ -53,6 +50,7 @@
 #include <undo_redo_container.h>
 #include <units_provider.h>
 #include <origin_transforms.h>
+#include <scoped_set_reset.h>
 #include <ui_events.h>
 
 // Option for main frames
@@ -71,6 +69,7 @@ class wxEvent;
 class wxFileName;
 class EDA_ITEM;
 class EDA_DRAW_PANEL_GAL;
+class LIB_ID;
 class EDA_MSG_PANEL;
 class BASE_SCREEN;
 class PAGE_INFO;
@@ -106,6 +105,32 @@ using ACTION_TOOLBAR_CONTROL_FACTORY = std::function<void( ACTION_TOOLBAR* )>;
 typedef std::function< void( wxUpdateUIEvent& ) > UIUpdateHandler;
 
 
+/// What refuses a frame's close, and so which window the refusal raises
+enum class FRAME_CLOSE_BLOCK
+{
+    NONE,
+    QUASI_MODAL,    ///< A quasi-modal dialog under the frame
+    MODAL_DIALOG,   ///< A modal dialog from the registry in PGM_BASE
+    NESTED_LOOP     ///< A nested event loop, owned by a shown modal window when there is one
+};
+
+
+/**
+ * Decide whether a frame may close.  Destroying a frame while a modal loop runs frees the tool coroutine stack
+ * the loop may be running on.
+ *
+ * @param aFrameIsModal is true when the frame itself is shown modally.
+ * @param aCanVeto is true when the close can be vetoed.
+ * @param aNestedLoop is true when the active event loop is not the main loop.
+ * @param aUnderLoopOwner is true when the frame is inside the window tree of the shown modal window that owns
+ *                        that loop.
+ * @param aModalDialog is true when the modal registry holds a dialog that blocks this frame.
+ * @param aQuasiModal is true when a quasi-modal dialog is open under the frame.
+ */
+FRAME_CLOSE_BLOCK GetFrameCloseBlock( bool aFrameIsModal, bool aCanVeto, bool aNestedLoop, bool aUnderLoopOwner,
+                                      bool aModalDialog, bool aQuasiModal );
+
+
 /**
  * The base frame for deriving all KiCad main window classes.
  *
@@ -133,6 +158,10 @@ public:
                     const wxString& aFrameName, KIWAY* aKiway, const EDA_IU_SCALE& aIuScale );
 
     ~EDA_BASE_FRAME();
+
+    /// Named here rather than beside the editors' other panes, because the project manager
+    /// docks this one too.
+    static const wxString GitCommitPaneName() { return wxS( "GitCommitPane" ); }
 
     void ChangeUserUnits( EDA_UNITS aUnits );
 
@@ -195,10 +224,10 @@ public:
      *
      * @param aEvent is the wxUpdateUIEvent to be processed.
      * @param aFrame is the frame to get the selection from
-     * @param aCond are the #UI SELECTION_CONDITIONS used
+     * @param aCond are the UI #ACTION_CONDITIONS used.
      */
     static void HandleUpdateUIEvent( wxUpdateUIEvent& aEvent, EDA_BASE_FRAME* aFrame,
-                                     ACTION_CONDITIONS aCond );
+                                     ACTION_CONDITIONS& aCond );
 
     virtual void OnMove( wxMoveEvent& aEvent )
     {
@@ -211,9 +240,15 @@ public:
      * Select the given action in the toolbar group which contains it, if any.
      * This updates the displayed icon/tooltip and UI conditions for that group.
      */
-    void SelectToolbarAction( const TOOL_ACTION& aAction );
+    void SelectToolbarAction( const TOOL_ACTION& aAction ) override;
 
     void OnMaximize( wxMaximizeEvent& aEvent );
+
+    /**
+     * Raise the frame, without presenting an already shown frame where presenting can unmap it
+     * (see KIPLATFORM::UI::ActivateWithoutPresenting()).
+     */
+    void Raise() override;
 
     int GetAutoSaveInterval() const;
 
@@ -237,7 +272,7 @@ public:
      * Display the preferences and settings of all opened editors paged dialog, starting with
      * a particular page
      */
-    void ShowPreferences( wxString aStartPage, wxString aStartParentPage );
+    void ShowPreferences( const wxString& aStartPage, const wxString& aStartParentPage );
 
     void PrintMsg( const wxString& text );
 
@@ -260,6 +295,7 @@ public:
      *
      * @param aErrorMsg is the message to display.
      * @param aShowCloseButton true to show a close button on the right of the #WX_INFOBAR.
+     * @param aType is the type of infobar message to show.
      */
     void ShowInfoBarError( const wxString& aErrorMsg, bool aShowCloseButton = false,
                            INFOBAR_MESSAGE_TYPE aType = INFOBAR_MESSAGE_TYPE::GENERIC );
@@ -287,7 +323,7 @@ public:
      *
      * The infobar will be closed after a timeout.
      *
-     * @param aErrorMsg is the message to display.
+     * @param aWarningMsg is the message to display.
      * @param aShowCloseButton true to show a close button on the right of the #WX_INFOBAR.
      */
     void ShowInfoBarWarning( const wxString& aWarningMsg, bool aShowCloseButton = false );
@@ -298,7 +334,7 @@ public:
      *
      * The infobar will be closed after a timeout.
      *
-     * @param aErrorMsg is the message to display.
+     * @param aMsg is the message to display.
      * @param aShowCloseButton true to show a close button on the right of the #WX_INFOBAR.
      */
     void ShowInfoBarMsg( const wxString& aMsg, bool aShowCloseButton = false );
@@ -400,7 +436,7 @@ public:
      * Fetch the file name from the file history list.
      *
      * This removes the selected file, if this file does not exist.  The menu is also updated,
-     * if #FILE_HISTORY::UseMenu was called at initialization time.
+     * if #FILE_HISTORY::AddFilesToMenu was called at initialization time.
      *
      * @param cmdId The command ID associated with the \a aFileHistory object.
      * @param type Please document me!
@@ -449,6 +485,21 @@ public:
      * @return the filename and full path to the open file
      */
     virtual wxString GetCurrentFileName() const { return wxEmptyString; }
+
+    /**
+     * Open the file aPath as the project manager's file tree opens it on a double click.
+     *
+     * @return false when this frame has no such tree or the tree does not list files of that type.
+     */
+    virtual bool OpenProjectTreeFile( const wxString& aPath ) { return false; }
+
+    /**
+     * Open aId in the library editor aEditor, FRAME_SCH_SYMBOL_EDITOR or FRAME_FOOTPRINT_EDITOR, as the project
+     * manager opens that editor.
+     *
+     * @return false when this frame does not open library editors.
+     */
+    virtual bool OpenLibraryPart( FRAME_T aEditor, const LIB_ID& aId ) { return false; }
 
     virtual void RecreateToolbars();
 
@@ -625,7 +676,9 @@ public:
 
     bool NonUserClose( bool aForce )
     {
-        m_isNonUserClose = true;
+        // Close() runs the whole close synchronously, so a vetoed or re-entrant close cannot leave the flag set
+        SCOPED_SET_RESET<bool> nonUserClose( m_isNonUserClose, true );
+
         return Close( aForce );
     }
 
@@ -651,6 +704,9 @@ protected:
     virtual void doReCreateMenuBar() {}
 
     virtual void configureToolbars();
+
+    /// Called after the toolbars are rebuilt so a frame can select the group entries that reflect its saved state.
+    virtual void syncToolbarSelections() {}
 
     /**
      * Handle the auto save timer event.
@@ -681,24 +737,46 @@ protected:
     virtual bool doAutoSave();
 
     /**
+     * Return true when it is safe to run an autosave snapshot right now.
+     *
+     * The autosave serializes the whole document on the UI thread, which can take
+     * several seconds on large designs.  Doing that while the user is mid-interaction
+     * (routing a track, dragging items, editing points) freezes the UI and causes the
+     * deferred input to be misinterpreted.  Derived frames override this to defer the
+     * snapshot until the interactive operation finishes; the timer is rescheduled when
+     * this returns false so no edits are lost.
+     *
+     * @return true if an autosave may run now, false to defer it to a later timer tick.
+     */
+    virtual bool canRunAutoSave() const { return true; }
+
+    /**
      * Check for autosave files newer than their source files for the given project.
      * If found, present the user with the recovery dialog so they can pick what to
      * do with each file (restore, keep current, or keep both as a sibling copy).
      * Cancel leaves every autosave on disk so the dialog can offer it again next
      * open.  The open always proceeds either way.
      *
-     * Only meaningful when BACKUP_FORMAT::ZIP is selected.  In INCREMENTAL mode the
-     * user recovers via the Local History restore dialog instead.
+     * Recovery files are only written while the backup format is Zip, but any left over
+     * from a prior session are always offered here regardless of the current format.  In
+     * incremental mode the user otherwise recovers via the Local History restore dialog.
      *
      * @param aProjectPath path to the project directory.
      * @param aExtensions  Only autosave files whose source has one of these
      *                     extensions are considered. PCB editor passes kicad_pcb,
      *                     schematic editor passes kicad_sch.
      */
-    void CheckForAutosaveFiles( const wxString& aProjectPath, const std::vector<wxString>& aExtensions );
+    void CheckForAutosaveFiles( const wxString& aProjectPath, const std::vector<wxString>& aExtensions, int aCtl );
 
     virtual bool canCloseWindow( wxCloseEvent& aCloseEvent ) { return true; }
     virtual void doCloseWindow() { }
+
+    /**
+     * Return true when the session is ending on a platform that shows a shutdown block reason.
+     * A frame with unsaved changes then vetoes the close without prompting, and the OS shows
+     * the reason set by KIPLATFORM::APP::SetShutdownBlockReason().
+     */
+    bool isBlockableSessionEnd() const;
 
     void onSystemColorChange( wxSysColourChangedEvent& aEvent );
 
@@ -834,6 +912,11 @@ private:
     wxTimer*                m_autoSaveTimer;
     bool                    m_autoSavePermissionError;
 
+    // Wall-clock of the first autosave deferred by canRunAutoSave(), or an invalid time when no
+    // deferral is outstanding.  Used to bound how long an interactive operation may starve the
+    // snapshot so a long routing session can't leave the document unsnapshotted forever.
+    wxDateTime              m_autoSaveDeferredSince;
+
     int                     m_undoRedoCountMax;  // undo/Redo command Max depth
 
     UNDO_REDO_CONTAINER     m_undoList;          // Objects list for the undo command (old data)
@@ -852,6 +935,11 @@ private:
     /// Set by the close window event handler after frames are asked if they can close.
     /// Allows other functions when called to know our state is cleanup.
     bool            m_isClosing;
+
+    /// Set while windowClosing() is deciding whether the frame may close.  The unsaved-changes
+    /// prompt pumps messages, so a second close event can be dispatched before m_isClosing is
+    /// set; running the teardown re-entrantly corrupts the frame.
+    bool            m_closeInProgress;
 
     /// Set by #NonUserClose() to indicate that the user did not request the current close.
     bool            m_isNonUserClose;
@@ -965,19 +1053,6 @@ public:
         DockFixed( true );
         Movable( false );
         Resizable( true );      // expand to fit available space
-        return *this;
-    }
-
-    /**
-     * Turn *this into a infobar for KiCad.
-     */
-    EDA_PANE& InfoBar()
-    {
-        CaptionVisible( false );
-        Movable( false );
-        Resizable( true );
-        PaneBorder( false );
-        DockFixed( true );
         return *this;
     }
 };

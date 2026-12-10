@@ -14,22 +14,20 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
  * @file test_altium_parser_utils.cpp
- * Test suite for #ALTIUM_PARSER
+ *
+ * Test suite for #ALTIUM_BINARY_PARSER
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
 #include <boost/test/data/test_case.hpp>
 
 #include <common/io/altium/altium_parser_utils.h>
+#include <common/io/altium/altium_props_utils.h>
 
 struct ALTIUM_PARSER_UTILS_FIXTURE
 {
@@ -79,7 +77,7 @@ static const std::vector<SPECIAL_STRINGS_TO_KICAD> sch_special_string_to_kicad_p
     { "$", "$", {} },
     { "{", "{", {} },
     { "}", "}", {} },
-    { "${A}", "${A}", {} }, // TODO: correct substitution
+    { "${A}", "\\${A}", {} },
     // Simple special strings
     { "=A", "${A}", {} },
     { "=A", "${C}", { { "A", "C" } } },
@@ -104,7 +102,8 @@ static const std::vector<SPECIAL_STRINGS_TO_KICAD> sch_special_string_to_kicad_p
     { "='$'", "$", {} },
     { "='{'", "{", {} },
     { "='}'", "}", {} },
-    { "='${A}'", "${A}", {} }, // TODO: correct substitution
+    { "='${A}'", "\\${A}", {} },
+    { "='$'+'{A}'", "\\${A}", {} },
     { "='A'+'B'", "AB", {} },
     { "='A'+' '", "A ", {} },
     { "=' '+'B'", " B", {} },
@@ -162,6 +161,7 @@ static const std::vector<SPECIAL_STRINGS_TO_KICAD> pcb_special_string_to_kicad_p
     { "A  ", "A  ", {} },
     { "A=B", "A=B", {} },
     { "A=B+C", "A=B+C", {} },
+    { ".XXX = +/-.025", ".XXX = +/-.025", {} }, // a note that starts with a dot, not a special string
     { "A\nB", "A\nB", {} },
     { "A\tB", "A\tB", {} },
     { "This is a long text with spaces", "This is a long text with spaces", {} },
@@ -260,6 +260,64 @@ BOOST_DATA_TEST_CASE( AltiumPinDesignatorToKiCadProperties,
                       data )
 {
     BOOST_CHECK_EQUAL( AltiumPinDesignatorToKiCad( data.input ), data.expected );
+}
+
+
+// A value too large for an int is clamped, which turns a bogus dimension into a coordinate at
+// the edge of the board.  Callers that place geometry need to know the difference
+BOOST_AUTO_TEST_CASE( ConvertToKicadUnitFlagsClampedValues )
+{
+    bool outOfRange = true;
+
+    BOOST_CHECK_EQUAL( ALTIUM_PROPS_UTILS::ConvertToKicadUnit( 10000., &outOfRange ), 25400 );
+    BOOST_CHECK( !outOfRange );
+
+    BOOST_CHECK_EQUAL( ALTIUM_PROPS_UTILS::ConvertToKicadUnit( -10000., &outOfRange ), -25400 );
+    BOOST_CHECK( !outOfRange );
+
+    // -111339.9634mil, the vertex TIDA-00204_revE3_PCB.PcbDoc carries in a copper polygon
+    const int32_t clamped = ALTIUM_PROPS_UTILS::ConvertToKicadUnit( -1113399634., &outOfRange );
+
+    BOOST_CHECK( outOfRange );
+    BOOST_CHECK_LT( clamped, -2000000000 );
+
+    BOOST_CHECK_EQUAL( ALTIUM_PROPS_UTILS::ConvertToKicadUnit( 1113399634., &outOfRange ),
+                       -clamped );
+    BOOST_CHECK( outOfRange );
+
+    // The flag is optional and the clamp still happens without it
+    BOOST_CHECK_EQUAL( ALTIUM_PROPS_UTILS::ConvertToKicadUnit( -1113399634. ), clamped );
+}
+
+
+BOOST_AUTO_TEST_CASE( ReadKicadUnitFlagsClampedValues )
+{
+    const std::map<wxString, wxString> props = {
+        { wxT( "SANE" ), wxT( "1000mil" ) },
+        { wxT( "HUGE" ), wxT( "-111339.9634mil" ) },
+        { wxT( "JUNK" ), wxT( "not a number" ) },
+    };
+
+    bool outOfRange = true;
+
+    BOOST_CHECK_EQUAL( ALTIUM_PROPS_UTILS::ReadKicadUnit( props, wxT( "SANE" ), wxT( "0mil" ),
+                                                          &outOfRange ),
+                       25400000 );
+    BOOST_CHECK( !outOfRange );
+
+    ALTIUM_PROPS_UTILS::ReadKicadUnit( props, wxT( "HUGE" ), wxT( "0mil" ), &outOfRange );
+    BOOST_CHECK( outOfRange );
+
+    // An unparseable or absent property yields zero, which is in range rather than clamped
+    BOOST_CHECK_EQUAL( ALTIUM_PROPS_UTILS::ReadKicadUnit( props, wxT( "JUNK" ), wxT( "0mil" ),
+                                                          &outOfRange ),
+                       0 );
+    BOOST_CHECK( !outOfRange );
+
+    BOOST_CHECK_EQUAL( ALTIUM_PROPS_UTILS::ReadKicadUnit( props, wxT( "ABSENT" ), wxT( "0mil" ),
+                                                          &outOfRange ),
+                       0 );
+    BOOST_CHECK( !outOfRange );
 }
 
 BOOST_AUTO_TEST_SUITE_END()

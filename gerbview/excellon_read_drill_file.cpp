@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /*
@@ -93,10 +89,10 @@ static VECTOR2I computeCenter( VECTOR2I aStart, VECTOR2I aEnd, int& aRadius, boo
     end.x = double(aEnd.x - aStart.x);
     end.y = double(aEnd.y - aStart.y);
 
-    // Be sure aRadius/2 > dist between aStart and aEnd
-    double min_radius = end.EuclideanNorm() * 2;
+    // Be sure circle diameter (aRadius * 2) > dist between aStart and aEnd
+    double min_radius = end.EuclideanNorm() / 2;
 
-    if( min_radius <= aRadius )
+    if( min_radius >= aRadius )
     {
         // Adjust the radius and the arc center for a 180 deg arc between end points
         aRadius = KiROUND( min_radius );
@@ -229,6 +225,11 @@ static EXCELLON_CMD excellonHeaderCmdList[] =
     { "",       DRILL_M_UNKNOWN,              0 }   // last item in list
 };
 
+static EXCELLON_CMD excellonAcceptedIHeaderUnusualCmdList[] =
+{
+    { "G05",    DRILL_G_DRILL_IN_HEADER,      0 }  // Drill Mode, found in header
+};
+
 static EXCELLON_CMD excellon_G_CmdList[] =
 {
     { "G90", DRILL_G_ABSOLUTE,    0 },  // Absolute Mode
@@ -339,8 +340,7 @@ void EXCELLON_IMAGE::ResetDefaultValues()
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 bool EXCELLON_IMAGE::TestFileIsExcellon( const wxString& aFullFileName )
 {
@@ -398,9 +398,8 @@ bool EXCELLON_IMAGE::TestFileIsExcellon( const wxString& aFullFileName )
                     foundM30 = true; // Found M30 after % = good
 
             // Check for % on its own line at end of header
-            if( ( letter = strstr( line, "%" ) ) != nullptr )
-                if( ( letter[1] == '\r' ) || ( letter[1] == '\n' ) )
-                    foundPercent = true;
+            if( strcmp( line, "%" ) == 0 )
+                foundPercent = true;
 
             // Check for T<number>
             if( ( letter = strstr( line, "T" ) ) != nullptr )
@@ -516,6 +515,10 @@ bool EXCELLON_IMAGE::LoadFile( const wxString & aFullFileName, EXCELLON_DEFAULTS
                 Execute_EXCELLON_G_Command( text );
                 break;
 
+            case 'R': // Repeat hole command R#(X#Y#)
+                Execute_Repeat_Command( text );
+                break;
+
             case 'X':
             case 'Y':               // command like X12550Y19250
                 Execute_Drill_Command(text);
@@ -582,6 +585,27 @@ bool EXCELLON_IMAGE::Execute_HEADER_And_M_Command( char*& text )
         }
     }
 
+    // Commang not found: if parsing the header, looks for accepted ususual command in header
+    if( !cmd && m_State == EXCELLON_IMAGE::READ_HEADER_STATE )
+    {
+
+        for( unsigned ii = 0; ; ii++ )
+        {
+            EXCELLON_CMD* candidate = &excellonAcceptedIHeaderUnusualCmdList[ii];
+            int len = candidate->m_Name.size();
+
+            if( len == 0 )                                                  // End of list reached
+                break;
+
+            if( candidate->m_Name.compare( 0, len, text, len ) == 0 )       // found.
+            {
+                cmd   = candidate;
+                text += len;
+                break;
+            }
+        }
+    }
+
     if( !cmd )
     {
         msg.Printf( _( "Unknown Excellon command &lt;%s&gt;" ), text );
@@ -606,6 +630,13 @@ bool EXCELLON_IMAGE::Execute_HEADER_And_M_Command( char*& text )
         if( m_RouteModeOn )
             FinishRouteCommand();
 
+        break;
+
+    case DRILL_G_DRILL_IN_HEADER:  // unusual in a header but can be found inside header
+        m_SlotOn = false;
+        m_RouteModeOn = false;
+        m_RoutePositions.clear();
+        m_LastArcDataType = ARC_INFO_TYPE_NONE;
         break;
 
     case DRILL_M_MESSAGE:
@@ -757,11 +788,9 @@ void EXCELLON_IMAGE::readFileFormat( char*& aText )
 
     mantissaDigits = *aText - '0';
 
-    // m_FmtScale indexes scale_list[] (size 9); the RS274X format handling clamps the scale to
-    // 0..7, so do the same here -- otherwise a header like ";FILE_FORMAT=2:9" reads past the end
-    // of scale_list when coordinates are later parsed.
-    if( mantissaDigits > 7 )
-        mantissaDigits = 7;
+    // The coordinate scale table supports at most eight fractional digits.
+    if( mantissaDigits > 8 )
+        return;
 
     m_hasFormat = true;
     m_FmtLen.x = m_FmtLen.y = characteristicDigits + mantissaDigits;
@@ -906,6 +935,47 @@ bool EXCELLON_IMAGE::Execute_Drill_Command( char*& text )
         }
     }
 
+    return true;
+}
+
+
+bool EXCELLON_IMAGE::Execute_Repeat_Command( char*& text )
+{
+    // Excellon repeat hole command R#(X#Y#)
+    // Repeat the last hole # times, adding the given incremental X and Y step
+    // each time, using the currently selected tool.
+    int count = CodeNumber( text ); // reads the count, advances past R and the digits
+
+    if( count <= 0 )
+        return false;
+
+    VECTOR2I startPos = m_CurrentPos;
+    bool     saveRelative = m_Relative;
+
+    m_Relative = true;
+    VECTOR2I step = ReadXYCoord( text, true ) - startPos;
+    m_Relative = saveRelative;
+    m_CurrentPos = startPos;
+
+    D_CODE* tool = GetDCODE( m_Current_Tool );
+
+    if( !tool )
+    {
+        AddMessageToList( wxString::Format( _( "Tool %d not defined" ), m_Current_Tool ) );
+        return false;
+    }
+
+    for( int ii = 0; ii < count; ++ii )
+    {
+        m_CurrentPos += step;
+
+        GERBER_DRAW_ITEM* gbritem = new GERBER_DRAW_ITEM( this );
+        AddItemToList( gbritem );
+        fillFlashedGBRITEM( gbritem, tool->m_ApertType, tool->m_Num_Dcode, m_CurrentPos, tool->m_Size, false );
+        StepAndRepeatItem( *gbritem );
+    }
+
+    m_PreviousPos = m_CurrentPos;
     return true;
 }
 

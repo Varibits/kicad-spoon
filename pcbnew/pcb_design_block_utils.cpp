@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <pgm_base.h>
@@ -80,7 +76,7 @@ bool checkOverwriteDbLayout( wxWindow* aFrame, const LIB_ID& aLibId )
 }
 
 
-bool PCB_EDIT_FRAME::saveBoardAsFile( BOARD* aBoard, const wxString& aFileName, bool aHeadless )
+bool PCB_EDIT_FRAME::saveBoardAsFile( BOARD& aBoard, const wxString& aFileName, bool aHeadless )
 {
     // Ensure the "C" locale is temporary set, before saving any file
     // It also avoid wxWidget alerts about locale issues, later, when using Python 3
@@ -191,22 +187,15 @@ bool PCB_EDIT_FRAME::UpdateDesignBlockFromBoard( const LIB_ID& aLibId )
         return false;
     }
 
+    wxString                      error;
     std::unique_ptr<DESIGN_BLOCK> blk;
 
-    try
-    {
-        blk.reset( Prj().DesignBlockLibs()->LoadDesignBlock( aLibId.GetLibNickname(), aLibId.GetLibItemName() ) );
-    }
-    catch( const IO_ERROR& ioe )
-    {
-        DisplayError( this, ioe.What() );
-        return false;
-    }
+    blk.reset( Prj().DesignBlockLibs()->LoadDesignBlock( aLibId.GetLibNickname(), aLibId.GetLibItemName(), false,
+                                                         &error ) );
 
     if( !blk )
     {
-        DisplayErrorMessage(
-                this, wxString::Format( _( "Design block '%s' does not exist." ), aLibId.GetUniStringLibItemName() ) );
+        DisplayErrorMessage( this, error );
         return false;
     }
 
@@ -255,6 +244,10 @@ bool PCB_EDIT_FRAME::saveSelectionToDesignBlock( const wxString& aNickname, PCB_
     tempBoard->SetDesignSettings( GetBoard()->GetDesignSettings() );
     tempBoard->SetProject( &Prj(), true );
     tempBoard->SynchronizeProperties();
+
+    // Layer names live on the BOARD, not in the design settings, so copy them over
+    for( PCB_LAYER_ID layer : GetBoard()->GetEnabledLayers().Seq() )
+        tempBoard->SetLayerName( layer, GetBoard()->GetLayerName( layer ) );
 
     // For copying net info of selected items into the new board
     auto addNetIfNeeded =
@@ -341,7 +334,7 @@ bool PCB_EDIT_FRAME::saveSelectionToDesignBlock( const wxString& aNickname, PCB_
 
     wxString tempFile = wxFileName::CreateTempFileName( "design_block" );
 
-    if( !saveBoardAsFile( tempBoard, tempFile, false ) )
+    if( !saveBoardAsFile( *tempBoard, tempFile, false ) )
     {
         DisplayErrorMessage( this, _( "Error saving temporary board file to create design block." ) );
         wxRemoveFile( tempFile );
@@ -364,6 +357,7 @@ bool PCB_EDIT_FRAME::saveSelectionToDesignBlock( const wxString& aNickname, PCB_
 
     // Clean up the temporary file
     wxRemoveFile( tempFile );
+    delete tempBoard;
 
     m_designBlocksPane->RefreshLibs();
     m_designBlocksPane->SelectLibId( aBlock.GetLibId() );
@@ -505,73 +499,122 @@ bool PCB_EDIT_FRAME::UpdateDesignBlockFromSelection( const LIB_ID& aLibId )
     }
 
     // Get all selected items
-    PCB_SELECTION selection = m_toolManager->GetTool<PCB_SELECTION_TOOL>()->GetSelection();
+    PCB_SELECTION selectionCopy = m_toolManager->GetTool<PCB_SELECTION_TOOL>()->GetSelection();
 
-    if( selection.Empty() )
+    if( selectionCopy.Empty() )
     {
         DisplayErrorMessage( this, _( "Please select some items to save as a design block." ) );
         return false;
     }
 
-    // If we have a single group, we want to strip the group and select the children
-    PCB_GROUP* group = nullptr;
+    // If the selection is a single group, or contains this block's linked group plus extra items,
+    // we want to strip the group and select the children
+    PCB_GROUP*               group = nullptr;
+    std::vector<BOARD_ITEM*> extraItems;
 
-    if( selection.Size() == 1 )
+    if( selectionCopy.Size() == 1 )
     {
-        EDA_ITEM* item = selection.Front();
+        EDA_ITEM* item = selectionCopy.Front();
 
         if( item->Type() == PCB_GROUP_T || item->Type() == PCB_GENERATOR_T )
-        {
             group = static_cast<PCB_GROUP*>( item );
+    }
+    else
+    {
+        std::vector<PCB_GROUP*> linkedGroups;
 
-            selection.Remove( item );
-
-            // Don't recurse; if we have a group of groups the user probably intends the inner groups to be saved
-            group->RunOnChildren( [&]( EDA_ITEM* aItem ) { selection.Add( aItem ); }, RECURSE_MODE::NO_RECURSE );
+        for( EDA_ITEM* item : selectionCopy )
+        {
+            if( item->Type() == PCB_GROUP_T && static_cast<PCB_GROUP*>( item )->GetDesignBlockLibId() == aLibId )
+                linkedGroups.push_back( static_cast<PCB_GROUP*>( item ) );
         }
+
+        if( linkedGroups.size() > 1 )
+        {
+            DisplayErrorMessage( this, _( "The selection contains more than one group linked to "
+                                          "this design block." ) );
+            return false;
+        }
+
+        if( !linkedGroups.empty() )
+            group = linkedGroups.front();
     }
 
+    if( group )
+    {
+        for( EDA_ITEM* item : selectionCopy )
+        {
+            if( item != group && item->IsBOARD_ITEM() )
+                extraItems.push_back( static_cast<BOARD_ITEM*>( item ) );
+        }
+
+        selectionCopy.Remove( group );
+
+        // Don't recurse. If we have a group of groups the user probably intends the inner groups to be saved.
+        group->RunOnChildren(
+                [&]( EDA_ITEM* aItem )
+                {
+                    selectionCopy.Add( aItem );
+                },
+                RECURSE_MODE::NO_RECURSE );
+    }
+
+    wxString                      error;
     std::unique_ptr<DESIGN_BLOCK> blk;
 
-    try
-    {
-        blk.reset( Prj().DesignBlockLibs()->LoadDesignBlock( aLibId.GetLibNickname(), aLibId.GetLibItemName() ) );
-    }
-    catch( const IO_ERROR& ioe )
-    {
-        DisplayError( this, ioe.What() );
-        return false;
-    }
+    blk.reset( Prj().DesignBlockLibs()->LoadDesignBlock( aLibId.GetLibNickname(), aLibId.GetLibItemName(), false,
+                                                         &error ) );
 
     if( !blk )
     {
-        DisplayErrorMessage(
-                this, wxString::Format( _( "Design block '%s' does not exist." ), aLibId.GetUniStringLibItemName() ) );
+        DisplayErrorMessage( this, error );
         return false;
     }
 
     if( !blk->GetBoardFile().IsEmpty() && !checkOverwriteDbLayout( this, aLibId ) )
         return false;
 
-    if( !saveSelectionToDesignBlock( aLibId.GetLibNickname(), selection, *blk ) )
+    if( !saveSelectionToDesignBlock( aLibId.GetLibNickname(), selectionCopy, *blk ) )
         return false;
 
-    // If we had a group, we need to reselect it
+    // If we had a group, extend it with the extra items and reselect it
     if( group )
     {
-        selection.Clear();
-        selection.Add( group );
+        m_toolManager->RunAction( ACTIONS::selectionClear );
+        m_toolManager->RunAction( ACTIONS::selectItem, group->AsEdaItem() );
+
+        BOARD_COMMIT commit( m_toolManager );
+        bool         changed = false;
+
+        for( BOARD_ITEM* item : extraItems )
+        {
+            if( item->GetParentFootprint() || !item->IsGroupableType() )
+                continue;
+
+            if( item->GetParentGroup() == group )
+                continue;
+
+            if( EDA_GROUP* existingGroup = item->GetParentGroup() )
+                commit.Modify( existingGroup->AsEdaItem(), nullptr, RECURSE_MODE::NO_RECURSE );
+
+            if( !changed )
+                commit.Modify( group, nullptr, RECURSE_MODE::NO_RECURSE );
+
+            commit.Modify( item, nullptr, RECURSE_MODE::NO_RECURSE );
+            group->AddItem( item );
+            changed = true;
+        }
 
         // If we didn't have a design block link before, add one for convenience
         if( !group->HasDesignBlockLink() )
         {
-            BOARD_COMMIT commit( m_toolManager );
-
             commit.Modify( group, nullptr, RECURSE_MODE::NO_RECURSE );
             group->SetDesignBlockLibId( aLibId );
-
-            commit.Push( _( "Set Group Design Block Link" ) );
+            changed = true;
         }
+
+        if( changed )
+            commit.Push( _( "Update Design Block Group" ) );
     }
     else
     {
@@ -583,7 +626,7 @@ bool PCB_EDIT_FRAME::UpdateDesignBlockFromSelection( const LIB_ID& aLibId )
 
         int addedCount = 0;
 
-        for( EDA_ITEM* edaItem : selection )
+        for( EDA_ITEM* edaItem : selectionCopy )
         {
             if( !edaItem->IsBOARD_ITEM() )
                 continue;

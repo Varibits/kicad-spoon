@@ -14,8 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef PCBNEW_DRC_CHAIN_TOPOLOGY_H
@@ -74,8 +73,8 @@ public:
         CYCLE_DETECTED
     };
 
-    CHAIN_TOPOLOGY( BOARD* aBoard, const wxString& aChainName,
-                    const std::set<BOARD_CONNECTED_ITEM*>& aChainItems );
+    CHAIN_TOPOLOGY( BOARD* aBoard, const wxString& aChainName, const std::set<BOARD_CONNECTED_ITEM*>& aChainItems,
+                    double aDefaultUnitDelay = 0.0 );
 
     STATUS GetStatus() const { return m_status; }
     bool   IsValid() const { return m_status == STATUS::OK; }

@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef JOB_EXPORT_PCB_PNG_H
@@ -34,8 +34,17 @@ public:
     wxString GetDefaultDescription() const override;
     wxString GetSettingsDialogTitle() const override;
 
+    enum class GEN_MODE
+    {
+        SINGLE,
+        MULTI
+    };
+
+    GEN_MODE m_genMode;
+
     int  m_dpi;
     bool m_antialias;
+    bool m_useBackgroundColor;
 };
 
 #endif // JOB_EXPORT_PCB_PNG_H

@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "dialogs/dialog_create_array.h"
@@ -371,13 +367,13 @@ static bool validateLongEntry( const wxTextEntry& entry, long& dest, const wxStr
 
 
 /**
- * Validates and saves (if valid) the type and offset of an array axis numbering
+ * Validate and save (if valid) the type and offset of an array axis numbering
  *
  * @param offsetEntry the entry of the offset (text)
  * @param typeEntry the entry of the axis nmbering scheme (choice)
- * @param type the destination of the type if valid
- * @param offset the destination of the offset if valid
- * @param errors error string accumulator
+ * @param aStepEntry
+ * @param aAxis
+ * @param errors is the list of error messages if any
  * @return if all valid
  */
 static bool validateAxisOptions( const wxTextCtrl& offsetEntry, const wxChoice& typeEntry,
@@ -422,7 +418,21 @@ static bool validateAxisOptions( const wxTextCtrl& offsetEntry, const wxChoice& 
  */
 static bool arrayHasStackedPositions( const ARRAY_OPTIONS& aOptions, const VECTOR2I& aPos )
 {
-    std::set<std::pair<VECTOR2I, EDA_ANGLE>> placements;
+    struct sort_placements
+    {
+        bool operator()( const std::pair<VECTOR2I, EDA_ANGLE>& lhs, const std::pair<VECTOR2I, EDA_ANGLE>& rhs ) const
+        {
+            if( lhs.first.x != rhs.first.x )
+                return lhs.first.x < rhs.first.x;
+
+            if( lhs.first.y != rhs.first.y )
+                return lhs.first.y < rhs.first.y;
+
+            return lhs.second < rhs.second;
+        }
+    };
+
+    std::set<std::pair<VECTOR2I, EDA_ANGLE>, sort_placements> placements;
 
     for( int ii = 0; ii < aOptions.GetArraySize(); ++ii )
     {
@@ -508,15 +518,13 @@ bool DIALOG_CREATE_ARRAY::TransferDataFromWindow()
     }
     else if( page == m_circularPanel )
     {
-        auto   newCirc = std::make_unique<ARRAY_CIRCULAR_OPTIONS>();
-        bool   ok = true;
-        double angle = EDA_UNIT_UTILS::UI::DoubleValueFromString( m_entryCircAngle->GetValue() );
-        double offset = EDA_UNIT_UTILS::UI::DoubleValueFromString( m_entryCircOffset->GetValue() );
+        auto newCirc = std::make_unique<ARRAY_CIRCULAR_OPTIONS>();
+        bool ok = true;
 
         newCirc->m_centre.x = m_hCentre.GetIntValue();
         newCirc->m_centre.y = m_vCentre.GetIntValue();
-        newCirc->m_angle = EDA_ANGLE( angle, DEGREES_T );
-        newCirc->m_angleOffset = EDA_ANGLE( offset, DEGREES_T );
+        newCirc->m_angle = m_circAngle.GetAngleValue();
+        newCirc->m_angleOffset = m_circOffset.GetAngleValue();
         newCirc->m_clockwise = m_rbCircDirection->GetSelection() == 0;
 
         ok = validateLongEntry(*m_entryCircCount, newCirc->m_nPts, _("point count"), errors);

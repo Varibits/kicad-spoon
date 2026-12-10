@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <cstdint>
@@ -28,49 +24,27 @@
 
 #include "plugins/3dapi/xv3d_types.h"
 #include "render_3d_opengl.h"
+#include "../orphaned_gl_objects.h"
 #include "opengl_utils.h"
 #include "common_ogl/ogl_utils.h"
 #include "../3d_placeholder_utils.h"
 #include <board.h>
 #include <footprint.h>
+#include <pcb_3d_body.h>
 #include <kicad_gl/gl_context_mgr.h>
 #include <3d_math.h>
 #include <glm/geometric.hpp>
 #include <lset.h>
 #include <pgm_base.h>
 #include <math/util.h>      // for KiROUND
-#include <utility>
-#include <vector>
-#include <wx/log.h>
-
 #include <base_units.h>
 
-#include <glm/gtc/type_ptr.hpp>
+#include <utility>
+#include <vector>
 
-/**
- * Attempt to control the transparency based on the gray value of the color.
- * This function applies a non-linear transformation that reduces transparency
- * for darker colors while preserving copper visibility through the solder mask.
- *
- * @param aGrayColorValue - diffuse gray value (0.0 to 1.0)
- * @param aTransparency - base transparency value (0.0 opaque to 1.0 transparent)
- * @return transparency to use in material
- */
-static float TransparencyControl( float aGrayColorValue, float aTransparency )
-{
-    const float aaa = aTransparency * aTransparency * aTransparency;
+#include <wx/log.h>
+#include <wx/utils.h>
 
-    // 1.00-1.05*(1.0-x)^3
-    float ca = 1.0f - aTransparency;
-    ca       = 1.00f - 1.05f * ca * ca * ca;
-
-    return glm::clamp( aGrayColorValue * ca + aaa, 0.0f, 1.0f );
-}
-
-/**
- * Scale conversion from 3d model units to pcb units
- */
-#define UNITS3D_TO_UNITSPCB ( pcbIUScale.IU_PER_MM )
 
 RENDER_3D_OPENGL::RENDER_3D_OPENGL( EDA_3D_CANVAS* aCanvas, BOARD_ADAPTER& aAdapter, CAMERA& aCamera ) :
         RENDER_3D_BASE( aAdapter, aCamera ),
@@ -90,10 +64,10 @@ RENDER_3D_OPENGL::RENDER_3D_OPENGL( EDA_3D_CANVAS* aCanvas, BOARD_ADAPTER& aAdap
     m_offboardPadsFront = nullptr;
     m_offboardPadsBack = nullptr;
 
-    m_outerThroughHoles = nullptr;
+    m_frontOuterThroughHoles = nullptr;
+    m_backOuterThroughHoles = nullptr;
     m_outerThroughHoleRings = nullptr;
-    m_outerViaThroughHoles = nullptr;
-    m_microviaHoles = nullptr;
+    m_complexPlatedHoles = nullptr;
     m_padHoles = nullptr;
     m_viaFrontCover = nullptr;
     m_viaBackCover = nullptr;
@@ -113,13 +87,16 @@ RENDER_3D_OPENGL::RENDER_3D_OPENGL( EDA_3D_CANVAS* aCanvas, BOARD_ADAPTER& aAdap
 
 RENDER_3D_OPENGL::~RENDER_3D_OPENGL()
 {
-    wxLogTrace( m_logTrace, wxT( "RENDER_3D_OPENGL::RENDER_3D_OPENGL" ) );
+    wxLogTrace( m_logTrace, wxT( "RENDER_3D_OPENGL::~RENDER_3D_OPENGL" ) );
+
+    StopBgWorker();
 
     freeAllLists();
 
-    delete m_placeholderModel;
+    m_placeholderModel.reset();
 
-    glDeleteTextures( 1, &m_circleTexture );
+    if( m_canvasInitialized && !ORPHANED_GL_OBJECTS::Active() )
+        glDeleteTextures( 1, &m_circleTexture );
 
     delete m_spheres_gizmo;
 }
@@ -260,6 +237,21 @@ void RENDER_3D_OPENGL::setupMaterials()
     m_materials.m_Paste.m_Shininess = 0.1f * 128.0f;
     m_materials.m_Paste.m_Emissive = SFVEC3F( 0.0f, 0.0f, 0.0f );
 
+    m_materials.m_Adhesive.m_Ambient = SFVEC3F( m_boardAdapter.m_AdhesiveColor.r,
+                                                m_boardAdapter.m_AdhesiveColor.g,
+                                                m_boardAdapter.m_AdhesiveColor.b );
+
+    m_materials.m_Adhesive.m_Specular = SFVEC3F( m_boardAdapter.m_AdhesiveColor.r *
+                                                 m_boardAdapter.m_AdhesiveColor.r,
+                                                 m_boardAdapter.m_AdhesiveColor.g *
+                                                 m_boardAdapter.m_AdhesiveColor.g,
+                                                 m_boardAdapter.m_AdhesiveColor.b *
+                                                 m_boardAdapter.m_AdhesiveColor.b );
+
+    m_materials.m_Adhesive.m_Shininess = 0.1f * 128.0f;
+    m_materials.m_Adhesive.m_Emissive = SFVEC3F( 0.0f, 0.0f, 0.0f );
+
+
     // Silk screen material mixed with silk screen color
     m_materials.m_SilkSTop.m_Ambient = SFVEC3F( m_boardAdapter.m_SilkScreenColorTop.r,
                                                 m_boardAdapter.m_SilkScreenColorTop.g,
@@ -286,8 +278,7 @@ void RENDER_3D_OPENGL::setupMaterials()
     m_materials.m_SilkSBot.m_Shininess = 0.078125f * 128.0f;
     m_materials.m_SilkSBot.m_Emissive  = SFVEC3F( 0.0f, 0.0f, 0.0f );
 
-    // Shininess is computed dynamically in setLayerMaterial() based on color darkness
-    m_materials.m_SolderMask.m_Shininess    = 0.85f * 128.0f;
+    m_materials.m_SolderMask.m_Shininess    = 0.8f * 128.0f;
     m_materials.m_SolderMask.m_Emissive     = SFVEC3F( 0.0f, 0.0f, 0.0f );
 
     // Epoxy material
@@ -326,28 +317,13 @@ void RENDER_3D_OPENGL::setLayerMaterial( PCB_LAYER_ID aLayerID )
 
         m_materials.m_SolderMask.m_Diffuse = layerColor;
 
-        // Compute gray value for material property adjustments based on color darkness
-        const float solderMask_gray = ( layerColor.r + layerColor.g + layerColor.b ) / 3.0f;
-
-        // Use TransparencyControl to make darker colors more opaque, preventing copper
-        // show-through on dark solder masks
-        const float baseTransparency = 1.0f - layerColor.a;
-        m_materials.m_SolderMask.m_Transparency = TransparencyControl( solderMask_gray,
-                                                                       baseTransparency );
+        // Convert Opacity to Transparency
+        m_materials.m_SolderMask.m_Transparency = 1.0f - layerColor.a;
 
         m_materials.m_SolderMask.m_Ambient = m_materials.m_SolderMask.m_Diffuse * 0.3f;
 
-        // Darker solder masks need a higher specular floor to avoid washed-out appearance
-        const SFVEC3F baseSpecular = m_materials.m_SolderMask.m_Diffuse
-                                     * m_materials.m_SolderMask.m_Diffuse;
-        m_materials.m_SolderMask.m_Specular = glm::max( baseSpecular, SFVEC3F( 0.30f ) );
-
-        // Darker colors get higher shininess for a tighter specular highlight, matching
-        // how dark solder masks appear in real life
-        const float minSolderMaskShininess = 0.85f * 128.0f;
-        const float maxSolderMaskShininess = 512.0f;
-        m_materials.m_SolderMask.m_Shininess = minSolderMaskShininess
-                + ( maxSolderMaskShininess - minSolderMaskShininess ) * ( 1.0f - solderMask_gray );
+        m_materials.m_SolderMask.m_Specular = m_materials.m_SolderMask.m_Diffuse
+                                                * m_materials.m_SolderMask.m_Diffuse;
 
         OglSetMaterial( m_materials.m_SolderMask, 1.0f );
         break;
@@ -371,6 +347,10 @@ void RENDER_3D_OPENGL::setLayerMaterial( PCB_LAYER_ID aLayerID )
 
     case B_Adhes:
     case F_Adhes:
+        m_materials.m_Adhesive.m_Diffuse = m_boardAdapter.m_AdhesiveColor;
+        OglSetMaterial( m_materials.m_Adhesive, 1.0f );
+        break;
+
     case Dwgs_User:
     case Cmts_User:
     case Eco1_User:
@@ -389,6 +369,10 @@ void RENDER_3D_OPENGL::setLayerMaterial( PCB_LAYER_ID aLayerID )
         case Eco2_User: m_materials.m_Plastic.m_Diffuse = m_boardAdapter.m_ECO2Color;         break;
         case Edge_Cuts: m_materials.m_Plastic.m_Diffuse = m_boardAdapter.m_UserDrawingsColor; break;
         case Margin:    m_materials.m_Plastic.m_Diffuse = m_boardAdapter.m_UserDrawingsColor; break;
+        case F_Fab:     m_materials.m_Plastic.m_Diffuse = m_boardAdapter.m_FFabColor;         break;
+        case B_Fab:     m_materials.m_Plastic.m_Diffuse = m_boardAdapter.m_BFabColor;         break;
+        case F_CrtYd:   m_materials.m_Plastic.m_Diffuse = m_boardAdapter.m_FCourtyardColor;   break;
+        case B_CrtYd:   m_materials.m_Plastic.m_Diffuse = m_boardAdapter.m_BCourtyardColor;   break;
         default:
             m_materials.m_Plastic.m_Diffuse = m_boardAdapter.GetLayerColor( aLayerID );
             break;
@@ -515,30 +499,37 @@ void RENDER_3D_OPENGL::renderBoardBody( bool aSkipRenderHoles )
 
     OglSetMaterial( m_materials.m_EpoxyBoard, 1.0f );
 
-    OPENGL_RENDER_LIST* ogl_disp_list = nullptr;
+    std::shared_ptr<OPENGL_RENDER_LIST_DEFERRED> board_disp_list_def = nullptr;
 
-    if( aSkipRenderHoles )
-        ogl_disp_list = m_board;
+    if( aSkipRenderHoles || !m_boardWithHoles )
+        board_disp_list_def = m_board;
     else
-        ogl_disp_list = m_boardWithHoles;
+        board_disp_list_def = m_boardWithHoles;
 
-    if( ogl_disp_list )
+    if( board_disp_list_def )
     {
-        ogl_disp_list->ApplyScalePosition( -m_boardAdapter.GetBoardBodyThickness() / 2.0f,
-                                           m_boardAdapter.GetBoardBodyThickness() );
+        // Constructs the actual OpenGL render list with correct GL context we're in
+        if( std::shared_ptr<OPENGL_RENDER_LIST> ogl_disp_list = board_disp_list_def->MakeOrGet() )
+        {
+            ogl_disp_list->ApplyScalePosition( -m_boardAdapter.GetBoardBodyThickness() / 2.0f,
+                                               m_boardAdapter.GetBoardBodyThickness() );
 
-        ogl_disp_list->SetItIsTransparent( true );
-        ogl_disp_list->DrawAll();
+            ogl_disp_list->SetItIsTransparent( true );
+            ogl_disp_list->DrawAll();
+        }
     }
 
     // Also render post-machining plugs (board material that remains after backdrill/counterbore/countersink)
     if( !aSkipRenderHoles && m_postMachinePlugs )
     {
-        m_postMachinePlugs->ApplyScalePosition( -m_boardAdapter.GetBoardBodyThickness() / 2.0f,
-                                                m_boardAdapter.GetBoardBodyThickness() );
+        if( std::shared_ptr<OPENGL_RENDER_LIST> ogl_disp_list = m_postMachinePlugs->MakeOrGet() )
+        {
+            ogl_disp_list->ApplyScalePosition( -m_boardAdapter.GetBoardBodyThickness() / 2.0f,
+                                               m_boardAdapter.GetBoardBodyThickness() );
 
-        m_postMachinePlugs->SetItIsTransparent( true );
-        m_postMachinePlugs->DrawAll();
+            ogl_disp_list->SetItIsTransparent( true );
+            ogl_disp_list->DrawAll();
+        }
     }
 }
 
@@ -549,8 +540,7 @@ static inline SFVEC4F premultiplyAlpha( const SFVEC4F& aInput )
 }
 
 
-bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
-                               REPORTER* aWarningReporter )
+bool RENDER_3D_OPENGL::Redraw( bool aIsMoving )
 {
     // Initialize OpenGL
     if( !m_canvasInitialized )
@@ -561,35 +551,40 @@ bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
 
     EDA_3D_VIEWER_SETTINGS::RENDER_SETTINGS& cfg = m_boardAdapter.m_Cfg->m_Render;
 
-    if( m_reloadRequested )
+    const bool reloadRequested = m_reloadRequested;
+
+    if( reloadRequested )
     {
         std::unique_ptr<BUSY_INDICATOR> busy = CreateBusyIndicator();
 
-        if( aStatusReporter )
-            aStatusReporter->Report( _( "Loading..." ) );
+        if( m_activityReporter )
+            m_activityReporter->Report( _( "Loading..." ) );
 
         // Careful here!
         // We are in the middle of rendering and the reload method may show
-        // a dialog box that requires the opengl context for a redraw
-        Pgm().GetGLContextManager()->RunWithoutCtxLock( [this, aStatusReporter, aWarningReporter]()
+        // a dialog box that requires the opengl context for a redraw.
+        //
+        // reload() runs outside m_renderMutex: it stops/joins the previous
+        // background worker, and that worker needs the mutex to publish
+        // intermediate results before it can exit.
+        Pgm().GetGLContextManager()->RunWithoutCtxLock( [this]()
         {
-            reload( aStatusReporter, aWarningReporter );
+            reload();
         } );
+    }
 
-        // generate a new 3D grid as the size of the board may had changed
-        m_lastGridType = static_cast<GRID3D_TYPE>( cfg.grid_type );
+    const GRID3D_TYPE gridType = static_cast<GRID3D_TYPE>( cfg.grid_type );
+
+    // Regenerate after reload (board size may have changed) or when the grid type setting changes.
+    if( reloadRequested || gridType != m_lastGridType )
+    {
+        m_lastGridType = gridType;
         generate3dGrid( m_lastGridType );
     }
-    else
-    {
-        // Check if grid was changed
-        if( cfg.grid_type != m_lastGridType )
-        {
-            // and generate a new one
-            m_lastGridType = static_cast<GRID3D_TYPE>( cfg.grid_type );
-            generate3dGrid( m_lastGridType );
-        }
-    }
+
+    releaseRetiredRenderPtrs();
+
+    std::lock_guard<std::recursive_mutex> lock( m_renderMutex );
 
     setupMaterials();
 
@@ -653,18 +648,24 @@ bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
 
     bool skipThickness = aIsMoving && cfg.opengl_thickness_disableOnMove;
     bool skipRenderHoles = aIsMoving && cfg.opengl_holes_disableOnMove;
-    bool skipRenderMicroVias = aIsMoving && cfg.opengl_microvias_disableOnMove;
+    bool skipRenderComplexHoles = aIsMoving && cfg.opengl_microvias_disableOnMove;
     bool showThickness = !skipThickness;
 
     std::bitset<LAYER_3D_END> layerFlags = m_boardAdapter.GetVisibleLayers();
 
     setLayerMaterial( B_Cu );
 
-    if( !( skipRenderMicroVias || skipRenderHoles ) && m_microviaHoles )
-        m_microviaHoles->DrawAll();
+    if( !( skipRenderComplexHoles || skipRenderHoles ) && m_complexPlatedHoles )
+    {
+        if( std::shared_ptr<OPENGL_RENDER_LIST> ogl_disp_list = m_complexPlatedHoles->MakeOrGet() )
+            ogl_disp_list->DrawAll();
+    }
 
     if( !skipRenderHoles && m_padHoles )
-        m_padHoles->DrawAll();
+    {
+        if( std::shared_ptr<OPENGL_RENDER_LIST> ogl_disp_list = m_padHoles->MakeOrGet() )
+            ogl_disp_list->DrawAll();
+    }
 
     // Display copper and tech layers
     for( MAP_OGL_DISP_LISTS::const_iterator ii = m_layers.begin(); ii != m_layers.end(); ++ii )
@@ -694,7 +695,8 @@ bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
 
         glPushMatrix();
 
-        OPENGL_RENDER_LIST* pLayerDispList = static_cast<OPENGL_RENDER_LIST*>( ii->second );
+        std::shared_ptr<OPENGL_RENDER_LIST_DEFERRED> pLayerDispListDef = ii->second;
+        std::shared_ptr<OPENGL_RENDER_LIST>          pLayerDispList = pLayerDispListDef->MakeOrGet();
 
         if( IsCopperLayer( layer ) )
         {
@@ -703,22 +705,28 @@ bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
             else
                 setLayerMaterial( layer );
 
-            OPENGL_RENDER_LIST* outerTH = nullptr;
-            OPENGL_RENDER_LIST* viaHoles = nullptr;
+            std::shared_ptr<OPENGL_RENDER_LIST> anti_board = m_antiBoard ? m_antiBoard->MakeOrGet() : nullptr;
+
+            std::shared_ptr<OPENGL_RENDER_LIST> outerTH = nullptr;
+            std::shared_ptr<OPENGL_RENDER_LIST> viaHoles = nullptr;
 
             if( !skipRenderHoles )
             {
-                outerTH = m_outerThroughHoles;
-                viaHoles = m_outerLayerHoles[layer];
+                if( IsFrontLayer( layer ) )
+                    outerTH = m_frontOuterThroughHoles ? m_frontOuterThroughHoles->MakeOrGet() : nullptr;
+                else
+                    outerTH = m_backOuterThroughHoles ? m_backOuterThroughHoles->MakeOrGet() : nullptr;
+
+                viaHoles = m_outerLayerHoles[layer] ? m_outerLayerHoles[layer]->MakeOrGet() : nullptr;
             }
 
-            if( m_antiBoard )
-                m_antiBoard->ApplyScalePosition( pLayerDispList );
+            if( anti_board )
+                anti_board->ApplyScalePosition( pLayerDispList );
 
             if( outerTH )
                 outerTH->ApplyScalePosition( pLayerDispList );
 
-            pLayerDispList->DrawCulled( showThickness, outerTH, viaHoles, m_antiBoard );
+            pLayerDispList->DrawCulled( showThickness, outerTH, viaHoles, anti_board );
 
             // Draw plated & offboard pads
             if( layer == F_Cu && ( m_platedPadsFront || m_offboardPadsFront ) )
@@ -726,20 +734,32 @@ bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
                 setPlatedCopperAndDepthOffset( layer );
 
                 if( m_platedPadsFront )
-                    m_platedPadsFront->DrawCulled( showThickness, outerTH, viaHoles, m_antiBoard );
+                {
+                    if( std::shared_ptr<OPENGL_RENDER_LIST> ogl_disp_list = m_platedPadsFront->MakeOrGet() )
+                        ogl_disp_list->DrawCulled( showThickness, outerTH, viaHoles, anti_board );
+                }
 
                 if( m_offboardPadsFront )
-                    m_offboardPadsFront->DrawCulled( showThickness, outerTH, viaHoles );
+                {
+                    if( std::shared_ptr<OPENGL_RENDER_LIST> ogl_disp_list = m_offboardPadsFront->MakeOrGet() )
+                        ogl_disp_list->DrawCulled( showThickness, outerTH, viaHoles );
+                }
             }
             else if( layer == B_Cu && ( m_platedPadsBack || m_offboardPadsBack ) )
             {
                 setPlatedCopperAndDepthOffset( layer );
 
                 if( m_platedPadsBack )
-                    m_platedPadsBack->DrawCulled( showThickness, outerTH, viaHoles, m_antiBoard );
+                {
+                    if( std::shared_ptr<OPENGL_RENDER_LIST> ogl_disp_list = m_platedPadsBack->MakeOrGet() )
+                        ogl_disp_list->DrawCulled( showThickness, outerTH, viaHoles, anti_board );
+                }
 
                 if( m_offboardPadsBack )
-                    m_offboardPadsBack->DrawCulled( showThickness, outerTH, viaHoles );
+                {
+                    if( std::shared_ptr<OPENGL_RENDER_LIST> ogl_disp_list = m_offboardPadsBack->MakeOrGet() )
+                        ogl_disp_list->DrawCulled( showThickness, outerTH, viaHoles );
+                }
             }
 
             unsetDepthOffset();
@@ -748,25 +768,30 @@ bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
         {
             setLayerMaterial( layer );
 
-            OPENGL_RENDER_LIST* throughHolesOuter = nullptr;
-            OPENGL_RENDER_LIST* anti_board = nullptr;
-            OPENGL_RENDER_LIST* solder_mask = nullptr;
+            std::shared_ptr<OPENGL_RENDER_LIST> throughHolesOuter = nullptr;
+            std::shared_ptr<OPENGL_RENDER_LIST> anti_board = nullptr;
+            std::shared_ptr<OPENGL_RENDER_LIST> solder_mask = nullptr;
 
             if( !skipRenderHoles )
             {
                 if( isSilkLayer && cfg.clip_silk_on_via_annuli )
-                    throughHolesOuter = m_outerThroughHoleRings;
+                    throughHolesOuter = m_outerThroughHoleRings ? m_outerThroughHoleRings->MakeOrGet() : nullptr;
+                else if( IsFrontLayer( layer ) )
+                    throughHolesOuter = m_frontOuterThroughHoles ? m_frontOuterThroughHoles->MakeOrGet() : nullptr;
                 else
-                    throughHolesOuter = m_outerThroughHoles;
+                    throughHolesOuter = m_backOuterThroughHoles ? m_backOuterThroughHoles->MakeOrGet() : nullptr;
             }
 
             if( isSilkLayer && cfg.show_off_board_silk )
                 anti_board = nullptr;
             else if( LSET::PhysicalLayersMask().test( layer ) )
-                anti_board = m_antiBoard;
+                anti_board = m_antiBoard ? m_antiBoard->MakeOrGet() : nullptr;
 
             if( isSilkLayer && cfg.subtract_mask_from_silk && !cfg.show_off_board_silk )
-                solder_mask = m_layers[ ( layer == B_SilkS) ? B_Mask : F_Mask ];
+            {
+                PCB_LAYER_ID maskLayer = ( layer == B_SilkS ) ? B_Mask : F_Mask;
+                solder_mask = m_layers[maskLayer] ? m_layers[maskLayer]->MakeOrGet() : nullptr;
+            }
 
             if( throughHolesOuter )
                 throughHolesOuter->ApplyScalePosition( pLayerDispList );
@@ -777,7 +802,14 @@ bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
             if( solder_mask )
                 solder_mask->ApplyScalePosition( pLayerDispList );
 
+            // Offset non-copper layers slightly closer to the screen than soldermask to avoid Z-fighting.
+            glEnable( GL_POLYGON_OFFSET_FILL );
+            glPolygonOffset( 0.0f, -4.0f );
+
             pLayerDispList->DrawCulled( showThickness, solder_mask, throughHolesOuter, anti_board );
+
+            glDisable( GL_POLYGON_OFFSET_FILL );
+            glPolygonOffset( 0.0f, 0.0f );
         }
 
         glPopMatrix();
@@ -796,85 +828,60 @@ bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
         const SFVEC3F                            extSelColor = m_boardAdapter.GetColor( extCfg.opengl_selection_color );
 
         // Render extruded pad standoffs (metallic pins)
-        for( auto& [fp, renderList] : m_extrudedPadLists )
+        for( auto& [fp, renderListDef] : m_extrudedPadLists )
         {
-            if( renderList )
-            {
-                bool highlight = false;
-
-                if( m_boardAdapter.m_IsBoardView )
-                {
-                    if( fp->IsSelected() )
-                        highlight = true;
-
-                    if( extCfg.highlight_on_rollover && fp == m_currentRollOverItem )
-                        highlight = true;
-                }
-
-                SMATERIAL mat = m_materials.m_Copper;
-                mat.m_Diffuse = SFVEC3F( 0.75f, 0.75f, 0.75f );
-                mat.m_Specular = SFVEC3F( 0.85f, 0.85f, 0.85f );
-                mat.m_Shininess = 0.6f * 128.0f;
-                mat.m_Transparency = 0.0f;
-
-                OglSetMaterial( mat, 1.0f, highlight, extSelColor );
-                renderList->DrawAll();
-            }
-        }
-
-        for( auto& [fp, renderList] : m_extrudedBodyLists )
-        {
-            const EXTRUDED_3D_BODY* body = fp->GetExtrudedBody();
-
-            if( !body )
+            if( !renderListDef )
                 continue;
 
-            if( renderList )
+            std::shared_ptr<OPENGL_RENDER_LIST> renderList = renderListDef->MakeOrGet();
+
+            if( !renderList )
+                continue;
+
+            bool highlight = false;
+
+            if( m_boardAdapter.m_IsBoardView )
             {
-                bool highlight = false;
+                if( fp->IsSelected() )
+                    highlight = true;
 
-                if( m_boardAdapter.m_IsBoardView )
-                {
-                    if( fp->IsSelected() )
-                        highlight = true;
-
-                    if( extCfg.highlight_on_rollover && fp == m_currentRollOverItem )
-                        highlight = true;
-                }
-
-                KIGFX::COLOR4D c = body->m_color;
-
-                if( c == KIGFX::COLOR4D::UNSPECIFIED )
-                    c = EXTRUDED_3D_BODY::GetDefaultColor( body->m_material );
-
-                SMATERIAL mat;
-
-                SFVEC3F                  diffuse( c.r, c.g, c.b );
-                EXTRUSION_MATERIAL_PROPS props = GetMaterialProps( body->m_material, diffuse );
-
-                mat.m_Diffuse = diffuse;
-                mat.m_Ambient = props.m_Ambient;
-                mat.m_Specular = props.m_Specular;
-                mat.m_Shininess = props.m_Shininess;
-                mat.m_Emissive = SFVEC3F( 0.0f );
-                mat.m_Transparency = 1.0f - c.a;
-
-                OglSetMaterial( mat, 1.0f, highlight, extSelColor );
-                renderList->DrawAll();
+                if( extCfg.highlight_on_rollover && fp == m_currentRollOverItem )
+                    highlight = true;
             }
+
+            SMATERIAL mat = m_materials.m_Copper;
+            mat.m_Diffuse = SFVEC3F( 0.75f, 0.75f, 0.75f );
+            mat.m_Specular = SFVEC3F( 0.85f, 0.85f, 0.85f );
+            mat.m_Shininess = 0.6f * 128.0f;
+            mat.m_Transparency = 0.0f;
+
+            OglSetMaterial( mat, 1.0f, highlight, extSelColor );
+            renderList->DrawAll();
         }
+
+        renderExtrudedBodies( false );
     }
 
     // Display board body
     if( layerFlags.test( LAYER_3D_BOARD ) )
+    {
+        // Make the board body appear further from the screen
+        // to avoid Z-fighting with copper items.
+        glEnable( GL_POLYGON_OFFSET_FILL );
+        glPolygonOffset( 0.0f, 2.0f );
+
         renderBoardBody( skipRenderHoles );
+
+        glDisable( GL_POLYGON_OFFSET_FILL );
+        glPolygonOffset( 0.0f, 0.0f );
+    }
 
     // Display transparent mask layers
     if( layerFlags.test( LAYER_3D_SOLDERMASK_TOP )
       || layerFlags.test( LAYER_3D_SOLDERMASK_BOTTOM ) )
     {
-        // add a depth buffer offset, it will help to hide some artifacts
-        // on silkscreen where the SolderMask is removed
+        // Make the soldermask appear closer to the screen
+        // to avoid Z-fighting with copper items
         glEnable( GL_POLYGON_OFFSET_FILL );
         glPolygonOffset( 0.0f, -2.0f );
 
@@ -944,6 +951,13 @@ bool RENDER_3D_OPENGL::Redraw( bool aIsMoving, REPORTER* aStatusReporter,
 
     glDisable( GL_BLEND );
     OglResetTextureState();
+
+    glEnable( GL_BLEND );
+    glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+
+    renderExtrudedBodies( true );
+
+    glDisable( GL_BLEND );
 
     glDepthMask( GL_TRUE );
 
@@ -1036,19 +1050,18 @@ void RENDER_3D_OPENGL::freeAllLists()
 {
 #define DELETE_AND_FREE( ptr ) \
     {                          \
-        delete ptr;            \
-        ptr = nullptr;         \
+        ptr.reset();           \
     }                          \
 
 #define DELETE_AND_FREE_MAP( map )        \
     {                                     \
         for( auto& [ layer, ptr ] : map ) \
-            delete ptr;                   \
+            ptr.reset();                  \
                                           \
         map.clear();                      \
     }
 
-    if( glIsList( m_grid ) )
+    if( m_canvasInitialized && !ORPHANED_GL_OBJECTS::Active() && glIsList( m_grid ) )
         glDeleteLists( m_grid, 1 );
 
     m_grid = 0;
@@ -1063,8 +1076,8 @@ void RENDER_3D_OPENGL::freeAllLists()
     DELETE_AND_FREE_MAP( m_outerLayerHoles )
     DELETE_AND_FREE_MAP( m_innerLayerHoles )
 
-    for( TRIANGLE_DISPLAY_LIST* list : m_triangles )
-        delete list;
+    for( std::shared_ptr<TRIANGLE_DISPLAY_LIST>& list : m_triangles )
+        list.reset();
 
     m_triangles.clear();
 
@@ -1077,11 +1090,11 @@ void RENDER_3D_OPENGL::freeAllLists()
     DELETE_AND_FREE( m_postMachinePlugs )
     DELETE_AND_FREE( m_antiBoard )
 
-    DELETE_AND_FREE( m_outerThroughHoles )
-    DELETE_AND_FREE( m_outerViaThroughHoles )
+    DELETE_AND_FREE( m_frontOuterThroughHoles )
+    DELETE_AND_FREE( m_backOuterThroughHoles )
     DELETE_AND_FREE( m_outerThroughHoleRings )
 
-    DELETE_AND_FREE( m_microviaHoles )
+    DELETE_AND_FREE( m_complexPlatedHoles )
     DELETE_AND_FREE( m_padHoles )
     DELETE_AND_FREE( m_viaFrontCover )
     DELETE_AND_FREE( m_viaBackCover )
@@ -1089,6 +1102,18 @@ void RENDER_3D_OPENGL::freeAllLists()
 
     DELETE_AND_FREE_MAP( m_extrudedBodyLists )
     DELETE_AND_FREE_MAP( m_extrudedPadLists )
+    DELETE_AND_FREE_MAP( m_extrudedPegLists )
+}
+
+
+void RENDER_3D_OPENGL::releaseRetiredRenderPtrs()
+{
+    std::vector<std::shared_ptr<void>> retired;
+
+    {
+        std::lock_guard<std::recursive_mutex> lock( m_renderMutex );
+        retired.swap( m_retiredRenderPtrs );
+    }
 }
 
 
@@ -1099,27 +1124,43 @@ void RENDER_3D_OPENGL::renderSolderMaskLayer( PCB_LAYER_ID aLayerID, float aZPos
 
     if( m_board )
     {
-        OPENGL_RENDER_LIST* solder_mask = m_layers[ aLayerID ];
-        OPENGL_RENDER_LIST* via_holes = aSkipRenderHoles ? nullptr : m_outerThroughHoles;
+        std::shared_ptr<OPENGL_RENDER_LIST> board_list = m_board->MakeOrGet();
+        std::shared_ptr<OPENGL_RENDER_LIST> solder_mask = m_layers[aLayerID] ? m_layers[aLayerID]->MakeOrGet()
+                                                                             : nullptr;
+        std::shared_ptr<OPENGL_RENDER_LIST> via_holes;
+
+        if( !aSkipRenderHoles )
+        {
+            if( IsFrontLayer( aLayerID ) )
+                via_holes = m_frontOuterThroughHoles ? m_frontOuterThroughHoles->MakeOrGet() : nullptr;
+            else
+                via_holes = m_backOuterThroughHoles ? m_backOuterThroughHoles->MakeOrGet() : nullptr;
+        }
 
         if( via_holes )
             via_holes->ApplyScalePosition( aZPos, m_boardAdapter.GetNonCopperLayerThickness() );
 
-        m_board->ApplyScalePosition( aZPos, m_boardAdapter.GetNonCopperLayerThickness() );
+        board_list->ApplyScalePosition( aZPos, m_boardAdapter.GetNonCopperLayerThickness() );
 
         setLayerMaterial( aLayerID );
-        m_board->SetItIsTransparent( true );
-        m_board->DrawCulled( aShowThickness, solder_mask, via_holes );
+        board_list->SetItIsTransparent( true );
+        board_list->DrawCulled( aShowThickness, solder_mask, via_holes );
 
         if( aLayerID == F_Mask && m_viaFrontCover )
         {
-            m_viaFrontCover->ApplyScalePosition( aZPos, 4 * m_boardAdapter.GetNonCopperLayerThickness() );
-            m_viaFrontCover->DrawTop();
+            if( std::shared_ptr<OPENGL_RENDER_LIST> ogl_draw_list = m_viaFrontCover->MakeOrGet() )
+            {
+                ogl_draw_list->ApplyScalePosition( aZPos, 4 * m_boardAdapter.GetNonCopperLayerThickness() );
+                ogl_draw_list->DrawTop();
+            }
         }
         else if( aLayerID == B_Mask && m_viaBackCover )
         {
-            m_viaBackCover->ApplyScalePosition( aZPos, 4 * m_boardAdapter.GetNonCopperLayerThickness() );
-            m_viaBackCover->DrawBot();
+            if( std::shared_ptr<OPENGL_RENDER_LIST> ogl_draw_list = m_viaBackCover->MakeOrGet() )
+            {
+                ogl_draw_list->ApplyScalePosition( aZPos, 4 * m_boardAdapter.GetNonCopperLayerThickness() );
+                ogl_draw_list->DrawBot();
+            }
         }
     }
 }
@@ -1153,18 +1194,14 @@ void RENDER_3D_OPENGL::get3dModelsSelected( std::list<MODELTORENDER> &aDstRender
                 continue;
         }
 
-        bool hasModels = !fp->Models().empty();
-        bool showMissing = m_boardAdapter.m_Cfg->m_Render.show_missing_models;
-
-        if( hasModels || showMissing )
+        if( !fp->Models().empty() || m_boardAdapter.ShowMissingModels() )
         {
             if( m_boardAdapter.IsFootprintShown( fp ) )
             {
                 const bool isFlipped = fp->IsFlipped();
 
                 if( aGetTop == !isFlipped || aGetBot == isFlipped )
-                    get3dModelsFromFootprint( aDstRenderList, fp, aRenderTransparentOnly,
-                                              highlight );
+                    get3dModelsFromFootprint( aDstRenderList, fp, aRenderTransparentOnly, highlight );
             }
         }
     }
@@ -1177,30 +1214,10 @@ void RENDER_3D_OPENGL::get3dModelsFromFootprint( std::list<MODELTORENDER> &aDstR
 {
     if( !aFootprint->Models().empty() )
     {
-        const double zpos = m_boardAdapter.GetFootprintZPos( aFootprint->IsFlipped() );
+        const glm::mat4 fpMatrix = m_boardAdapter.GetFootprintMatrix( *aFootprint );
 
-        VECTOR2I pos = aFootprint->GetPosition();
-
-        glm::mat4 fpMatrix( 1.0f );
-
-        fpMatrix = glm::translate( fpMatrix, SFVEC3F( pos.x * m_boardAdapter.BiuTo3dUnits(),
-                                                      -pos.y * m_boardAdapter.BiuTo3dUnits(), zpos ) );
-
-        if( !aFootprint->GetOrientation().IsZero() )
-        {
-            fpMatrix = glm::rotate( fpMatrix, (float) aFootprint->GetOrientation().AsRadians(),
-                                    SFVEC3F( 0.0f, 0.0f, 1.0f ) );
-        }
-
-        if( aFootprint->IsFlipped() )
-        {
-            fpMatrix = glm::rotate( fpMatrix, glm::pi<float>(), SFVEC3F( 0.0f, 1.0f, 0.0f ) );
-            fpMatrix = glm::rotate( fpMatrix, glm::pi<float>(), SFVEC3F( 0.0f, 0.0f, 1.0f ) );
-        }
-
-        double modelunit_to_3d_units_factor = m_boardAdapter.BiuTo3dUnits() * UNITS3D_TO_UNITSPCB;
-
-        fpMatrix = glm::scale( fpMatrix, SFVEC3F( modelunit_to_3d_units_factor ) );
+        // The placeholder stands in for the whole footprint, so several missing models share one.
+        bool placeholderAdded = false;
 
         // Get the list of model files for this model
         for( const FP_3DMODEL& sM : aFootprint->Models() )
@@ -1213,13 +1230,23 @@ void RENDER_3D_OPENGL::get3dModelsFromFootprint( std::list<MODELTORENDER> &aDstR
 
             if( cache_i == m_3dModelMap.end() )
             {
-                renderPlaceholderForFootprint( aDstRenderList, fpMatrix, aFootprint, aRenderTransparentOnly,
-                                               aIsSelected, aRenderTransparentOnly ? sM.m_Opacity : 1.0f );
+                if( !placeholderAdded )
+                {
+                    renderPlaceholderForFootprint( aDstRenderList, fpMatrix, aFootprint, aRenderTransparentOnly,
+                                                   aIsSelected, aRenderTransparentOnly ? sM.m_Opacity : 1.0f );
+                    placeholderAdded = true;
+                }
+
                 continue;
             }
 
-            if( const MODEL_3D* modelPtr = cache_i->second )
+            if( const std::shared_ptr<MODEL_3D_DEFERRED>& modelPtrDef = cache_i->second )
             {
+                std::shared_ptr<MODEL_3D> modelPtr = modelPtrDef->MakeOrGet();
+
+                if( !modelPtr )
+                    continue;
+
                 bool opaque = sM.m_Opacity >= 1.0;
 
                 if( ( !aRenderTransparentOnly && modelPtr->HasOpaqueMeshes() && opaque ) ||
@@ -1244,12 +1271,7 @@ void RENDER_3D_OPENGL::get3dModelsFromFootprint( std::list<MODELTORENDER> &aDstR
                     }
                     else
                     {
-                        glm::mat4 mtx( 1.0f );
-                        mtx = glm::translate( mtx, offset );
-                        mtx = glm::rotate( mtx, glm::radians( -rotation.z ), { 0.0f, 0.0f, 1.0f } );
-                        mtx = glm::rotate( mtx, glm::radians( -rotation.y ), { 0.0f, 1.0f, 0.0f } );
-                        mtx = glm::rotate( mtx, glm::radians( -rotation.x ), { 1.0f, 0.0f, 0.0f } );
-                        mtx = glm::scale( mtx, scale );
+                        glm::mat4 mtx = CalcModelMatrix( offset, rotation, scale );
                         m_3dModelMatrixMap[ key ] = mtx;
 
                         modelworldMatrix *= mtx;
@@ -1265,30 +1287,7 @@ void RENDER_3D_OPENGL::get3dModelsFromFootprint( std::list<MODELTORENDER> &aDstR
     }
     else
     {
-        const double zpos = m_boardAdapter.GetFootprintZPos( aFootprint->IsFlipped() );
-
-        VECTOR2I pos = aFootprint->GetPosition();
-
-        glm::mat4 fpMatrix( 1.0f );
-
-        fpMatrix = glm::translate( fpMatrix, SFVEC3F( pos.x * m_boardAdapter.BiuTo3dUnits(),
-                                                      -pos.y * m_boardAdapter.BiuTo3dUnits(), zpos ) );
-
-        if( !aFootprint->GetOrientation().IsZero() )
-        {
-            fpMatrix = glm::rotate( fpMatrix, (float) aFootprint->GetOrientation().AsRadians(),
-                                    SFVEC3F( 0.0f, 0.0f, 1.0f ) );
-        }
-
-        if( aFootprint->IsFlipped() )
-        {
-            fpMatrix = glm::rotate( fpMatrix, glm::pi<float>(), SFVEC3F( 0.0f, 1.0f, 0.0f ) );
-            fpMatrix = glm::rotate( fpMatrix, glm::pi<float>(), SFVEC3F( 0.0f, 0.0f, 1.0f ) );
-        }
-
-        double modelunit_to_3d_units_factor = m_boardAdapter.BiuTo3dUnits() * UNITS3D_TO_UNITSPCB;
-
-        fpMatrix = glm::scale( fpMatrix, SFVEC3F( modelunit_to_3d_units_factor ) );
+        const glm::mat4 fpMatrix = m_boardAdapter.GetFootprintMatrix( *aFootprint );
 
         renderPlaceholderForFootprint( aDstRenderList, fpMatrix, aFootprint, aRenderTransparentOnly, aIsSelected,
                                        1.0f );
@@ -1300,7 +1299,7 @@ void RENDER_3D_OPENGL::renderPlaceholderForFootprint( std::list<MODELTORENDER>& 
                                                       const glm::mat4& aFpMatrix, const FOOTPRINT* aFootprint,
                                                       bool aRenderTransparentOnly, bool aIsSelected, float aOpacity )
 {
-    if( !m_boardAdapter.m_Cfg->m_Render.show_missing_models || !m_placeholderModel )
+    if( !m_boardAdapter.ShowMissingModels() || !m_placeholderModel )
         return;
 
     // Suppress placeholder if a valid extruded body was built
@@ -1380,6 +1379,71 @@ void RENDER_3D_OPENGL::renderOpaqueModels( const glm::mat4 &aCameraViewMatrix )
     }
 
     glPopMatrix();
+}
+
+
+void RENDER_3D_OPENGL::renderExtrudedBodies( bool aTransparentPass )
+{
+    EDA_3D_VIEWER_SETTINGS::RENDER_SETTINGS& extCfg = m_boardAdapter.m_Cfg->m_Render;
+    const SFVEC3F                            extSelColor = m_boardAdapter.GetColor( extCfg.opengl_selection_color );
+
+    for( auto& [fp, renderListDef] : m_extrudedBodyLists )
+    {
+        const EXTRUDED_3D_BODY* body = fp->GetBody() ? fp->GetBody()->GetExtruded() : nullptr;
+
+        if( !body )
+            continue;
+
+        if( !renderListDef )
+            continue;
+
+        std::shared_ptr<OPENGL_RENDER_LIST> renderList = renderListDef->MakeOrGet();
+
+        if( !renderList )
+            continue;
+
+        bool highlight = false;
+
+        if( m_boardAdapter.m_IsBoardView )
+        {
+            if( fp->IsSelected() )
+                highlight = true;
+
+            if( extCfg.highlight_on_rollover && fp == m_currentRollOverItem )
+                highlight = true;
+        }
+
+        KIGFX::COLOR4D c = body->m_color;
+
+        if( c == KIGFX::COLOR4D::UNSPECIFIED )
+            c = EXTRUDED_3D_BODY::GetDefaultColor( body->m_material );
+
+        if( ( c.a < 1.0 ) != aTransparentPass )
+            continue;
+
+        SMATERIAL mat;
+
+        SFVEC3F                  diffuse( c.r, c.g, c.b );
+        EXTRUSION_MATERIAL_PROPS props = GetMaterialProps( body->m_material, diffuse );
+
+        mat.m_Diffuse = diffuse;
+        mat.m_Ambient = props.m_Ambient;
+        mat.m_Specular = props.m_Specular;
+        mat.m_Shininess = props.m_Shininess;
+        mat.m_Emissive = SFVEC3F( 0.0f );
+        mat.m_Transparency = 1.0f - c.a;
+
+        OglSetMaterial( mat, 1.0f, highlight, extSelColor );
+        renderList->DrawAll();
+
+        auto pegIt = m_extrudedPegLists.find( fp );
+
+        if( pegIt != m_extrudedPegLists.end() && pegIt->second )
+        {
+            if( std::shared_ptr<OPENGL_RENDER_LIST> pegList = pegIt->second->MakeOrGet() )
+                pegList->DrawAll();
+        }
+    }
 }
 
 
@@ -1793,5 +1857,5 @@ void RENDER_3D_OPENGL::createPlaceholderModel()
 
     static S3DMODEL model = { 1, &mesh, 1, &material };
 
-    m_placeholderModel = new MODEL_3D( model, MATERIAL_MODE::NORMAL );
+    m_placeholderModel = std::make_shared<MODEL_3D>( model, MATERIAL_MODE::NORMAL );
 }

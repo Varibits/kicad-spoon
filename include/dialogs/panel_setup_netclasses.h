@@ -14,16 +14,16 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
 #ifndef PANEL_SETUP_NETCLASSES_H
 #define PANEL_SETUP_NETCLASSES_H
+
+#include <bitset>
+#include <memory>
+#include <vector>
 
 #include <widgets/unit_binder.h>
 #include <widgets/paged_dialog.h>
@@ -50,6 +50,8 @@ public:
 
     void UpdateDelayProfileNames( const std::vector<wxString>& aNames ) const;
 
+    void RemapDelayProfileNames( const std::map<wxString, wxString>& aRenames ) const;
+
 private:
     void OnAddNetclassClick( wxCommandEvent& event ) override;
     void OnRemoveNetclassClick( wxCommandEvent& event ) override;
@@ -67,7 +69,8 @@ private:
 
     void onUnitsChanged( wxCommandEvent& aEvent );
 
-    bool validateNetclassName( int aRow, const wxString& aName, bool focusFirst = true );
+    bool validateNetclassName( int aRow, const wxString& aName, bool focusFirst = true,
+                               bool aDeferError = false );
     bool validateNetclassClearance( int aRow, int aCol );
 
     void rebuildNetclassDropdowns();

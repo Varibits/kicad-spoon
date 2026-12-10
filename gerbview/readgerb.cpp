@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "ki_exception.h"
@@ -67,7 +63,7 @@ bool GERBVIEW_FRAME::Read_GERBER_File( const wxString& GERBER_FullFileName )
     }
 
     gerber = gerber_uptr.release();
-    wxASSERT( gerber != nullptr );
+    wxCHECK( gerber != nullptr, false );
     images->AddGbrImage( gerber, layer );
 
     // Display errors list
@@ -133,9 +129,17 @@ bool GERBVIEW_FRAME::Read_GERBER_File( const wxString& GERBER_FullFileName )
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111 USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+static bool startsWithCoordinate( const char* aText )
+{
+    if( *aText == '+' || *aText == '-' )
+        ++aText;
+
+    return isdigit( *aText ) || ( *aText == '.' && isdigit( aText[1] ) );
+}
+
+
 bool GERBER_FILE_IMAGE::TestFileIsRS274( const wxString& aFullFileName )
 {
     char* letter    = nullptr;
@@ -191,13 +195,13 @@ bool GERBER_FILE_IMAGE::TestFileIsRS274( const wxString& aFullFileName )
             /* look for X<number> or Y<number> */
             if( ( letter = strstr( line, "X" ) ) != nullptr )
             {
-                if( isdigit( letter[1] ) )
+                if( startsWithCoordinate( letter + 1 ) )
                     foundX = true;
             }
 
             if( ( letter = strstr( line, "Y" ) ) != nullptr )
             {
-                if( isdigit( letter[1] ) )
+                if( startsWithCoordinate( letter + 1 ) )
                     foundY = true;
             }
         }
@@ -339,6 +343,9 @@ bool GERBER_FILE_IMAGE::LoadGerberFile( const wxString& aFullFileName )
             }
         }
     }
+
+    // Flush any unclosed SR block
+    FinishStepAndRepeatBlock();
 
     fclose( m_Current_File );
 

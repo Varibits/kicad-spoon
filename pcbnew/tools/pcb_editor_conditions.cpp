@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
@@ -44,7 +40,7 @@ SELECTION_CONDITION PCB_EDITOR_CONDITIONS::HasItems()
     // Requires a PCB_BASE_FRAME
     PCB_BASE_FRAME* drwFrame = dynamic_cast<PCB_BASE_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &PCB_EDITOR_CONDITIONS::hasItemsFunc, _1, drwFrame );
 }
@@ -55,7 +51,7 @@ SELECTION_CONDITION PCB_EDITOR_CONDITIONS::PadNumbersDisplay()
     // Requires a PCB_BASE_FRAME
     PCB_BASE_FRAME* drwFrame = dynamic_cast<PCB_BASE_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &PCB_EDITOR_CONDITIONS::padNumberDisplayFunc, _1, drwFrame );
 }
@@ -66,7 +62,7 @@ SELECTION_CONDITION PCB_EDITOR_CONDITIONS::PadFillDisplay()
     // Requires a PCB_BASE_FRAME
     PCB_BASE_FRAME* drwFrame = dynamic_cast<PCB_BASE_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &PCB_EDITOR_CONDITIONS::padFillDisplayFunc, _1, drwFrame );
 }
@@ -77,7 +73,7 @@ SELECTION_CONDITION PCB_EDITOR_CONDITIONS::TextFillDisplay()
     // Requires a PCB_BASE_FRAME
     PCB_BASE_FRAME* drwFrame = dynamic_cast<PCB_BASE_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &PCB_EDITOR_CONDITIONS::textFillDisplayFunc, _1, drwFrame );
 }
@@ -88,7 +84,7 @@ SELECTION_CONDITION PCB_EDITOR_CONDITIONS::GraphicsFillDisplay()
     // Requires a PCB_BASE_FRAME
     PCB_BASE_FRAME* drwFrame = dynamic_cast<PCB_BASE_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &PCB_EDITOR_CONDITIONS::graphicsFillDisplayFunc, _1, drwFrame );
 }
@@ -99,7 +95,7 @@ SELECTION_CONDITION PCB_EDITOR_CONDITIONS::ViaFillDisplay()
     // Requires a PCB_BASE_FRAME
     PCB_BASE_FRAME* drwFrame = dynamic_cast<PCB_BASE_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &PCB_EDITOR_CONDITIONS::viaFillDisplayFunc, _1, drwFrame );
 }
@@ -110,7 +106,7 @@ SELECTION_CONDITION PCB_EDITOR_CONDITIONS::TrackFillDisplay()
     // Requires a PCB_BASE_FRAME
     PCB_BASE_FRAME* drwFrame = dynamic_cast<PCB_BASE_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &PCB_EDITOR_CONDITIONS::trackFillDisplayFunc, _1, drwFrame );
 }
@@ -121,7 +117,7 @@ SELECTION_CONDITION PCB_EDITOR_CONDITIONS::ZoneDisplayMode( ZONE_DISPLAY_MODE aM
     // Requires a PCB_BASE_FRAME
     PCB_BASE_FRAME* drwFrame = dynamic_cast<PCB_BASE_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &PCB_EDITOR_CONDITIONS::zoneDisplayModeFunc, _1, drwFrame, aMode );
 }
@@ -131,7 +127,7 @@ SELECTION_CONDITION PCB_EDITOR_CONDITIONS::FootprintViewerAutoZoom()
 {
     PCB_BASE_FRAME* drwFrame = dynamic_cast<PCB_BASE_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &PCB_EDITOR_CONDITIONS::footprintViewerAutoZoom, _1, drwFrame );
 }

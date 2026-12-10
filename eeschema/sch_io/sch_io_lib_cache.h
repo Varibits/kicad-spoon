@@ -15,14 +15,15 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef _SCH_IO_LIB_CACHE_H_
 #define _SCH_IO_LIB_CACHE_H_
 
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -65,7 +66,7 @@ public:
 
     virtual void Load() = 0;
 
-    virtual void AddSymbol( const LIB_SYMBOL* aSymbol );
+    virtual void AddSymbol( std::unique_ptr<LIB_SYMBOL> aSymbol );
 
     virtual void DeleteSymbol( const wxString& aName ) = 0;
 
@@ -104,6 +105,9 @@ public:
     wxString GetFileName() const { return m_libFileName.GetFullPath(); }
 
     const LIB_SYMBOL_MAP& GetSymbolMap() const { return m_symbols; }
+
+    /// For folder-based libraries, the source file each symbol was loaded from (by name).
+    const std::map<wxString, wxString>& GetSymbolSourceFiles() const { return m_symbolSourceFiles; }
 
 protected:
     LIB_SYMBOL* removeSymbol( LIB_SYMBOL* aAlias );

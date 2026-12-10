@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <cstring>
@@ -29,8 +25,44 @@
 #include <fmt/format.h>
 
 #include <ki_exception.h>
-#include <macros.h>     // TO_UTF8()
 #include <lib_id.h>
+#include <name_validation.h>
+#include <string_utils.h>
+
+
+#define GRANDFATHER_LEGACY_SYMBOL_NAME_CHARS true
+
+const wxString& GetLibIdForbiddenChars()
+{
+    static const wxString chars = wxS( "<>\"\\:\t\n\r" );
+    return chars;
+}
+
+
+const wxString& getLibFilenameForbiddenChars( bool aUserReadable )
+{
+    // Filenames additionally forbid these path and format characters, which a LIB_ID name
+    // is allowed to contain.
+    static const wxString chars = GetLibIdForbiddenChars() + wxS( "%$/" );
+    static const wxString invalidCharsReadable = wxT( "< > \" \\ : tab return linefeed % $ /" );
+
+    if( aUserReadable )
+        return invalidCharsReadable;
+    else
+        return chars;
+}
+
+
+const wxString& GetLibFilenameForbiddenChars()
+{
+    return getLibFilenameForbiddenChars( false );
+}
+
+
+const wxString& GetLibFilenameForbiddenCharsForDisplay()
+{
+    return getLibFilenameForbiddenChars( true );
+}
 
 
 static int checkLibNickname( const UTF8& aField )
@@ -57,7 +89,7 @@ int LIB_ID::Parse( const UTF8& aId, bool aFix )
     int    offset = -1;
 
     //=====<library nickname>=============================
-    if( ( partNdx = aId.find( ':' ) ) != aId.npos )
+    if( ( partNdx = aId.find( ':' ) ) != UTF8::npos )
     {
         offset = SetLibNickname( aId.substr( 0, partNdx ) );
 
@@ -77,7 +109,7 @@ int LIB_ID::Parse( const UTF8& aId, bool aFix )
     // Be sure the item name is valid.
     // Some chars can be found in legacy files converted files from other EDA tools.
     if( aFix )
-        fpname = FixIllegalChars( fpname, false );
+        fpname = FixIllegalLibItemChars( fpname );
     else
         offset = HasIllegalChars( fpname );
 
@@ -179,7 +211,7 @@ int LIB_ID::HasIllegalChars( const UTF8& aLibItemName )
 
     for( auto& ch : aLibItemName )
     {
-        if( !isLegalChar( ch ) )
+        if( !isLegalLibraryItemChar( ch, GRANDFATHER_LEGACY_SYMBOL_NAME_CHARS ) )
             return offset;
         else
             ++offset;
@@ -189,48 +221,40 @@ int LIB_ID::HasIllegalChars( const UTF8& aLibItemName )
 }
 
 
-UTF8 LIB_ID::FixIllegalChars( const UTF8& aLibItemName, bool aLib )
+UTF8 LIB_ID::FixIllegalLibNicknameChars( const UTF8& aLibNickname )
 {
     UTF8 fixedName;
 
-    for( UTF8::uni_iter chIt = aLibItemName.ubegin(); chIt < aLibItemName.uend(); ++chIt )
+    for( UTF8::uni_iter chIt = aLibNickname.ubegin(); chIt < aLibNickname.uend(); ++chIt )
     {
         auto ch = *chIt;
-        if( aLib )
-            fixedName += isLegalLibraryNameChar( ch ) ? ch : '_';
-        else
-            fixedName += isLegalChar( ch ) ? ch : '_';
+        fixedName += isLegalLibraryNicknameChar( ch ) ? ch : '_';
     }
 
     return fixedName;
 }
 
 
-bool LIB_ID::isLegalChar( unsigned aUniChar )
+UTF8 LIB_ID::FixIllegalLibItemChars( const UTF8& aLibItemName )
 {
-    bool const space_allowed = true;
-    bool const illegal_filename_chars_allowed = false;
+    UTF8 fixedName;
 
-    switch( aUniChar )
+    for( UTF8::uni_iter chIt = aLibItemName.ubegin(); chIt < aLibItemName.uend(); ++chIt )
     {
-    case ':':
-    case '\t':
-    case '\n':
-    case '\r':
-        return false;
-
-    case '\\':
-    case '<':
-    case '>':
-    case '"':
-        return illegal_filename_chars_allowed;
-
-    case ' ':
-        return space_allowed;
-
-    default:
-        return true;
+        auto ch = *chIt;
+        fixedName += isLegalLibraryItemChar( ch, !GRANDFATHER_LEGACY_SYMBOL_NAME_CHARS ) ? ch : '_';
     }
+
+    return fixedName;
+}
+
+
+bool LIB_ID::isLegalLibraryItemChar( unsigned aUniChar, bool aGrandfatherLegacySybmolItemChars )
+{
+    const wxString& forbiddenChars = aGrandfatherLegacySybmolItemChars ? GetLibIdForbiddenChars()
+                                                                       : GetLibFilenameForbiddenChars();
+
+    return forbiddenChars.Find( wxUniChar( aUniChar ) ) == wxNOT_FOUND;
 }
 
 
@@ -238,7 +262,7 @@ unsigned LIB_ID::FindIllegalLibraryNameChar( const UTF8& aLibraryName )
 {
     for( unsigned ch : aLibraryName )
     {
-        if( !isLegalLibraryNameChar( ch ) )
+        if( !isLegalLibraryNicknameChar( ch ) )
             return ch;
     }
 
@@ -246,10 +270,8 @@ unsigned LIB_ID::FindIllegalLibraryNameChar( const UTF8& aLibraryName )
 }
 
 
-bool LIB_ID::isLegalLibraryNameChar( unsigned aUniChar )
+bool LIB_ID::isLegalLibraryNicknameChar( unsigned aUniChar )
 {
-    bool const space_allowed = true;
-
     if( aUniChar < ' ' )
         return false;
 
@@ -259,12 +281,17 @@ bool LIB_ID::isLegalLibraryNameChar( unsigned aUniChar )
     case ':':
         return false;
 
-    case ' ':
-        return space_allowed;
-
     default:
         return true;
     }
+}
+
+
+const wxString& GetLibNicknameForbiddenCharsForDisplay()
+{
+    static const wxString invalidCharsReadable = wxT( "\\ : tab return linefeed" );
+
+    return invalidCharsReadable;
 }
 
 

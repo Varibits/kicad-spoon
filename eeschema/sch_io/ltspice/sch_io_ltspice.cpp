@@ -15,8 +15,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <sch_io/ltspice/ltspice_schematic.h>
@@ -24,6 +24,7 @@
 #include <sch_io/ltspice/sch_io_ltspice_parser.h>
 
 #include <project_sch.h>
+#include <richio.h>
 #include <schematic.h>
 #include <sch_sheet.h>
 #include <sch_screen.h>
@@ -39,8 +40,24 @@ int SCH_IO_LTSPICE::GetModifyHash() const
 }
 
 
-SCH_SHEET* SCH_IO_LTSPICE::LoadSchematicFile( const wxString& aFileName, SCHEMATIC* aSchematic,
-                                              SCH_SHEET*             aAppendToMe,
+bool SCH_IO_LTSPICE::CanReadSchematicFile( const wxString& aFileName ) const
+{
+    if( !SCH_IO::CanReadSchematicFile( aFileName ) )
+        return false;
+
+    // PADS uses .asc too, and LTspice files can be UTF-16 so the header needs decoding
+    try
+    {
+        return SafeReadFile( aFileName, wxS( "r" ) ).Left( 7 ).Upper() == wxS( "VERSION" );
+    }
+    catch( const IO_ERROR& )
+    {
+        return false;
+    }
+}
+
+
+SCH_SHEET* SCH_IO_LTSPICE::LoadSchematicFile( const wxString& aFileName, SCHEMATIC* aSchematic, SCH_SHEET* aAppendToMe,
                                               const std::map<std::string, UTF8>* aProperties )
 {
     wxASSERT( !aFileName || aSchematic );
@@ -67,24 +84,44 @@ SCH_SHEET* SCH_IO_LTSPICE::LoadSchematicFile( const wxString& aFileName, SCHEMAT
         rootSheet->SetScreen( screen );
 
         // Virtual root sheet UUID must be the same as the schematic file UUID.
-        const_cast<KIID&>( rootSheet->m_Uuid ) = screen->GetUuid();
+        rootSheet->SyncUuidToScreen();
     }
 
-    // Windows path: C:\Users\USERNAME\AppData\Local\LTspice\lib
-    wxFileName ltspiceDataDir( KIPLATFORM::ENV::GetUserLocalDataPath(), wxEmptyString );
-    ltspiceDataDir.AppendDir( wxS( "LTspice" ) );
-    ltspiceDataDir.AppendDir( wxS( "lib" ) );
+    // An explicit library location wins over the places LTspice installs itself
+    wxString   libOverride;
+    wxFileName ltspiceDataDir;
 
-    if( !ltspiceDataDir.DirExists() )
+    if( wxGetEnv( wxS( "KICAD_LTSPICE_LIB" ), &libOverride ) && wxDirExists( libOverride ) )
+        ltspiceDataDir = wxFileName( libOverride, wxEmptyString );
+
+    // Windows path: C:\Users\USERNAME\AppData\Local\LTspice\lib
+    if( !ltspiceDataDir.IsOk() )
     {
-        // Mac path
-        ltspiceDataDir = wxFileName( KIPLATFORM::ENV::GetUserDataPath(), wxEmptyString );
-        ltspiceDataDir.RemoveLastDir();        // "kicad"
+        ltspiceDataDir = wxFileName( KIPLATFORM::ENV::GetUserLocalDataPath(), wxEmptyString );
         ltspiceDataDir.AppendDir( wxS( "LTspice" ) );
         ltspiceDataDir.AppendDir( wxS( "lib" ) );
     }
 
     if( !ltspiceDataDir.DirExists() )
+    {
+        // Mac path
+        ltspiceDataDir = wxFileName( KIPLATFORM::ENV::GetUserDataPath(), wxEmptyString );
+        ltspiceDataDir.RemoveLastDir(); // "kicad"
+        ltspiceDataDir.AppendDir( wxS( "LTspice" ) );
+        ltspiceDataDir.AppendDir( wxS( "lib" ) );
+    }
+
+#ifdef __APPLE__
+    if( !ltspiceDataDir.DirExists() )
+    {
+        // LTspice 26 Mac path
+        ltspiceDataDir = wxFileName( "/Applications/LTspice.app/Contents/SharedSupport/ltspice/support/ltspice/drive_c/"
+                                     "users/crossover/AppData/Local/LTspice/lib",
+                                     wxEmptyString );
+    }
+#endif
+
+    if( !ltspiceDataDir.DirExists() && wxDirExists( KIPLATFORM::ENV::GetDocumentsPath() ) )
     {
         // See if user has older version of LTspice installed
         // (e.g. C:\Users\USERNAME\Documents\LTspiceXVII\lib
@@ -133,11 +170,6 @@ SCH_SHEET* SCH_IO_LTSPICE::LoadSchematicFile( const wxString& aFileName, SCHEMAT
     {
         m_reporter->Report( e.What(), RPT_SEVERITY_ERROR );
     }
-
-    aSchematic->CurrentSheet().UpdateAllScreenReferences();
-
-    // fixing all junctions at the end
-    aSchematic->FixupJunctionsAfterImport();
 
     return rootSheet;
 }

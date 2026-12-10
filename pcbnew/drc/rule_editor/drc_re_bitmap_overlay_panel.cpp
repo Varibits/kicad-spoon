@@ -14,15 +14,14 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+
+#include <algorithm>
 
 #include "drc_re_bitmap_overlay_panel.h"
 #include "drc_re_overlay_field.h"
+#include "panel_drc_rule_editor.h"
 
 #include <bitmaps.h>
 
@@ -31,14 +30,20 @@
 #include <wx/dcbuffer.h>
 #include <wx/dcclient.h>
 #include <wx/stattext.h>
+#include <wx/textctrl.h>
+
+
+/// Space between a field and the label beside it, in DIP. The positioning code places labels at
+/// this distance and roomBeforeNextField() has to reserve the same.
+static constexpr int LABEL_GAP = 4;
 
 
 DRC_RE_BITMAP_OVERLAY_PANEL::DRC_RE_BITMAP_OVERLAY_PANEL( wxWindow* aParent, wxWindowID aId ) :
         wxPanel(),
         m_bitmapId( BITMAPS::INVALID_BITMAP ),
-        m_baseBitmapSize( 0, 0 )
+        m_logicalBitmapSize( 0, 0 )
 {
-    // Must set background style BEFORE creating the window
+    // A transparent child turns black on GTK once it repaints, so the paint handler fills it instead
     SetBackgroundStyle( wxBG_STYLE_PAINT );
     Create( aParent, aId );
 
@@ -57,13 +62,11 @@ void DRC_RE_BITMAP_OVERLAY_PANEL::OnPaint( wxPaintEvent& aEvent )
 {
     wxAutoBufferedPaintDC dc( this );
 
-    dc.SetBackground( wxBrush( GetBackgroundColour() ) );
+    dc.SetBackground( wxBrush( pageBackground() ) );
     dc.Clear();
 
-    if( !m_bitmap.IsOk() )
-        return;
-
-    dc.DrawBitmap( m_bitmap, 0, 0, true );
+    if( m_bitmap.IsOk() )
+        dc.DrawBitmap( m_bitmap, 0, 0, true );
 }
 
 
@@ -71,8 +74,30 @@ void DRC_RE_BITMAP_OVERLAY_PANEL::OnDPIChanged( wxDPIChangedEvent& aEvent )
 {
     LoadBitmap();
     PositionFields();
+
+    // Positioning the fields changed the panel's minimum size, which only reaches the screen
+    // once the sizers above it run again.
+    if( PANEL_DRC_RULE_EDITOR* editor = PANEL_DRC_RULE_EDITOR::FindEditor( this ) )
+        editor->RelayoutHost();
+    else if( wxWindow* parent = GetParent() )
+        parent->Layout();
+
     Refresh();
     aEvent.Skip();
+}
+
+
+wxColour DRC_RE_BITMAP_OVERLAY_PANEL::pageBackground() const
+{
+    // A panel with no colour of its own shows the window behind it, and GTK reports a darker one
+    // for it, so take the first ancestor that paints. Read it when painting, once the parents exist
+    for( wxWindow* window = GetParent(); window; window = window->GetParent() )
+    {
+        if( window->UseBgCol() || window->IsTopLevel() )
+            return window->GetBackgroundColour();
+    }
+
+    return GetBackgroundColour();
 }
 
 
@@ -117,8 +142,8 @@ void DRC_RE_BITMAP_OVERLAY_PANEL::LoadBitmap()
 
     wxBitmapBundle bundle = KiBitmapBundle( m_bitmapId );
 
-    m_bitmap = bundle.GetBitmapFor( this );
-    m_baseBitmapSize = bundle.GetDefaultSize();
+    m_logicalBitmapSize = FromDIP( bundle.GetDefaultSize() );
+    m_bitmap = bundle.GetBitmap( ToPhys( m_logicalBitmapSize ) );
 
     Refresh();
 }
@@ -130,7 +155,7 @@ void DRC_RE_BITMAP_OVERLAY_PANEL::SetBackgroundBitmap( BITMAPS aBitmap )
     LoadBitmap();
 
     if( m_bitmap.IsOk() )
-        SetMinSize( m_baseBitmapSize );
+        SetMinSize( m_logicalBitmapSize );
 }
 
 
@@ -144,17 +169,95 @@ void DRC_RE_BITMAP_OVERLAY_PANEL::PositionFields()
         if( !ctrl )
             continue;
 
-        wxPoint scaledPos( pos.xStart, pos.yTop );
-        int width = pos.xEnd - pos.xStart + DRC_RE_OVERLAY_WE;
-        wxSize scaledSize( width, ctrl->GetBestSize().GetHeight() );
+        int heightLogical = ctrl->GetBestSize().GetHeight();
 
-        ctrl->SetPosition( scaledPos );
-        ctrl->SetSize( scaledSize );
+        // The slots were drawn for millimetre values. Give a longer one the room its text
+        // needs, up to where the next field on the line begins.
+        int slotLogical = FromDIP( pos.xEnd - pos.xStart );
+        int widthLogical = slotLogical;
 
-        // Position label if present
+        if( wxTextCtrl* text = dynamic_cast<wxTextCtrl*>( ctrl ) )
+        {
+            int textWidth = 0;
+            int textHeight = 0;
+
+            text->GetTextExtent( text->GetValue(), &textWidth, &textHeight );
+            widthLogical = std::max( widthLogical, textWidth + FromDIP( 24 ) );
+        }
+
+        // Where there is a neighbour the field stops short of it, and it never goes below the
+        // slot the drawing was made for, however little room the neighbour leaves.
+        if( std::optional<int> roomLogical = roomBeforeNextField( field.get() ) )
+            widthLogical = std::min( widthLogical, std::max( *roomLogical, slotLogical ) );
+
+        int xLogical = FromDIP( pos.xStart );
+        int yLogical = FromDIP( pos.yCenter ) - heightLogical / 2;
+
+        ctrl->SetPosition( wxPoint( xLogical, yLogical ) );
+        ctrl->SetSize( wxSize( widthLogical, heightLogical ) );
+
+        // Position labels if present
         if( field->HasLabel() )
             PositionLabel( field.get() );
+
+        if( field->HasPrefixLabel() )
+            PositionPrefixLabel( field.get() );
     }
+
+    // A field, and the unit label after it, can reach past the right edge of the drawing, so
+    // ask for the room they use rather than the room the bitmap takes.
+    int used = m_logicalBitmapSize.x;
+
+    for( const auto& field : m_fields )
+    {
+        if( wxControl* ctrl = field->GetControl() )
+            used = std::max( used, ctrl->GetPosition().x + ctrl->GetSize().x );
+
+        if( field->HasLabel() )
+            used = std::max( used, field->GetLabel()->GetPosition().x + field->GetLabel()->GetSize().x );
+
+        if( field->HasPrefixLabel() )
+            used = std::max( used, field->GetPrefixLabel()->GetPosition().x + field->GetPrefixLabel()->GetSize().x );
+    }
+
+    int height = m_logicalBitmapSize.y;
+
+    if( m_minHeightDIP > 0 )
+        height = std::max( height, FromDIP( m_minHeightDIP ) );
+
+    SetMinSize( wxSize( used, height ) );
+}
+
+
+std::optional<int> DRC_RE_BITMAP_OVERLAY_PANEL::roomBeforeNextField( const DRC_RE_OVERLAY_FIELD* aField ) const
+{
+    const DRC_RE_FIELD_POSITION& pos = aField->GetPosition();
+    std::optional<int>           room;
+
+    // Leave room for what is drawn between the two fields: this field's unit label and the
+    // next field's prefix.
+    int reserved = FromDIP( LABEL_GAP );
+
+    if( aField->HasLabel() && pos.labelPosition == LABEL_POSITION::RIGHT )
+        reserved += aField->GetLabel()->GetBestSize().GetWidth() + FromDIP( LABEL_GAP );
+
+    for( const auto& other : m_fields )
+    {
+        const DRC_RE_FIELD_POSITION& otherPos = other->GetPosition();
+
+        if( other.get() == aField || otherPos.yCenter != pos.yCenter || otherPos.xStart <= pos.xStart )
+            continue;
+
+        int limit = FromDIP( otherPos.xStart - pos.xStart ) - reserved;
+
+        if( other->HasPrefixLabel() )
+            limit -= other->GetPrefixLabel()->GetBestSize().GetWidth() + FromDIP( LABEL_GAP );
+
+        if( !room || limit < *room )
+            room = limit;
+    }
+
+    return room;
 }
 
 
@@ -172,7 +275,7 @@ void DRC_RE_BITMAP_OVERLAY_PANEL::PositionLabel( DRC_RE_OVERLAY_FIELD* aField )
     wxSize labelSize = label->GetBestSize();
 
     wxPoint labelPos;
-    constexpr int GAP = 4;
+    int     GAP = FromDIP( LABEL_GAP );
 
     switch( pos.labelPosition )
     {
@@ -202,6 +305,30 @@ void DRC_RE_BITMAP_OVERLAY_PANEL::PositionLabel( DRC_RE_OVERLAY_FIELD* aField )
     }
 
     label->SetPosition( labelPos );
+    label->SetSize( labelSize );
+}
+
+
+void DRC_RE_BITMAP_OVERLAY_PANEL::PositionPrefixLabel( DRC_RE_OVERLAY_FIELD* aField )
+{
+    wxStaticText* prefix = aField->GetPrefixLabel();
+    wxControl*    ctrl = aField->GetControl();
+
+    if( !prefix || !ctrl )
+        return;
+
+    wxPoint ctrlPos = ctrl->GetPosition();
+    wxSize  ctrlSize = ctrl->GetSize();
+    wxSize prefixSize = prefix->GetBestSize();
+
+    int GAP = FromDIP( LABEL_GAP );
+
+    wxPoint prefixPos;
+    prefixPos.x = ctrlPos.x - prefixSize.GetWidth() - GAP;
+    prefixPos.y = ctrlPos.y + ( ctrlSize.GetHeight() - prefixSize.GetHeight() ) / 2;
+
+    prefix->SetPosition( prefixPos );
+    prefix->SetSize( prefixSize );
 }
 
 
@@ -222,40 +349,31 @@ bool DRC_RE_BITMAP_OVERLAY_PANEL::TransferDataFromWindow()
 void DRC_RE_BITMAP_OVERLAY_PANEL::ClearFieldErrors()
 {
     for( const auto& field : m_fields )
-        field->ShowError( false );
+        field->ClearError();
 }
 
 
-void DRC_RE_BITMAP_OVERLAY_PANEL::ShowFieldError( const wxString& aFieldId )
+void DRC_RE_BITMAP_OVERLAY_PANEL::ShowFieldError( const wxString& aFieldId, const wxString& aMessage )
 {
     auto it = m_fieldIdMap.find( aFieldId );
 
     if( it != m_fieldIdMap.end() )
-        it->second->ShowError( true );
+        it->second->ShowError( aMessage );
 }
 
 
-DRC_RE_OVERLAY_FIELD* DRC_RE_BITMAP_OVERLAY_PANEL::AddCheckbox( const wxString& aId,
-                                                                 const DRC_RE_FIELD_POSITION& aPosition )
+DRC_RE_OVERLAY_FIELD* DRC_RE_BITMAP_OVERLAY_PANEL::AddCheckbox( const wxString&              aId,
+                                                                const DRC_RE_FIELD_POSITION& aPosition )
 {
-    wxCheckBox* checkbox = new wxCheckBox( this, wxID_ANY, wxEmptyString );
+    long style = wxALIGN_CENTER_VERTICAL;
 
-    auto field = std::make_unique<DRC_RE_OVERLAY_FIELD>( this, aId, checkbox, aPosition );
-    DRC_RE_OVERLAY_FIELD* fieldPtr = field.get();
+    if( aPosition.labelPosition == LABEL_POSITION::LEFT )
+        style |= wxALIGN_RIGHT;
+    else
+        style |= wxALIGN_LEFT;
 
-    SetupFieldStyling( checkbox );
+    wxCheckBox* checkbox =
+            new wxCheckBox( this, wxID_ANY, aPosition.labelText, wxDefaultPosition, wxDefaultSize, style );
 
-    wxPoint pos( aPosition.xStart, aPosition.yTop );
-    checkbox->SetPosition( pos );
-
-    // Create label if specified
-    fieldPtr->CreateLabel();
-
-    if( fieldPtr->HasLabel() )
-        PositionLabel( fieldPtr );
-
-    m_fieldIdMap[aId] = fieldPtr;
-    m_fields.push_back( std::move( field ) );
-
-    return fieldPtr;
+    return AddControl( aId, aPosition, checkbox );
 }

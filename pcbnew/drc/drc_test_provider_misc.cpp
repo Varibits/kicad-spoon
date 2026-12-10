@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <board_design_settings.h>
@@ -36,7 +32,14 @@
 #include <drawing_sheet/ds_draw_item.h>
 #include <drawing_sheet/ds_proxy_view_item.h>
 
+#include <thread_pool.h>
+
+#include <atomic>
+#include <set>
 #include <limits>
+#include <libeval_compiler/libeval_compiler.h>
+#include <netclass.h>
+#include <project/net_settings.h>
 #include <project/project_file.h>
 #include <project/tuning_profiles.h>
 
@@ -47,7 +50,7 @@
     - DRCE_INVALID_OUTLINE,                   ///< invalid board outline
     - DRCE_UNRESOLVED_VARIABLE,
     - DRCE_ASSERTION_FAILURE,                 ///< user-defined assertions
-    - DRCE_GENERIC_WARNING                    ///< user-defined warnings
+    - DRCE_GENERIC_WARNING                    ///< user-defined warnings, net classes that rules cannot name
     - DRCE_GENERIC_ERROR                      ///< user-defined errors
     - DRCE_MISSING_TUNING_PROFILES            ///< tuning profile for netc lass not defined
 */
@@ -131,6 +134,7 @@ private:
     void testTextVars();
     void testAssertions();
     void testMissingTuningProfiles();
+    void testUnquotableNetclasses();
 
     BOARD* m_board;
 };
@@ -304,9 +308,10 @@ void DRC_TEST_PROVIDER_MISC::testDisabledLayers()
                     PAD* pad = static_cast<PAD*>( item );
 
                     if( pad->GetAttribute() == PAD_ATTRIB::SMD
-                            || pad->GetAttribute() == PAD_ATTRIB::CONN )
+                            || pad->GetAttribute() == PAD_ATTRIB::CONN
+                            || pad->GetAttribute() == PAD_ATTRIB::NON_COMPONENT )
                     {
-                        if( disabledLayers.test( pad->GetPrincipalLayer() ) )
+                        if( disabledLayers.Contains( pad->GetPrincipalLayer() ) )
                             badLayer = item->GetLayer();
                     }
                     else
@@ -359,25 +364,29 @@ void DRC_TEST_PROVIDER_MISC::testDisabledLayers()
 
 void DRC_TEST_PROVIDER_MISC::testAssertions()
 {
-    const int progressDelta = 2000;
-    int       ii = 0;
-    int       items = 0;
+    if( !m_drcEngine->HasRulesForConstraintType( ASSERTION_CONSTRAINT ) )
+        return;
 
-    auto countItems =
+    std::vector<BOARD_ITEM*> allItems;
+
+    forEachGeometryItem( {}, LSET::AllLayersMask(),
             [&]( BOARD_ITEM* item ) -> bool
             {
-                ++items;
+                allItems.push_back( item );
                 return true;
-            };
+            } );
 
-    auto checkAssertions =
-            [&]( BOARD_ITEM* item ) -> bool
+    std::atomic<size_t> itemsDone( 0 );
+    size_t              itemCount = allItems.size();
+
+    auto checkItem =
+            [&]( size_t idx )
             {
-                if( !reportProgress( ii++, items, progressDelta ) )
-                    return false;
-
-                if( !m_drcEngine->IsErrorLimitExceeded( DRCE_ASSERTION_FAILURE ) )
+                if( !m_drcEngine->IsErrorLimitExceeded( DRCE_ASSERTION_FAILURE )
+                    && !m_drcEngine->IsCancelled() )
                 {
+                    BOARD_ITEM* item = allItems[idx];
+
                     m_drcEngine->ProcessAssertions( item,
                             [&]( const DRC_CONSTRAINT* c )
                             {
@@ -390,11 +399,25 @@ void DRC_TEST_PROVIDER_MISC::testAssertions()
                             } );
                 }
 
-                return true;
+                itemsDone.fetch_add( 1 );
             };
 
-    forEachGeometryItem( {}, LSET::AllLayersMask(), countItems );
-    forEachGeometryItem( {}, LSET::AllLayersMask(), checkAssertions );
+    thread_pool& tp = GetKiCadThreadPool();
+    auto         itemFutures = tp.submit_loop( 0, itemCount, checkItem, itemCount );
+
+    while( itemsDone < itemCount )
+    {
+        reportProgress( itemsDone, itemCount );
+
+        if( m_drcEngine->IsCancelled() )
+            break;
+
+        itemFutures.wait_for( std::chrono::milliseconds( 250 ) );
+    }
+
+    // Join every worker before the captured locals go out of scope, whether we finished or
+    // were cancelled.
+    itemFutures.wait();
 }
 
 
@@ -410,53 +433,69 @@ void DRC_TEST_PROVIDER_MISC::testTextVars()
         PCB_DIMENSION_T
     };
 
+    // The leading "(^|[^\\\\])" group requires the marker to start the string or follow a non-backslash,
+    // so `\${ERC_ERROR ...}` stays inert.  (The group is just to make it easier for a human to parse.)
+    static wxRegEx varRefRegEx( wxT( "(^|[^\\\\])\\$\\{.*\\}.*" ) );
+
     auto testAssertion =
             [&]( BOARD_ITEM* item, const wxString& text, const VECTOR2I& pos, int layer )
             {
-                static wxRegEx warningExpr( wxS( "^\\$\\{DRC_WARNING\\s*([^}]*)\\}(.*)$" ) );
-                static wxRegEx errorExpr( wxS( "^\\$\\{DRC_ERROR\\s*([^}]*)\\}(.*)$" ) );
+                // Match anywhere in the text so users can embed ${DRC_ERROR ...}
+                // or ${DRC_WARNING ...} inside placeholder strings rather than
+                // only at the start of the field.  The leading "(^|[^\\\\])"
+                // group requires the marker to start the string or follow a
+                // non-backslash, so `\${DRC_ERROR ...}` stays inert; the
+                // captured message is group 2.
+                static wxRegEx warningExpr( wxS( "(^|[^\\\\])\\$\\{DRC_WARNING\\s*([^}]*)\\}" ) );
+                static wxRegEx errorExpr( wxS( "(^|[^\\\\])\\$\\{DRC_ERROR\\s*([^}]*)\\}" ) );
 
-                if( warningExpr.Matches( text ) )
-                {
-                    if( !m_drcEngine->IsErrorLimitExceeded( DRCE_GENERIC_WARNING ) )
-                    {
-                        std::shared_ptr<DRC_ITEM> drcItem = DRC_ITEM::Create( DRCE_GENERIC_WARNING );
-                        wxString                  drcText = warningExpr.GetMatch( text, 1 );
+                auto reportEach =
+                        [&]( wxRegEx& aExpr, int aErrorCode )
+                        {
+                            // Return true if any token of this kind was *matched*, even when
+                            // the per-code error limit had already been exceeded.  The caller
+                            // uses the return value to suppress an unrelated
+                            // DRCE_UNRESOLVED_VARIABLE marker; if we let the limit-exceeded
+                            // case fall through to false we'd raise the wrong error.
+                            bool     found = false;
+                            wxString remaining = text;
 
-                        if( item )
-                            drcItem->SetItems( item );
-                        else
-                            drcText += _( " (in drawing sheet)" );
+                            while( aExpr.Matches( remaining ) )
+                            {
+                                found = true;
 
-                        drcItem->SetErrorMessage( drcText );
+                                if( !m_drcEngine->IsErrorLimitExceeded( aErrorCode ) )
+                                {
+                                    wxString drcText = aExpr.GetMatch( remaining, 2 );
 
-                        reportViolation( drcItem, pos, layer );
-                    }
+                                    std::shared_ptr<DRC_ITEM> drcItem = DRC_ITEM::Create( aErrorCode );
 
-                    return true;
-                }
+                                    if( item )
+                                        drcItem->SetItems( item );
+                                    else
+                                        drcText += _( " (in drawing sheet)" );
 
-                if( errorExpr.Matches( text ) )
-                {
-                    if( !m_drcEngine->IsErrorLimitExceeded( DRCE_GENERIC_ERROR ) )
-                    {
-                        std::shared_ptr<DRC_ITEM> drcItem = DRC_ITEM::Create( DRCE_GENERIC_ERROR );
-                        wxString                  drcText = errorExpr.GetMatch( text, 1 );
+                                    drcItem->SetErrorMessage( drcText );
 
-                        if( item )
-                            drcItem->SetItems( item );
-                        else
-                            drcText += _( " (in drawing sheet)" );
+                                    reportViolation( drcItem, pos, layer );
+                                }
 
-                        drcItem->SetErrorMessage( drcText );
+                                size_t start = 0;
+                                size_t len = 0;
 
-                        reportViolation( drcItem, pos, layer );
-                    }
+                                if( !aExpr.GetMatch( &start, &len, 0 ) || len == 0 )
+                                    break;
 
-                    return true;
-                }
+                                remaining = remaining.Mid( start + len );
+                            }
 
-                return false;
+                            return found;
+                        };
+
+                bool foundWarning = reportEach( warningExpr, DRCE_GENERIC_WARNING );
+                bool foundError = reportEach( errorExpr, DRCE_GENERIC_ERROR );
+
+                return foundWarning || foundError;
             };
 
     forEachGeometryItem( itemTypes, LSET::AllLayersMask(),
@@ -477,18 +516,24 @@ void DRC_TEST_PROVIDER_MISC::testTextVars()
 
                 if( EDA_TEXT* textItem = dynamic_cast<EDA_TEXT*>( item ) )
                 {
-                    wxString result = ExpandEnvVarSubstitutions( textItem->GetShownText( true ),
-                                                                 nullptr /*project already done*/ );
-
-                    if( result.Matches( wxT( "*${*}*" ) ) )
+                    // A matched ${DRC_ERROR}/${DRC_WARNING} is the intended signal; the resolved
+                    // text still carries a literal ${...}, so flag the unresolved variable only
+                    // when no marker fired (matching the drawing-sheet path below).
+                    if( testAssertion( item, textItem->GetText(), item->GetPosition(), item->GetLayer() ) )
                     {
-                        auto drcItem = DRC_ITEM::Create( DRCE_UNRESOLVED_VARIABLE );
+                        // Skip unresolved-variable test.
+                        // Yes, the assertion message could have an unresolved variable in it, but it's
+                        // going to end up in the DRC window anyway, so there's not much sense in double-
+                        // reporting it.
+                    }
+                    else if( varRefRegEx.Matches( ExpandEnvVarSubstitutions( textItem->GetShownText( FOR_ERC_DRC ),
+                                                                             nullptr /*project already done*/ ) ) )
+                    {
+                        std::shared_ptr<DRC_ITEM> drcItem = DRC_ITEM::Create( DRCE_UNRESOLVED_VARIABLE );
                         drcItem->SetItems( item );
 
                         reportViolation( drcItem, item->GetPosition(), item->GetLayer() );
                     }
-
-                    testAssertion( item, textItem->GetText(), item->GetPosition(), item->GetLayer() );
                 }
 
                 return true;
@@ -522,7 +567,7 @@ void DRC_TEST_PROVIDER_MISC::testTextVars()
             {
                 // Don't run unresolved test
             }
-            else if( text->GetShownText( true ).Matches( wxT( "*${*}*" ) ) )
+            else if( varRefRegEx.Matches( text->GetShownText( FOR_ERC_DRC ) ) )
             {
                 std::shared_ptr<DRC_ITEM> drcItem = DRC_ITEM::Create( DRCE_UNRESOLVED_VARIABLE );
                 drcItem->SetItems( drawingSheet );
@@ -571,9 +616,55 @@ void DRC_TEST_PROVIDER_MISC::testMissingTuningProfiles()
 }
 
 
+void DRC_TEST_PROVIDER_MISC::testUnquotableNetclasses()
+{
+    std::shared_ptr<NET_SETTINGS> netSettings = m_board->GetDesignSettings().m_NetSettings;
+    std::set<wxString>            names = { netSettings->GetDefaultNetclass()->GetName() };
+
+    for( const auto& [name, netclass] : netSettings->GetNetclasses() )
+        names.insert( netclass->GetName() );
+
+    // A label can assign a class nobody declared, so name the parts of a composite DRC_ENGINE dropped
+    for( const auto& [name, netclass] : netSettings->GetCompositeNetclasses() )
+    {
+        if( LIBEVAL::EscapeStringLiteral( netclass->GetName() ) )
+            continue;
+
+        for( const NETCLASS* constituent : netclass->GetConstituentNetclasses() )
+            names.insert( constituent->GetName() );
+    }
+
+    for( const wxString& name : names )
+    {
+        if( m_drcEngine->IsErrorLimitExceeded( DRCE_GENERIC_WARNING ) )
+            return;
+
+        // DRC_ENGINE drops the implicit rules of such a class, so its limits would go unchecked without a word
+        if( !LIBEVAL::EscapeStringLiteral( name ) )
+        {
+            std::shared_ptr<DRC_ITEM> drcItem = DRC_ITEM::Create( DRCE_GENERIC_WARNING );
+            drcItem->SetErrorMessage( wxString::Format( _( "Net class '%s' cannot be used in rules; its clearance "
+                                                           "and width are not checked" ),
+                                                        name ) );
+
+            reportViolation( drcItem, VECTOR2I(), UNDEFINED_LAYER );
+        }
+    }
+}
+
+
 bool DRC_TEST_PROVIDER_MISC::Run()
 {
     m_board = m_drcEngine->GetBoard();
+
+    // Ahead of the text variable checks, which share the generic warning limit
+    if( !m_drcEngine->IsErrorLimitExceeded( DRCE_GENERIC_WARNING ) )
+    {
+        if( !reportPhase( _( "Checking net class names..." ) ) )
+            return false; // DRC cancelled
+
+        testUnquotableNetclasses();
+    }
 
     if( !m_drcEngine->IsErrorLimitExceeded( DRCE_INVALID_OUTLINE ) )
     {

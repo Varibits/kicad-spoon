@@ -15,8 +15,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "pns_meander_skew_placer.h"
@@ -82,7 +82,7 @@ bool MEANDER_SKEW_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
         return false;
     }
 
-    if( m_originPair.Gap() < 0 )
+    if( m_originPair.Dimensions().Gap() < 0 )
         m_originPair.SetGap( Router()->Sizes().DiffPairGap() );
 
     if( !m_originPair.PLine().SegmentCount() ||
@@ -163,8 +163,10 @@ bool MEANDER_SKEW_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
         m_tunedPath = m_tunedPathN;
     }
 
-    m_baselineLength = origPathLength();
-    m_baselineDelay = m_settings.m_isTimeDomain ? origPathDelay() : 0;
+    m_startPathLength = origPathLength();
+    m_baselineLength = TuningLengthResult();
+    m_baselineDelay = m_settings.m_isTimeDomain ? TuningDelayResult() : 0;
+    m_hasBaseline = true;
 
     initChainExtras();
 
@@ -257,7 +259,7 @@ void MEANDER_SKEW_PLACER::calculateTimeDomainTargets()
         const int64_t skewDelayDifference = targetSkewDelay - curSkewDelay;
 
         int64_t skewLengthDiff = m_router->GetInterface()->CalculateLengthForDelay(
-                std::abs( skewDelayDifference ), m_originPair.Width(), true, m_originPair.Gap(),
+                std::abs( skewDelayDifference ), m_originPair.Dimensions().Width(), true, m_originPair.Dimensions().Gap(),
                 m_router->GetCurrentLayer(), m_netClass );
 
         const int64_t curSkew = CurrentSkew();

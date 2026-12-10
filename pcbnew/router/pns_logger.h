@@ -15,14 +15,15 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef __PNS_LOGGER_H
 #define __PNS_LOGGER_H
 
 #include <cstdio>
+#include <optional>
 #include <vector>
 #include <string>
 #include <sstream>
@@ -75,9 +76,13 @@ public:
         SIZES_SETTINGS sizes;
         int layer;
 
+        // Unset in logs recorded before it existed, so replay keeps the project setting
+        std::optional<bool> useConnectedTrackWidth;
+
         EVENT_ENTRY() :
                 type( EVT_START_ROUTE ),
-                layer( 0 )
+                layer( 0 ),
+                useConnectedTrackWidth( false )
         {
         }
 
@@ -86,7 +91,8 @@ public:
                 type( aE.type ),
                 uuids( aE.uuids ),
                 sizes( aE.sizes ),
-                layer( aE.layer )
+                layer( aE.layer ),
+                useConnectedTrackWidth( aE.useConnectedTrackWidth )
         {
         }
     };
@@ -95,7 +101,7 @@ public:
     {
         LOG_DATA() {};
         ~LOG_DATA() {};
-        ROUTER_MODE m_Mode;
+        ROUTER_MODE m_Mode = PNS_MODE_ROUTE_SINGLE;
         std::optional<wxString> m_BoardHash;
         std::vector<ITEM*> m_AddedItems;
         std::set<KIID> m_RemovedItems;
@@ -126,11 +132,13 @@ public:
     static EVENT_ENTRY ParseEventFromJSON( const nlohmann::json& aJSON );
     static wxString FormatLogFileAsJSON( const LOG_DATA& aLogData );
 
-private:
+protected:
 
     static nlohmann::json formatSizesAsJSON( const SIZES_SETTINGS& aEvent );
     static nlohmann::json formatRouterItemAsJSON( const PNS::ITEM* aItem );
     static nlohmann::json formatShapeAsJSON( const SHAPE* aShape );
+    static SIZES_SETTINGS parseSizesFromJSON( const nlohmann::json& aJSON );
+
 
     std::vector<EVENT_ENTRY> m_events;
     std::optional<TEST_CASE_TYPE> m_testCaseType;

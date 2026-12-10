@@ -31,6 +31,7 @@
 #pragma once
 
 #include <algorithm>
+#include <set>
 #include <stdint.h>
 #include <string.h>
 #include <exception>
@@ -38,7 +39,7 @@
 #include <functional>
 
 /***********************************************************************************************************************
- * If we are compiling on Apple with Clang >= 17, the version of LLVM no longer includes a generic template for
+ * If we are compiling against libc++ >= 19, the version of LLVM no longer includes a generic template for
  * char_traits for char types which are not specified in the C++ standard. We define our own here for types required by
  * the JSON library.
  *
@@ -50,8 +51,8 @@
  *
  **********************************************************************************************************************/
 
-#ifdef __APPLE__
-#if __clang_major__ >= 17
+#if defined( _LIBCPP_VERSION )
+#if _LIBCPP_VERSION >= 190102
 
 template <>
 struct std::char_traits<uint16_t>
@@ -313,7 +314,7 @@ public:
         size_t sector = 0;
         size_t offset = 0;
         LocateFinalSector(m_hdr->firstDirectorySectorLocation, entryID * sizeof(COMPOUND_FILE_ENTRY), &sector, &offset);
-        return reinterpret_cast<const COMPOUND_FILE_ENTRY*>(SectorOffsetToAddress(sector, offset));
+        return reinterpret_cast<const COMPOUND_FILE_ENTRY*>(SectorOffsetToAddress(sector, offset, sizeof(COMPOUND_FILE_ENTRY)));
     }
 
     const COMPOUND_FILE_ENTRY* GetRootEntry() const
@@ -326,13 +327,32 @@ public:
         return m_hdr;
     }
 
+    /// Total byte length of the compound file buffer.  A stream cannot be larger,
+    /// so callers use it to reject a corrupt directory entry before allocating.
+    size_t GetBufferLen() const
+    {
+        return m_bufferLen;
+    }
+
+    /// Effective stream size.
+    /// MS-CFB 2.6.1 requires the high 32 bits of the size field to be zero in
+    /// version-3 (512-byte sector) files, but some writers (OrCAD) leave garbage
+    /// there.  Masking keeps a small stream from being read as a multi-gigabyte one
+    /// and routed through the main FAT instead of the mini FAT.
+    uint64_t GetStreamSize(const COMPOUND_FILE_ENTRY* entry) const
+    {
+        return m_hdr->majorVersion == 3 ? (entry->size & 0xFFFFFFFFu) : entry->size;
+    }
+
     /// Get file(stream) data start with "offset".
     /// The buffer must have enough space to store "len" bytes. Typically "len" is derived by the steam length.
     void ReadFile(const COMPOUND_FILE_ENTRY* entry, size_t offset, char* buffer, size_t len) const
     {
-        if (entry->size < offset || entry->size - offset < len) throw std::invalid_argument("");
+        uint64_t size = GetStreamSize(entry);
 
-        if (entry->size < m_hdr->miniStreamCutoffSize)
+        if (size < offset || size - offset < len) throw std::invalid_argument("");
+
+        if (size < m_hdr->miniStreamCutoffSize)
         {
             ReadMiniStream(entry->startSectorLocation, offset, buffer, len);
         }
@@ -355,36 +375,61 @@ public:
 
     void EnumFiles(const COMPOUND_FILE_ENTRY* entry, int maxLevel, EnumFilesCallback callback) const
     {
+        // KiCad: the directory ids come from an untrusted file, so a cyclic or self-referential
+        // sibling recursed here until the stack was gone. Sibling recursion carries the same
+        // level, so maxLevel cannot bound it; track the ids already visited instead.
         utf16string dir;
-        EnumNodes(GetEntry(entry->childID), 0, maxLevel, dir, callback);
+        std::set<uint32_t> visited;
+        visited.insert(entry->childID);
+        EnumNodes(GetEntry(entry->childID), 0, maxLevel, dir, callback, visited);
     }
 
 private:
 
+    // KiCad: nameLen is a file-supplied byte count over a fixed 32-unit array, and the callbacks
+    // hand it straight to UTF16ToWstring or rely on the name being terminated. MS-CFB requires it
+    // to be even, to include the terminator and to be at most 64, so validate before the callback
+    // rather than truncating a bad name into a different valid-looking one.
+    static bool HasValidName(const COMPOUND_FILE_ENTRY* entry)
+    {
+        if (entry->nameLen < 2 || entry->nameLen > 64 || (entry->nameLen % 2) != 0)
+            return false;
+
+        return entry->name[entry->nameLen / 2 - 1] == 0;
+    }
+
     // Enum entries with same level, including 'entry' itself
     void EnumNodes(const COMPOUND_FILE_ENTRY* entry, int currentLevel, int maxLevel,
-        const utf16string& dir, EnumFilesCallback callback) const
+        const utf16string& dir, EnumFilesCallback callback, std::set<uint32_t>& visited) const
     {
         if (maxLevel > 0 && currentLevel >= maxLevel)
             return;
         if (entry == nullptr)
             return;
 
+        // Only linked entries are reached, and MS-CFB requires every one of those to carry a
+        // valid name, so a bad length here means the directory is corrupt
+        if (!HasValidName(entry))
+            throw FileCorrupted();
+
         if( callback(entry, dir, currentLevel + 1) != 0 )
             return;
 
         const COMPOUND_FILE_ENTRY* child = GetEntry(entry->childID);
-        if (child != nullptr)
+        if (child != nullptr && visited.insert(entry->childID).second)
         {
             utf16string newDir = dir;
             if (dir.length() != 0)
                 newDir.append(1, '\n');
-            newDir.append(entry->name, entry->nameLen / 2);
-            EnumNodes(GetEntry(entry->childID), currentLevel + 1, maxLevel, newDir, callback);
+            newDir.append(entry->name, entry->nameLen / 2 - 1);
+            EnumNodes(child, currentLevel + 1, maxLevel, newDir, callback, visited);
         }
 
-        EnumNodes(GetEntry(entry->leftSiblingID), currentLevel, maxLevel, dir, callback);
-        EnumNodes(GetEntry(entry->rightSiblingID), currentLevel, maxLevel, dir, callback);
+        if (entry->leftSiblingID != 0xFFFFFFFF && visited.insert(entry->leftSiblingID).second)
+            EnumNodes(GetEntry(entry->leftSiblingID), currentLevel, maxLevel, dir, callback, visited);
+
+        if (entry->rightSiblingID != 0xFFFFFFFF && visited.insert(entry->rightSiblingID).second)
+            EnumNodes(GetEntry(entry->rightSiblingID), currentLevel, maxLevel, dir, callback, visited);
     }
 
     void ReadStream(size_t sector, size_t offset, char* buffer, size_t len) const
@@ -434,22 +479,22 @@ private:
         size_t entriesPerSector = m_sectorSize / 4;
         size_t fatSectorNumber = sector / entriesPerSector;
         size_t fatSectorLocation = GetFATSectorLocation(fatSectorNumber);
-        return helper::ParseUint32(SectorOffsetToAddress(fatSectorLocation, sector % entriesPerSector * 4));
+        return helper::ParseUint32(SectorOffsetToAddress(fatSectorLocation, sector % entriesPerSector * 4, 4));
     }
 
     size_t GetNextMiniSector(size_t miniSector) const
     {
         size_t sector, offset;
         LocateFinalSector(m_hdr->firstMiniFATSectorLocation, miniSector * 4, &sector, &offset);
-        return helper::ParseUint32(SectorOffsetToAddress(sector, offset));
+        return helper::ParseUint32(SectorOffsetToAddress(sector, offset, 4));
     }
 
-    // Get absolute address from sector and offset.
-    const unsigned char* SectorOffsetToAddress(size_t sector, size_t offset) const
+    // Get absolute address from sector and offset.  All "width" bytes read there must lie in the buffer.
+    const unsigned char* SectorOffsetToAddress(size_t sector, size_t offset, size_t width = 1) const
     {
         if (sector >= MAXREGSECT ||
             offset >= m_sectorSize ||
-            m_bufferLen <= static_cast<uint64_t>(m_sectorSize) * sector + m_sectorSize + offset)
+            m_bufferLen < static_cast<uint64_t>(m_sectorSize) * sector + m_sectorSize + offset + width)
         {
             throw FileCorrupted();
         }
@@ -508,10 +553,10 @@ private:
             while (fatSectorNumber >= entriesPerSector)
             {
                 fatSectorNumber -= entriesPerSector;
-                const unsigned char* addr = SectorOffsetToAddress(difatSectorLocation, m_sectorSize - 4);
+                const unsigned char* addr = SectorOffsetToAddress(difatSectorLocation, m_sectorSize - 4, 4);
                 difatSectorLocation = helper::ParseUint32(addr);
             }
-            return helper::ParseUint32(SectorOffsetToAddress(difatSectorLocation, fatSectorNumber * 4));
+            return helper::ParseUint32(SectorOffsetToAddress(difatSectorLocation, fatSectorNumber * 4, 4));
         }
     }
 

@@ -14,17 +14,14 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "dialog_table_properties.h"
 
 #include <wx/hyperlink.h>
 
+#include <bitmaps.h>
 #include <kiplatform/ui.h>
 #include <widgets/font_choice.h>
 #include <widgets/color_swatch.h>
@@ -91,6 +88,7 @@ DIALOG_TABLE_PROPERTIES::DIALOG_TABLE_PROPERTIES( PCB_BASE_EDIT_FRAME* aFrame, P
             }
             else
             {
+                attr->SetRenderer( new wxGridCellAutoWrapStringRenderer );
                 attr->SetEditor( new GRID_CELL_STC_EDITOR(
                         true, false,
                         [this, cell]( wxStyledTextEvent& aEvent, SCINTILLA_TRICKS* aScintillaTricks )
@@ -273,8 +271,7 @@ bool DIALOG_TABLE_PROPERTIES::TransferDataToWindow()
 void DIALOG_TABLE_PROPERTIES::onHeaderChecked( wxCommandEvent& aEvent )
 {
     BOARD_DESIGN_SETTINGS& bds = m_frame->GetDesignSettings();
-    PCB_LAYER_ID           currentLayer = ToLAYER_ID( m_LayerSelectionCtrl->GetLayerSelection() );
-    int                    defaultLineThickness = bds.GetLineThickness( currentLayer );
+    int                    defaultLineThickness = bds.GetLineThickness( m_LayerSelectionCtrl->GetLayerIDSelection() );
 
     bool border = m_borderCheckbox->GetValue();
     bool header = m_headerBorder->GetValue();
@@ -300,8 +297,7 @@ void DIALOG_TABLE_PROPERTIES::onHeaderChecked( wxCommandEvent& aEvent )
 void DIALOG_TABLE_PROPERTIES::onBorderChecked( wxCommandEvent& aEvent )
 {
     BOARD_DESIGN_SETTINGS& bds = m_frame->GetDesignSettings();
-    PCB_LAYER_ID           currentLayer = ToLAYER_ID( m_LayerSelectionCtrl->GetLayerSelection() );
-    int                    defaultLineThickness = bds.GetLineThickness( currentLayer );
+    int                    defaultLineThickness = bds.GetLineThickness( m_LayerSelectionCtrl->GetLayerIDSelection() );
 
     bool border = m_borderCheckbox->GetValue();
     bool header = m_headerBorder->GetValue();
@@ -377,11 +373,11 @@ bool DIALOG_TABLE_PROPERTIES::TransferDataFromWindow()
 #endif
 
             tableCell->SetText( txt );
-            tableCell->SetLayer( ToLAYER_ID( m_LayerSelectionCtrl->GetLayerSelection() ) );
+            tableCell->SetLayer( m_LayerSelectionCtrl->GetLayerIDSelection() );
         }
     }
 
-    m_table->SetLayer( ToLAYER_ID( m_LayerSelectionCtrl->GetLayerSelection() ) );
+    m_table->SetLayer( m_LayerSelectionCtrl->GetLayerIDSelection() );
     m_table->SetLocked( m_cbLocked->GetValue() );
 
     m_table->SetStrokeExternal( m_borderCheckbox->GetValue() );

@@ -15,22 +15,16 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
 
-#include <math/vector2d.h>
-
-#include <gendrill_writer_base.h>      // for DRILL_PRECISION definition
 #include <dialog_gendrill_base.h>
 #include <pcb_plot_params.h>
 
 
+class BOARD;
 class JOB_EXPORT_PCB_DRILL;
 class PCB_EDIT_FRAME;
 
@@ -49,7 +43,7 @@ public:
     bool TransferDataFromWindow() override;
     bool TransferDataToWindow() override;
 
-private:
+protected:
     // event functions
     void onSelDrillUnitsSelected( wxCommandEvent& event ) override;
     void onSelZerosFmtSelected( wxCommandEvent& event ) override;
@@ -71,8 +65,7 @@ private:
      */
     void onGenReportFile( wxCommandEvent& event ) override;
 
-    void onOutputDirectoryBrowseClicked( wxCommandEvent& event ) override;
-
+private:
     /**
      * Call to create EXCELLON drill files and/or drill map files.
      *

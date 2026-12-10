@@ -13,7 +13,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <altium_pcb_compound_file.h>
@@ -96,7 +96,7 @@ void ALTIUM_PCB_COMPOUND_FILE::cacheLibFootprintNames()
             m_reader->EnumFiles( tentry, 1,
                         [&]( const CFB::COMPOUND_FILE_ENTRY* entry, const CFB::utf16string&, int ) -> int
                         {
-                            std::wstring fileName = UTF16ToWstring( entry->name, entry->nameLen );
+                            std::wstring fileName = UTF16ToWstring( entry->name, entry->nameLen / 2 - 1 );
 
                             if( m_reader->IsStream( entry ) && fileName == L"Parameters" )
                             {
@@ -178,15 +178,16 @@ bool ALTIUM_PCB_COMPOUND_FILE::CacheLibModels()
         [&]( const CFB::COMPOUND_FILE_ENTRY* stepEntry, const CFB::utf16string&, int ) -> int
         {
             long     fileNumber;
-            wxString fileName = UTF16ToUTF8( stepEntry->name, stepEntry->nameLen );
+            wxString fileName = UTF16ToUTF8( stepEntry->name, stepEntry->nameLen / 2 - 1 );
 
             if( !fileName.ToLong( &fileNumber ) )
                 return 0;
 
-            if( !m_reader->IsStream( stepEntry ) || fileNumber >= long( models.size() ) )
+            if( !m_reader->IsStream( stepEntry ) || fileNumber < 0
+                || static_cast<size_t>( fileNumber ) >= models.size() )
                 return 0;
 
-            size_t            stepSize = static_cast<size_t>( stepEntry->size );
+            size_t            stepSize = GetValidatedStreamSize( stepEntry );
             std::vector<char> stepContent( stepSize );
 
             // read file into buffer

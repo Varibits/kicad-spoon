@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
  /**
@@ -157,7 +153,7 @@ unsigned int BBOX_3D::MaxDimension() const
     if( extent.y > extent.x )
         result = 1;
 
-    if( extent.z > extent.y )
+    if( extent.z > extent[result] )
         result = 2;
 
     return result;
@@ -267,8 +263,8 @@ SFVEC3F BBOX_3D::Offset( const SFVEC3F& p ) const
 // https://github.com/mmp/pbrt-v2/blob/master/src/accelerators/bvh.cpp#L126
 bool BBOX_3D::Intersect( const RAY& aRay, float* aOutHitt0, float* aOutHitt1 ) const
 {
-    wxASSERT( aOutHitt0 );
-    wxASSERT( aOutHitt1 );
+    wxCHECK( aOutHitt0, false );
+    wxCHECK( aOutHitt1, false );
 
     const SFVEC3F bounds[2] = {m_min, m_max};
 

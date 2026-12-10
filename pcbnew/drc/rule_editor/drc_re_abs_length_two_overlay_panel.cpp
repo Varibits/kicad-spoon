@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "drc_re_abs_length_two_overlay_panel.h"
@@ -30,9 +26,9 @@
 #include <eda_base_frame.h>
 #include <widgets/unit_binder.h>
 
+#include <wx/checkbox.h>
 #include <wx/textctrl.h>
 #include <wx/stattext.h>
-#include <dialogs/rule_editor_dialog_base.h> 
 
 DRC_RE_ABS_LENGTH_TWO_OVERLAY_PANEL::DRC_RE_ABS_LENGTH_TWO_OVERLAY_PANEL(
         wxWindow* aParent, DRC_RE_ABSOLUTE_LENGTH_TWO_CONSTRAINT_DATA* aData, EDA_UNITS aUnits ) :
@@ -71,44 +67,53 @@ DRC_RE_ABS_LENGTH_TWO_OVERLAY_PANEL::DRC_RE_ABS_LENGTH_TWO_OVERLAY_PANEL(
     toleranceField->SetUnitBinder( m_toleranceBinder.get() );
     toleranceField->GetControl()->SetValidator( VALIDATOR_NUMERIC_CTRL( false, false ) );
 
-    // Add +/- decoration between the two fields (same pattern as via style)
-    {
-        const DRC_RE_FIELD_POSITION& optPos = positions[0];
-        const DRC_RE_FIELD_POSITION& tolPos = positions[1];
-        int                          fieldHeight = optLengthField->GetControl()->GetBestSize().GetHeight();
 
-        auto*         plusMinus = new wxStaticText( this, wxID_ANY, wxS( "\u00B1" ) );
-        wxSize        pmSize = plusMinus->GetBestSize();
-        wxStaticText* optMmLabel = optLengthField->GetLabel();
-        int           afterOptLabel = optMmLabel->GetPosition().x + optMmLabel->GetBestSize().GetWidth();
-        int           gapMid = ( afterOptLabel + tolPos.xStart ) / 2;
-        plusMinus->SetPosition(
-                wxPoint( gapMid - pmSize.GetWidth() / 2, optPos.yTop + ( fieldHeight - pmSize.GetHeight() ) / 2 ) );
-    }
+    DRC_RE_FIELD_POSITION checkboxPos( 80, 300, 170, _( "Time domain (ps)" ), LABEL_POSITION::NONE,
+                                       _( "The values are picoseconds instead of a length" ) );
 
-    auto notifyModified = [this]( wxCommandEvent& )
-    {
-        RULE_EDITOR_DIALOG_BASE* dlg = RULE_EDITOR_DIALOG_BASE::GetDialog( this );
-        if( dlg )
-            dlg->SetModified();
-    };
+    m_timeDomainCheckbox = static_cast<wxCheckBox*>( AddCheckbox( wxS( "time_domain" ), checkboxPos )->GetControl() );
+    m_timeDomainCheckbox->SetValue( m_data->IsTimeDomain() );
 
-    optLengthField->GetControl()->Bind( wxEVT_TEXT, notifyModified );
-    toleranceField->GetControl()->Bind( wxEVT_TEXT, notifyModified );
+    m_timeDomainCheckbox->Bind( wxEVT_CHECKBOX,
+                                [this]( wxCommandEvent& aEvent )
+                                {
+                                    TransferDataFromWindow();
+                                    m_data->SetTimeDomain( m_timeDomainCheckbox->GetValue() );
+                                    updateDomainUnits();
+                                    TransferDataToWindow();
+                                    aEvent.Skip();
+                                } );
 
-    auto notifySave = [this]( wxCommandEvent& aEvent )
-    {
-        RULE_EDITOR_DIALOG_BASE* dlg = RULE_EDITOR_DIALOG_BASE::GetDialog( this );
-        if( dlg )
-            dlg->OnSave( aEvent );
-    };
-
-    optLengthField->GetControl()->Bind( wxEVT_TEXT_ENTER, notifySave );
-    toleranceField->GetControl()->Bind( wxEVT_TEXT_ENTER, notifySave );
+    SetMinimumHeightDIP( 190 );
 
     // Position all fields and update the panel layout
-    PositionFields();
+    updateDomainUnits();
     TransferDataToWindow();
+    PositionFields();
+}
+
+
+void DRC_RE_ABS_LENGTH_TWO_OVERLAY_PANEL::updateDomainUnits()
+{
+    bool timeDomain = m_data->IsTimeDomain();
+
+    for( UNIT_BINDER* binder : { m_optLengthBinder.get(), m_toleranceBinder.get() } )
+    {
+        binder->SetUnits( timeDomain ? EDA_UNITS::PS : m_unitsProvider.GetUserUnits() );
+        binder->SetDataType( timeDomain ? EDA_DATA_TYPE::TIME : EDA_DATA_TYPE::DISTANCE );
+    }
+}
+
+
+double DRC_RE_ABS_LENGTH_TWO_OVERLAY_PANEL::displayToIU( double aValue ) const
+{
+    return m_data->IsTimeDomain() ? aValue * pcbIUScale.IU_PER_PS : pcbIUScale.mmToIU( aValue );
+}
+
+
+double DRC_RE_ABS_LENGTH_TWO_OVERLAY_PANEL::iuToDisplay( double aValue ) const
+{
+    return m_data->IsTimeDomain() ? aValue / pcbIUScale.IU_PER_PS : pcbIUScale.IUTomm( aValue );
 }
 
 
@@ -117,8 +122,8 @@ bool DRC_RE_ABS_LENGTH_TWO_OVERLAY_PANEL::TransferDataToWindow()
     if( !m_data )
         return false;
 
-    m_optLengthBinder->ChangeDoubleValue( pcbIUScale.mmToIU( m_data->GetOptimumLength() ) );
-    m_toleranceBinder->ChangeDoubleValue( pcbIUScale.mmToIU( m_data->GetTolerance() ) );
+    m_optLengthBinder->ChangeDoubleValue( displayToIU( m_data->GetOptimumLength() ) );
+    m_toleranceBinder->ChangeDoubleValue( displayToIU( m_data->GetTolerance() ) );
 
     return true;
 }
@@ -129,8 +134,8 @@ bool DRC_RE_ABS_LENGTH_TWO_OVERLAY_PANEL::TransferDataFromWindow()
     if( !m_data )
         return false;
 
-    m_data->SetOptimumLength( pcbIUScale.IUTomm( m_optLengthBinder->GetDoubleValue() ) );
-    m_data->SetTolerance( pcbIUScale.IUTomm( m_toleranceBinder->GetDoubleValue() ) );
+    m_data->SetOptimumLength( iuToDisplay( m_optLengthBinder->GetDoubleValue() ) );
+    m_data->SetTolerance( iuToDisplay( m_toleranceBinder->GetDoubleValue() ) );
 
     return true;
 }

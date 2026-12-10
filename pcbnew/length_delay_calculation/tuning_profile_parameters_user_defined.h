@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef PCB_NEW_TUNING_PROFILE_PARAMETERS_USER_DEFINED_H
@@ -83,6 +79,13 @@ public:
      */
     int64_t GetTrackLengthForPropagationDelay( int64_t                                aDelay,
                                                const TUNING_PROFILE_GEOMETRY_CONTEXT& aContext ) override;
+
+    /**
+     * Returns true if the net class tuning profile defines a non-zero track delay for the context layer.
+     *
+     * @param aContext the geometry context in which to query the propagation delay
+     */
+    bool CanCalculateLengthForDelay( const TUNING_PROFILE_GEOMETRY_CONTEXT& aContext ) const override;
 
     /**
      * Gets the propagation delay for the given shape line chain
@@ -158,6 +161,14 @@ private:
      * @returns Valid pointer to a tuning profile, or nullptr if no profile found
      */
     const TUNING_PROFILE* GetTuningProfile( const wxString& aDelayProfileName ) const;
+
+    /**
+     * Gets the track propagation delay per millimetre for the given geometry context
+     *
+     * @param aContext the geometry context in which to query the propagation delay
+     * @returns the delay per millimetre, or 0 if the net class tuning profile has no delay for the layer
+     */
+    double getTrackDelayPerMM( const TUNING_PROFILE_GEOMETRY_CONTEXT& aContext ) const;
 
     /// Cached map of tuning profile names to per-layer time domain parameters
     std::map<wxString, const TUNING_PROFILE*> m_delayProfilesCache;

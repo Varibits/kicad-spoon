@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  * Binary format knowledge derived from:
  *   https://github.com/sergey-raevskiy/xlay (lay6.h)
@@ -175,10 +171,11 @@ public:
     bool ParseMacroFile( const wxString& aFileName );
 
     // Create a BOARD from BOARD_DATA at the given index, and populate the provided footprint map with any footprints found in the file.
-    BOARD* CreateBoard( std::map<wxString, std::unique_ptr<FOOTPRINT>>& aFootprintMap, size_t aBoardIndex = 0 );
+    bool CreateBoard( BOARD& aBoard, std::map<wxString, std::unique_ptr<FOOTPRINT>>& aFootprintMap,
+                      size_t aBoardIndex = 0 );
 
     // Create a single FOOTPRINT from the board at index 0
-    FOOTPRINT* CreateFootprint();
+    std::unique_ptr<FOOTPRINT> CreateFootprint();
 
     const SPRINT_LAYOUT::FILE_DATA& GetFileData() const { return m_fileData; }
 

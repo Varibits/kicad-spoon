@@ -15,8 +15,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <algorithm>
@@ -133,7 +133,7 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
             {
                 wxString name = entry["name"];
 
-                std::shared_ptr<NETCLASS> nc = std::make_shared<NETCLASS>( name, false );
+                std::shared_ptr<NETCLASS> nc = std::make_shared<NETCLASS>( name, name == NETCLASS::Default );
 
                 if( entry.contains( "priority" ) && entry["priority"].is_number() )
                     nc->SetPriority( entry["priority"].get<int>() );
@@ -207,10 +207,10 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
             },
             [&]( const nlohmann::json& aJson )
             {
+                m_netClasses.clear();
+
                 if( !aJson.is_array() )
                     return;
-
-                m_netClasses.clear();
 
                 for( const nlohmann::json& entry : aJson )
                 {
@@ -230,7 +230,7 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
     m_params.emplace_back( new PARAM_LAMBDA<nlohmann::json>( "net_colors",
             [&]() -> nlohmann::json
             {
-                nlohmann::json ret = {};
+                nlohmann::json ret = nlohmann::json::object();
 
                 for( const auto& [netname, color] : m_netColorAssignments )
                 {
@@ -242,10 +242,10 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
             },
             [&]( const nlohmann::json& aJson )
             {
+                m_netColorAssignments.clear();
+
                 if( !aJson.is_object() )
                     return;
-
-                m_netColorAssignments.clear();
 
                 for( const auto& pair : aJson.items() )
                 {
@@ -254,6 +254,9 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
                 }
             },
             {} ) );
+
+    // Let the save drop removed colors instead of merging them back in
+    m_params.back()->SetClearUnknownKeys();
 
     m_params.emplace_back( new PARAM_LAMBDA<nlohmann::json>( "net_chain_classes",
             [&]() -> nlohmann::json
@@ -270,10 +273,10 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
             },
             [&]( const nlohmann::json& aJson )
             {
+                m_netChainClasses.clear();
+
                 if( !aJson.is_object() )
                     return;
-
-                m_netChainClasses.clear();
 
                 for( const auto& pair : aJson.items() )
                 {
@@ -286,10 +289,47 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
             },
             {} ) );
 
+    // Let the save drop removed chains instead of merging them back in
+    m_params.back()->SetClearUnknownKeys();
+
+    m_params.emplace_back( new PARAM_LAMBDA<nlohmann::json>( "net_chain_netclasses",
+            [&]() -> nlohmann::json
+            {
+                // Force object type so an empty map round-trips as {} rather than null;
+                // the reader rejects non-objects, which would otherwise leave stale
+                // chain assignments in place after the user clears them all.
+                nlohmann::json ret = nlohmann::json::object();
+
+                for( const auto& [chain, netclass] : m_netChainNetClasses )
+                    ret[ std::string( chain.ToUTF8() ) ] = std::string( netclass.ToUTF8() );
+
+                return ret;
+            },
+            [&]( const nlohmann::json& aJson )
+            {
+                m_netChainNetClasses.clear();
+
+                if( !aJson.is_object() )
+                    return;
+
+                for( const auto& pair : aJson.items() )
+                {
+                    wxString chain( pair.key().c_str(), wxConvUTF8 );
+                    wxString netclass = pair.value().get<wxString>();
+
+                    if( !netclass.IsEmpty() )
+                        m_netChainNetClasses[ std::move( chain ) ] = std::move( netclass );
+                }
+            },
+            {} ) );
+
+    // Let the save drop removed chain netclasses instead of merging them back in
+    m_params.back()->SetClearUnknownKeys();
+
     m_params.emplace_back( new PARAM_LAMBDA<nlohmann::json>( "netclass_assignments",
             [&]() -> nlohmann::json
             {
-                nlohmann::json ret = {};
+                nlohmann::json ret = nlohmann::json::object();
 
                 for( const auto& [netname, netclassNames] : m_netClassLabelAssignments )
                 {
@@ -309,10 +349,10 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
             },
             [&]( const nlohmann::json& aJson )
             {
+                m_netClassLabelAssignments.clear();
+
                 if( !aJson.is_object() )
                     return;
-
-                m_netClassLabelAssignments.clear();
 
                 for( const auto& pair : aJson.items() )
                 {
@@ -323,6 +363,9 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
                 }
             },
             {} ) );
+
+    // Let the save drop stale netclass assignments instead of merging them back in
+    m_params.back()->SetClearUnknownKeys();
 
     m_params.emplace_back( new PARAM_LAMBDA<nlohmann::json>( "netclass_patterns",
             [&]() -> nlohmann::json
@@ -343,10 +386,10 @@ NET_SETTINGS::NET_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
             },
             [&]( const nlohmann::json& aJson )
             {
+                m_netClassPatternAssignments.clear();
+
                 if( !aJson.is_array() )
                     return;
-
-                m_netClassPatternAssignments.clear();
 
                 for( const nlohmann::json& entry : aJson )
                 {
@@ -391,9 +434,41 @@ NET_SETTINGS::~NET_SETTINGS()
 
 bool NET_SETTINGS::operator==( const NET_SETTINGS& aOther ) const
 {
+    // m_netClasses maps name -> shared_ptr<NETCLASS>.  The default pair operator==
+    // would compare the shared_ptrs by pointer identity, missing in-place edits
+    // to the underlying NETCLASS (the UI's normal edit path mutates through the
+    // shared_ptr rather than swapping it).  Compare names and contents instead.
+    auto netclassEntryEqual = []( const auto& aLhs, const auto& aRhs )
+    {
+        if( aLhs.first != aRhs.first )
+            return false;
+
+        if( aLhs.second.get() == aRhs.second.get() )
+            return true;
+
+        if( !aLhs.second || !aRhs.second )
+            return false;
+
+        return aLhs.second->EqualsByPersistedFields( *aRhs.second );
+    };
+
     if( !std::equal( std::begin( m_netClasses ), std::end( m_netClasses ),
-                     std::begin( aOther.m_netClasses ), std::end( aOther.m_netClasses ) ) )
+                     std::begin( aOther.m_netClasses ), std::end( aOther.m_netClasses ),
+                     netclassEntryEqual ) )
         return false;
+
+    // m_defaultNetClass is held by shared_ptr and (per board.cpp / kicad_sexpr_parser.cpp
+    // setup paths) is mutated in place via GetDefaultNetclass()->SetClearance( ... ).
+    // shared_ptr identity is preserved across those edits, so a pointer-only check
+    // would silently drop the most common project edit.  Compare contents.
+    if( static_cast<bool>( m_defaultNetClass ) != static_cast<bool>( aOther.m_defaultNetClass ) )
+        return false;
+
+    if( m_defaultNetClass && aOther.m_defaultNetClass
+        && !m_defaultNetClass->EqualsByPersistedFields( *aOther.m_defaultNetClass ) )
+    {
+        return false;
+    }
 
     // m_netClassPatternAssignments stores std::unique_ptr<EDA_COMBINED_MATCHER>, so a naive
     // std::equal would compare matcher pointer identity and report two settings instances built
@@ -413,10 +488,10 @@ bool NET_SETTINGS::operator==( const NET_SETTINGS& aOther ) const
                      patternEqual ) )
         return false;
 
-    // m_netClassChainPatternAssignments is derived state, rebuilt from m_netChainClasses and
-    // board NETINFO on every netlist update.  Equality is defined by persisted inputs only;
-    // including the derived list here would mark the project dirty whenever a rebuild produced
-    // a transient ordering difference.
+    // m_netClassChainPatternAssignments is derived state, rebuilt from m_netChainNetClasses and
+    // the current chain membership.  Equality is defined by persisted inputs only; including the
+    // derived list here would mark the project dirty whenever a rebuild produced a transient
+    // ordering difference.
 
     if( !std::equal( std::begin( m_netClassLabelAssignments ),
                      std::end( m_netClassLabelAssignments ),
@@ -432,7 +507,42 @@ bool NET_SETTINGS::operator==( const NET_SETTINGS& aOther ) const
     if( m_netChainClasses != aOther.m_netChainClasses )
         return false;
 
+    if( m_netChainNetClasses != aOther.m_netChainNetClasses )
+        return false;
+
     return true;
+}
+
+
+void NET_SETTINGS::CopyFrom( NET_SETTINGS& aOther )
+{
+    if( &aOther == this )
+        return;
+
+    // Flush the source's live field state into its JSON cache so the cache
+    // mirrors what we want to copy.
+    aOther.Store();
+
+    // CloneFrom() copies the JSON tree but leaves m_parent / m_path untouched,
+    // which is what we need: this instance must stay attached to its host
+    // project file so SaveToFile() walks the right m_nested_settings entry.
+    Internals()->CloneFrom( *aOther.Internals() );
+
+    // Repopulate our in-memory NETCLASS / pattern / color state from the cloned
+    // JSON.  Load() rebuilds m_defaultNetClass, m_netClasses, fresh
+    // EDA_COMBINED_MATCHER instances for m_netClassPatternAssignments, and the
+    // remaining maps, decoupling our instance from aOther's lifetime.
+    Load();
+
+    // Load() repopulates persisted state but doesn't clear the derived caches.
+    // Drop them so stale lookups from this instance's pre-CopyFrom life
+    // (composite resolutions, implicit netclasses, chain-derived patterns
+    // rebuilt on every netlist update, and the per-net effective-class cache)
+    // don't survive the swap.
+    m_compositeNetClasses.clear();
+    m_impicitNetClasses.clear();
+    m_netClassChainPatternAssignments.clear();
+    ClearAllCaches();
 }
 
 
@@ -557,7 +667,7 @@ void NET_SETTINGS::SetDefaultNetclass( std::shared_ptr<NETCLASS> netclass )
 }
 
 
-std::shared_ptr<NETCLASS> NET_SETTINGS::GetDefaultNetclass()
+std::shared_ptr<NETCLASS> NET_SETTINGS::GetDefaultNetclass() const
 {
     return m_defaultNetClass;
 }
@@ -655,6 +765,37 @@ void NET_SETTINGS::SetNetclassPatternAssignment( const wxString& pattern, const 
 }
 
 
+/**
+ * Tell a plain pattern from one that has to be matched. These are the characters the netclass
+ * matchers give a meaning to. A pattern with none of them matches itself and nothing else.
+ */
+static bool isLiteralPattern( const wxString& aPattern )
+{
+    static const wxString special = wxT( ".*+?^${}()|[]/\\" );
+
+    return !aPattern.IsEmpty() && aPattern.find_first_of( special ) == wxString::npos;
+}
+
+
+void NET_SETTINGS::buildPatternIndex()
+{
+    m_literalPatternIndex.clear();
+    m_patternsNeedingMatch.clear();
+
+    for( size_t ii = 0; ii < m_netClassPatternAssignments.size(); ++ii )
+    {
+        const auto& [matcher, netclassName] = m_netClassPatternAssignments[ii];
+
+        if( matcher && isLiteralPattern( matcher->GetPattern() ) )
+            m_literalPatternIndex[matcher->GetPattern()].push_back( netclassName );
+        else
+            m_patternsNeedingMatch.push_back( ii );
+    }
+
+    m_patternIndexValid = true;
+}
+
+
 void NET_SETTINGS::addSinglePatternAssignment( const wxString& pattern, const wxString& netclass )
 {
     // Avoid exact duplicates - these shouldn't cause problems, due to later de-duplication
@@ -682,6 +823,9 @@ void NET_SETTINGS::SetNetclassPatternAssignments(
 std::vector<std::pair<std::unique_ptr<EDA_COMBINED_MATCHER>, wxString>>&
 NET_SETTINGS::GetNetclassPatternAssignments()
 {
+    // The caller can rewrite the list through this reference, so the index may no longer fit it.
+    m_patternIndexValid = false;
+
     return m_netClassPatternAssignments;
 }
 
@@ -689,25 +833,31 @@ NET_SETTINGS::GetNetclassPatternAssignments()
 void NET_SETTINGS::ClearNetclassPatternAssignments()
 {
     m_netClassPatternAssignments.clear();
+    m_patternIndexValid = false;
 }
 
 
-void NET_SETTINGS::SetChainPatternAssignment( const wxString& pattern, const wxString& netclass )
+void NET_SETTINGS::SetChainPatternAssignment( NET_CHAIN_SOURCE aSource, const wxString& pattern,
+                                              const wxString& netclass )
 {
     ForEachBusMember( pattern,
                       [&]( const wxString& memberPattern )
                       {
-                          addSingleChainPatternAssignment( memberPattern, netclass );
+                          addSingleChainPatternAssignment( aSource, memberPattern, netclass );
                       } );
 
     ClearAllCaches();
 }
 
 
-void NET_SETTINGS::addSingleChainPatternAssignment( const wxString& pattern,
+void NET_SETTINGS::addSingleChainPatternAssignment( NET_CHAIN_SOURCE aSource,
+                                                    const wxString& pattern,
                                                     const wxString& netclass )
 {
-    for( auto& assignment : m_netClassChainPatternAssignments )
+    std::vector<std::pair<std::unique_ptr<EDA_COMBINED_MATCHER>, wxString>>& assignments =
+            m_netClassChainPatternAssignments[aSource];
+
+    for( auto& assignment : assignments )
     {
         if( !assignment.first )
             continue;
@@ -716,33 +866,51 @@ void NET_SETTINGS::addSingleChainPatternAssignment( const wxString& pattern,
             return;
     }
 
-    m_netClassChainPatternAssignments.push_back(
+    assignments.push_back(
             { std::make_unique<EDA_COMBINED_MATCHER>( pattern, CTX_NETCLASS ), netclass } );
 }
 
 
-void NET_SETTINGS::ClearChainPatternAssignments()
+void NET_SETTINGS::ClearChainPatternAssignments( NET_CHAIN_SOURCE aSource )
 {
-    m_netClassChainPatternAssignments.clear();
+    m_netClassChainPatternAssignments[aSource].clear();
     ClearAllCaches();
 }
 
 
 void NET_SETTINGS::ClearCacheForNet( const wxString& netName )
 {
-    if( m_effectiveNetclassCache.count( netName ) )
+    std::set<wxString> pending{ netName };
+
+    while( !pending.empty() )
     {
-        wxString compositeNetclassName = m_effectiveNetclassCache[netName]->GetName();
-        m_compositeNetClasses.erase( compositeNetclassName );
-        m_effectiveNetclassCache.erase( netName );
+        const wxString name = *pending.begin();
+        pending.erase( pending.begin() );
+        auto cached = m_effectiveNetclassCache.find( name );
+
+        if( cached != m_effectiveNetclassCache.end() )
+        {
+            m_compositeNetClasses.erase( cached->second->GetName() );
+            m_effectiveNetclassCache.erase( cached );
+        }
+
+        m_netclassBusMembers.erase( name );
+
+        for( const auto& [bus, members] : m_netclassBusMembers )
+        {
+            if( members.contains( name ) )
+                pending.insert( bus );
+        }
     }
 }
 
 
 void NET_SETTINGS::ClearAllCaches()
 {
+    m_patternIndexValid = false;
     m_effectiveNetclassCache.clear();
     m_compositeNetClasses.clear();
+    m_netclassBusMembers.clear();
 }
 
 
@@ -761,6 +929,98 @@ const std::map<wxString, KIGFX::COLOR4D>& NET_SETTINGS::GetNetColorAssignments()
 void NET_SETTINGS::ClearNetColorAssignments()
 {
     m_netColorAssignments.clear();
+}
+
+
+bool NET_SETTINGS::RenameNetPathPrefix( const wxString& aOldPrefix, const wxString& aNewPrefix )
+{
+    if( aOldPrefix.IsEmpty() || aOldPrefix == aNewPrefix )
+        return false;
+
+    bool changed = false;
+
+    // Patterns hold the path as plain text, so swap the leading prefix and rebuild the matcher.
+    for( auto& [matcher, netclass] : m_netClassPatternAssignments )
+    {
+        const wxString pattern = matcher->GetPattern();
+
+        if( pattern.StartsWith( aOldPrefix ) )
+        {
+            wxString updated = aNewPrefix + pattern.Mid( aOldPrefix.length() );
+            matcher = std::make_unique<EDA_COMBINED_MATCHER>( updated, CTX_NETCLASS );
+            changed = true;
+        }
+    }
+
+    // Net color keys are full net names, which carry the path too.
+    std::map<wxString, KIGFX::COLOR4D> updatedColors;
+
+    for( const auto& [netName, color] : m_netColorAssignments )
+    {
+        if( netName.StartsWith( aOldPrefix ) )
+        {
+            updatedColors[aNewPrefix + netName.Mid( aOldPrefix.length() )] = color;
+            changed = true;
+        }
+        else
+        {
+            updatedColors[netName] = color;
+        }
+    }
+
+    if( changed )
+    {
+        m_netColorAssignments = std::move( updatedColors );
+        ClearAllCaches();
+    }
+
+    return changed;
+}
+
+
+bool NET_SETTINGS::RenameNets( const std::map<wxString, wxString>& aNewNames )
+{
+    if( aNewNames.empty() )
+        return false;
+
+    bool changed = false;
+
+    // Only an exact-net pattern names one net; a wildcard may still match after the rename.
+    for( auto& [matcher, netclass] : m_netClassPatternAssignments )
+    {
+        auto rename = aNewNames.find( matcher->GetPattern() );
+
+        if( rename != aNewNames.end() && rename->second != rename->first )
+        {
+            matcher = std::make_unique<EDA_COMBINED_MATCHER>( rename->second, CTX_NETCLASS );
+            changed = true;
+        }
+    }
+
+    std::map<wxString, KIGFX::COLOR4D> updatedColors;
+
+    for( const auto& [netName, color] : m_netColorAssignments )
+    {
+        auto rename = aNewNames.find( netName );
+
+        if( rename != aNewNames.end() && rename->second != netName )
+        {
+            updatedColors[rename->second] = color;
+            changed = true;
+        }
+        else
+        {
+            updatedColors[netName] = color;
+        }
+    }
+
+    if( changed )
+    {
+        m_netColorAssignments = std::move( updatedColors );
+        ClearAllCaches();
+    }
+
+    return changed;
 }
 
 
@@ -848,6 +1108,16 @@ std::shared_ptr<NETCLASS> NET_SETTINGS::GetEffectiveNetClass( const wxString& aN
     }
 
     // Now find any pattern-matched netclass assignments (user + chain-derived)
+    auto addNetclassByName = [&]( const wxString& netclassName )
+    {
+        std::shared_ptr<NETCLASS> netclass = getExplicitNetclass( netclassName );
+
+        if( netclass )
+            resolvedNetclasses.insert( std::move( netclass ) );
+        else
+            resolvedNetclasses.insert( getOrAddImplicitNetcless( netclassName ) );
+    };
+
     auto applyPatternList =
             [&]( const std::vector<std::pair<std::unique_ptr<EDA_COMBINED_MATCHER>, wxString>>&
                          patterns )
@@ -855,19 +1125,29 @@ std::shared_ptr<NETCLASS> NET_SETTINGS::GetEffectiveNetClass( const wxString& aN
                 for( const auto& [matcher, netclassName] : patterns )
                 {
                     if( matcher->StartsWith( aNetName ) )
-                    {
-                        std::shared_ptr<NETCLASS> netclass = getExplicitNetclass( netclassName );
-
-                        if( netclass )
-                            resolvedNetclasses.insert( std::move( netclass ) );
-                        else
-                            resolvedNetclasses.insert( getOrAddImplicitNetcless( netclassName ) );
-                    }
+                        addNetclassByName( netclassName );
                 }
             };
 
-    applyPatternList( m_netClassPatternAssignments );
-    applyPatternList( m_netClassChainPatternAssignments );
+    if( !m_patternIndexValid )
+        buildPatternIndex();
+
+    if( auto lit = m_literalPatternIndex.find( aNetName ); lit != m_literalPatternIndex.end() )
+    {
+        for( const wxString& netclassName : lit->second )
+            addNetclassByName( netclassName );
+    }
+
+    for( size_t idx : m_patternsNeedingMatch )
+    {
+        const auto& [matcher, netclassName] = m_netClassPatternAssignments[idx];
+
+        if( matcher->StartsWith( aNetName ) )
+            addNetclassByName( netclassName );
+    }
+
+    for( const auto& [source, chainPatterns] : m_netClassChainPatternAssignments )
+        applyPatternList( chainPatterns );
 
     // Handle zero resolved netclasses
     if( resolvedNetclasses.size() == 0 )
@@ -891,6 +1171,9 @@ std::shared_ptr<NETCLASS> NET_SETTINGS::GetEffectiveNetClass( const wxString& aN
                               if( !allSameNetclass )
                                   return;
 
+                              // The first disagreeing pair suffices: later members cannot change
+                              // the result while that pair remains unequal.
+                              m_netclassBusMembers[aNetName].insert( member );
                               std::shared_ptr<NETCLASS> memberNc = GetEffectiveNetClass( member );
 
                               if( !sharedNetclass )
@@ -918,10 +1201,7 @@ std::shared_ptr<NETCLASS> NET_SETTINGS::GetEffectiveNetClass( const wxString& aN
     // Make and cache the effective netclass. Note that makeEffectiveNetclass will add the default
     // netclass to resolvedNetclasses if it is needed to complete the netclass paramters set. It
     // will also sort resolvedNetclasses by priority order.
-    std::vector<NETCLASS*> netclassPtrs;
-
-    for( const std::shared_ptr<NETCLASS>& nc : resolvedNetclasses )
-        netclassPtrs.push_back( nc.get() );
+    std::vector<std::shared_ptr<NETCLASS>> netclassPtrs( resolvedNetclasses.begin(), resolvedNetclasses.end() );
 
     wxString name;
     name.Printf( "Effective for net: %s", aNetName );
@@ -936,7 +1216,7 @@ std::shared_ptr<NETCLASS> NET_SETTINGS::GetEffectiveNetClass( const wxString& aN
     }
     else
     {
-        effectiveNetclass->SetConstituentNetclasses( std::move( netclassPtrs ) );
+        effectiveNetclass->SetConstituentOwners( std::move( netclassPtrs ) );
 
         m_compositeNetClasses[effectiveNetclass->GetName()] = effectiveNetclass;
         m_effectiveNetclassCache[aNetName] = effectiveNetclass;
@@ -951,7 +1231,7 @@ void NET_SETTINGS::RecomputeEffectiveNetclasses()
     for( auto& [ncName, nc] : m_compositeNetClasses )
     {
         // Note this needs to be a copy in case we now need to add the default netclass
-        std::vector<NETCLASS*> constituents = nc->GetConstituentNetclasses();
+        std::vector<std::shared_ptr<NETCLASS>> constituents = nc->GetConstituentOwners();
 
         wxASSERT( constituents.size() > 0 );
 
@@ -964,18 +1244,18 @@ void NET_SETTINGS::RecomputeEffectiveNetclasses()
         // Remake the netclass from original constituents
         nc->ResetParameters();
         makeEffectiveNetclass( nc, constituents );
-        nc->SetConstituentNetclasses( std::move( constituents ) );
+        nc->SetConstituentOwners( std::move( constituents ) );
     }
 }
 
 
-void NET_SETTINGS::makeEffectiveNetclass( std::shared_ptr<NETCLASS>& effectiveNetclass,
-                                          std::vector<NETCLASS*>&    constituentNetclasses ) const
+void NET_SETTINGS::makeEffectiveNetclass( std::shared_ptr<NETCLASS>&               effectiveNetclass,
+                                          std::vector<std::shared_ptr<NETCLASS>>& constituentNetclasses ) const
 {
     // Sort the resolved netclasses by priority (highest first), with same-priority netclasses
     // ordered alphabetically
     std::sort( constituentNetclasses.begin(), constituentNetclasses.end(),
-               []( NETCLASS* nc1, NETCLASS* nc2 )
+               []( const std::shared_ptr<NETCLASS>& nc1, const std::shared_ptr<NETCLASS>& nc2 )
                {
                    int p1 = nc1->GetPriority();
                    int p2 = nc2->GetPriority();
@@ -992,7 +1272,7 @@ void NET_SETTINGS::makeEffectiveNetclass( std::shared_ptr<NETCLASS>& effectiveNe
     // Iterate from lowest priority netclass and fill effective netclass parameters
     for( auto itr = constituentNetclasses.rbegin(); itr != constituentNetclasses.rend(); ++itr )
     {
-        NETCLASS* nc = *itr;
+        NETCLASS* nc = itr->get();
 
         if( nc->HasClearance() )
         {
@@ -1097,7 +1377,7 @@ void NET_SETTINGS::makeEffectiveNetclass( std::shared_ptr<NETCLASS>& effectiveNe
 
     // Fill in any required defaults
     if( addMissingDefaults( effectiveNetclass.get() ) )
-        constituentNetclasses.push_back( m_defaultNetClass.get() );
+        constituentNetclasses.push_back( m_defaultNetClass );
 }
 
 
@@ -1267,6 +1547,9 @@ bool NET_SETTINGS::ParseBusVector( const wxString& aBus, wxString* aName,
     int      braceNesting = 0;
     bool     fmtWrapsName = false;
     bool     inQuotes = false;
+    bool     parsedEnd = false;
+    bool     padded = false;
+    size_t   width = 0;
 
     prefix.reserve( busLen );
 
@@ -1374,7 +1657,11 @@ bool NET_SETTINGS::ParseBusVector( const wxString& aBus, wxString* aName,
     {
         if( aBus[i] == '.' && i + 1 < busLen && aBus[i+1] == '.' )
         {
-            tmp.ToLong( &begin );
+            if( tmp.IsEmpty() || !tmp.ToLong( &begin ) )
+                return false;
+
+            width = tmp.length();
+            padded = width > 1 && tmp[0] == '0';
             i += 2;
             break;
         }
@@ -1396,7 +1683,12 @@ bool NET_SETTINGS::ParseBusVector( const wxString& aBus, wxString* aName,
     {
         if( aBus[i] == ']' )
         {
-            tmp.ToLong( &end );
+            if( tmp.IsEmpty() || !tmp.ToLong( &end ) )
+                return false;
+
+            padded |= tmp.length() > 1 && tmp[0] == '0';
+            width = std::max( width, tmp.length() );
+            parsedEnd = true;
             ++i;
             break;
         }
@@ -1406,6 +1698,9 @@ bool NET_SETTINGS::ParseBusVector( const wxString& aBus, wxString* aName,
 
         tmp += aBus[i];
     }
+
+    if( !parsedEnd )
+        return false;
 
     // Parse suffix
     //
@@ -1441,13 +1736,21 @@ bool NET_SETTINGS::ParseBusVector( const wxString& aBus, wxString* aName,
 
     if( aMemberList )
     {
-        for( long idx = begin; idx <= end; ++idx )
+        // We can overflow the counter with the increment, so idx <= end is not safe here.
+        for( long idx = begin;; ++idx )
         {
+            wxString number;
+            number << idx;
             wxString str = prefix;
-            str << idx;
-            str << suffix;
 
+            if( padded && number.length() < width )
+                str += wxString( '0', width - number.length() );
+
+            str << number << suffix;
             aMemberList->emplace_back( str );
+
+            if( idx == end )
+                break;
         }
     }
 
@@ -1456,7 +1759,7 @@ bool NET_SETTINGS::ParseBusVector( const wxString& aBus, wxString* aName,
 
 
 bool NET_SETTINGS::ParseBusGroup( const wxString& aGroup, wxString* aName,
-                                  std::vector<wxString>* aMemberList )
+                                  std::vector<wxString>* aMemberList, size_t* aPrefixEnd )
 {
     size_t   groupLen = aGroup.length();
     size_t   i = 0;
@@ -1556,6 +1859,8 @@ bool NET_SETTINGS::ParseBusGroup( const wxString& aGroup, wxString* aName,
     if( aName )
         *aName = prefix;
 
+    const size_t prefixEnd = i;
+
     // Parse members
     //
     i++;  // '{' character
@@ -1618,6 +1923,9 @@ bool NET_SETTINGS::ParseBusGroup( const wxString& aGroup, wxString* aName,
             {
                 if( aMemberList && !tmp.IsEmpty() )
                     aMemberList->push_back( EscapeString( escapeSpacesForBus( tmp ), CTX_NETNAME ) );
+
+                if( aPrefixEnd )
+                    *aPrefixEnd = prefixEnd;
 
                 return true;
             }

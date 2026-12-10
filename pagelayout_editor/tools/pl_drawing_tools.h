@@ -15,20 +15,19 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef PL_DRAWING_TOOLS_H
 #define PL_DRAWING_TOOLS_H
 
+#include <memory>
+
 #include <tool/tool_interactive.h>
 #include <tool/tool_menu.h>
 #include <view/view.h>
 
+class DS_DATA_ITEM;
 class PL_EDITOR_FRAME;
 class PL_SELECTION_TOOL;
 
@@ -41,7 +40,7 @@ class PL_DRAWING_TOOLS : public TOOL_INTERACTIVE
 {
 public:
     PL_DRAWING_TOOLS();
-    ~PL_DRAWING_TOOLS() {}
+    ~PL_DRAWING_TOOLS();
 
     /// @copydoc TOOL_INTERACTIVE::Init()
     bool Init() override;
@@ -52,13 +51,18 @@ public:
     int DrawShape( const TOOL_EVENT& aEvent );
     int PlaceItem( const TOOL_EVENT& aEvent );
 
+    /// Import a graphics file as drawing sheet items.
+    int PlaceImportedGraphics( const TOOL_EVENT& aEvent );
+
 private:
-    ///< Set up handlers for various events.
+    /// Set up handlers for various events.
     void setTransitions() override;
 
 private:
     PL_EDITOR_FRAME*   m_frame;
     PL_SELECTION_TOOL* m_selectionTool;
+
+    std::unique_ptr<DS_DATA_ITEM> m_pendingItem;
 };
 
 #endif /* PL_DRAWING_TOOLS_H */

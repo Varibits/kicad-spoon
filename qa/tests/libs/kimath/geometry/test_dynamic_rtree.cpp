@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
@@ -741,6 +737,114 @@ BOOST_AUTO_TEST_CASE( BulkLoadCorrectnessVsBruteForce )
 }
 
 
+// The 3D index used for connectivity leans on the generic Morton branch of the curve.
+// A 64-bit index holds only 21 bits per axis in 3D, so it has to carry the most
+// significant bits of each coordinate; carrying the low ones orders on noise.
+BOOST_AUTO_TEST_CASE( MortonIndexOrdersOnHighBits )
+{
+    const uint32_t origin[3] = { 0, 0, 0 };
+
+    for( int dim = 0; dim < 3; ++dim )
+    {
+        uint32_t topBitSet[3] = { 0, 0, 0 };
+        topBitSet[dim] = 0x80000000u;
+
+        BOOST_CHECK( HilbertND2D<3>( 32, origin ) != HilbertND2D<3>( 32, topBitSet ) );
+    }
+
+    // Halves of the coordinate space must not interleave along the curve
+    const uint32_t nearHalf[3] = { 0x10000000u, 0x20000000u, 0x30000000u };
+    const uint32_t farHalf[3] = { 0x90000000u, 0xA0000000u, 0xB0000000u };
+
+    BOOST_CHECK( HilbertND2D<3>( 32, nearHalf ) < HilbertND2D<3>( 32, farHalf ) );
+}
+
+
+// The connectivity index is a 3D tree, and 3D takes the generic branch of both the
+// space-filling curve and the bulk packing loop.
+BOOST_AUTO_TEST_CASE( BulkLoad3DCorrectnessVsBruteForce )
+{
+    const int                          N = 4000;
+    std::mt19937                       rng( 12345 );
+    std::uniform_int_distribution<int> coordDist( 0, 100000 );
+    std::uniform_int_distribution<int> sizeDist( 100, 5000 );
+    std::uniform_int_distribution<int> layerDist( 0, 31 );
+
+    struct ITEM
+    {
+        int min[3];
+        int max[3];
+        int id;
+    };
+
+    std::vector<ITEM> items( N );
+
+    for( int i = 0; i < N; ++i )
+    {
+        items[i].min[0] = layerDist( rng );
+        items[i].max[0] = items[i].min[0] + layerDist( rng ) / 8;
+        items[i].min[1] = coordDist( rng );
+        items[i].min[2] = coordDist( rng );
+        items[i].max[1] = items[i].min[1] + sizeDist( rng );
+        items[i].max[2] = items[i].min[2] + sizeDist( rng );
+        items[i].id = i;
+    }
+
+    DYNAMIC_RTREE<int, int, 3>                          tree;
+    std::vector<DYNAMIC_RTREE<int, int, 3>::BULK_ENTRY> entries;
+    entries.reserve( N );
+
+    for( const ITEM& item : items )
+    {
+        entries.push_back( { { item.min[0], item.min[1], item.min[2] },
+                             { item.max[0], item.max[1], item.max[2] },
+                             item.id } );
+    }
+
+    tree.BulkLoad( entries );
+
+    BOOST_CHECK_EQUAL( tree.size(), static_cast<size_t>( N ) );
+
+    // Every entry must survive the load exactly once
+    std::set<int> allViaIter;
+
+    for( int val : tree )
+        allViaIter.insert( val );
+
+    BOOST_CHECK_EQUAL( allViaIter.size(), static_cast<size_t>( N ) );
+
+    const int QUERIES = 200;
+
+    for( int q = 0; q < QUERIES; ++q )
+    {
+        int qMin[3] = { layerDist( rng ), coordDist( rng ), coordDist( rng ) };
+        int qMax[3] = { qMin[0] + 2, qMin[1] + sizeDist( rng ) * 5, qMin[2] + sizeDist( rng ) * 5 };
+
+        std::set<int> expected;
+
+        for( const ITEM& item : items )
+        {
+            bool overlaps = true;
+
+            for( int d = 0; d < 3; ++d )
+            {
+                if( item.min[d] > qMax[d] || item.max[d] < qMin[d] )
+                    overlaps = false;
+            }
+
+            if( overlaps )
+                expected.insert( item.id );
+        }
+
+        std::set<int> actual;
+        auto collect = [&actual]( int val ) { actual.insert( val ); return true; };
+        tree.Search( qMin, qMax, collect );
+
+        BOOST_CHECK( actual == expected );
+    }
+}
+
+
 BOOST_AUTO_TEST_CASE( BulkLoadThenInsertAndRemove )
 {
     const int N = 500;
@@ -875,6 +979,34 @@ BOOST_AUTO_TEST_CASE( CloneSharesData )
     clone.Search( sMin, sMax, collectClone );
 
     BOOST_CHECK( origResults == cloneResults );
+}
+
+
+BOOST_AUTO_TEST_CASE( EarlyTermination )
+{
+    COW_RTREE<intptr_t, int, 2> tree;
+
+    // Span several leaves so the stop must unwind past sibling subtrees
+    for( int i = 0; i < 100; ++i )
+    {
+        int min[2] = { 0, 0 };
+        int max[2] = { 100, 100 };
+        tree.Insert( min, max, static_cast<intptr_t>( i ) );
+    }
+
+    int count = 0;
+
+    auto stopAfter5 = [&count]( intptr_t )
+    {
+        count++;
+        return count < 5;
+    };
+
+    int sMin[2] = { 0, 0 };
+    int sMax[2] = { 100, 100 };
+    tree.Search( sMin, sMax, stopAfter5 );
+
+    BOOST_CHECK_EQUAL( count, 5 );
 }
 
 
@@ -1025,6 +1157,10 @@ BOOST_AUTO_TEST_CASE( CloneIterator )
         cloneItems.insert( val );
 
     BOOST_CHECK_EQUAL( cloneItems.size(), 50 );
+
+    auto second = clone.begin();
+    ++second;
+    BOOST_CHECK( clone.begin() != second );
 }
 
 
@@ -1047,6 +1183,81 @@ BOOST_AUTO_TEST_CASE( MoveSemantics )
 
     // Original tree should be unaffected
     BOOST_CHECK_EQUAL( tree.size(), 30 );
+
+    int min[2] = { 100, 100 };
+    int max[2] = { 101, 101 };
+    clone.Insert( min, max, 100 );
+    BOOST_CHECK_EQUAL( clone.size(), 1 );
+}
+
+
+// Inserts beyond a bulk-loaded extent must stay reachable without deepening the tree
+BOOST_AUTO_TEST_CASE( InsertAfterBulkLoadStaysBalancedAndReachable )
+{
+    COW_RTREE<intptr_t, int, 2>                          tree;
+    std::vector<COW_RTREE<intptr_t, int, 2>::BULK_ENTRY> entries;
+
+    for( intptr_t i = 0; i < 4096; ++i )
+    {
+        int x = static_cast<int>( i % 64 ) * 100;
+        int y = static_cast<int>( i / 64 ) * 100;
+        entries.push_back( { { x, y }, { x + 50, y + 50 }, i } );
+    }
+
+    tree.BulkLoad( entries );
+
+    // Marching left keeps each new item in the retained half of its split
+    for( intptr_t i = 0; i < 1000; ++i )
+    {
+        int min[2] = { -100 - static_cast<int>( i ) * 100, 0 };
+        int max[2] = { min[0] + 50, 50 };
+        tree.Insert( min, max, 4096 + i );
+
+        int  hits = 0;
+        auto own = [&]( intptr_t aVal )
+        {
+            hits += ( aVal == 4096 + i );
+            return true;
+        };
+
+        tree.Search( min, max, own );
+        BOOST_REQUIRE_EQUAL( hits, 1 );
+    }
+
+    BOOST_CHECK_LE( tree.Height(), 5 );
+}
+
+
+// Remove must find an item by identity when its box has changed
+BOOST_AUTO_TEST_CASE( RemoveFindsItemOutsideGivenBox )
+{
+    COW_RTREE<intptr_t, int, 2> tree;
+
+    for( intptr_t i = 0; i < 100; ++i )
+    {
+        int min[2] = { static_cast<int>( i ) * 10, 0 };
+        int max[2] = { min[0] + 5, 5 };
+        tree.Insert( min, max, i );
+    }
+
+    auto clone = tree.Clone();
+
+    int movedMin[2] = { 5000, 5000 };
+    int movedMax[2] = { 5005, 5005 };
+    BOOST_CHECK( clone.Remove( movedMin, movedMax, 42 ) );
+    BOOST_CHECK_EQUAL( clone.size(), 99 );
+
+    std::set<intptr_t> parentItems;
+    std::set<intptr_t> cloneItems;
+
+    for( intptr_t val : tree )
+        parentItems.insert( val );
+
+    for( intptr_t val : clone )
+        cloneItems.insert( val );
+
+    BOOST_CHECK( !cloneItems.count( 42 ) );
+    BOOST_CHECK( parentItems.count( 42 ) );
 }
 
 

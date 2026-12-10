@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef  _PL_EDITOR_FRAME_H
@@ -35,7 +31,7 @@
 #include <memory>
 
 class PL_DRAW_PANEL_GAL;
-class PROPERTIES_FRAME;
+class PL_PROPERTIES_PANEL;
 class DS_DATA_ITEM;
 class wxChoice;
 
@@ -54,7 +50,7 @@ public:
     PL_EDITOR_FRAME( KIWAY* aKiway, wxWindow* aParent );
     ~PL_EDITOR_FRAME();
 
-    PROPERTIES_FRAME* GetPropertiesFrame() { return m_propertiesPagelayout; }
+    PL_PROPERTIES_PANEL* GetPropertiesPanel() { return m_propertiesPagelayout; }
 
     /**
      * Show the dialog displaying the list of DS_DATA_ITEM items in the page layout
@@ -112,7 +108,7 @@ public:
     SELECTION& GetCurrentSelection() override;
 
     const VECTOR2I& GetGridOrigin() const override { return m_grid_origin; }
-    void SetGridOrigin( const VECTOR2I& aPoint ) override { m_grid_origin = aPoint; }
+    void            SetGridOrigin( const VECTOR2I& aPoint ) override;
 
     /**
      * Calculate the position (in page, in iu) of the corner used as coordinate origin
@@ -199,14 +195,19 @@ public:
     void HardRedraw() override;
 
     /**
-     * Add a new item to the drawing sheet item list.
+     * Create a new item and build its draw items in the view. The caller is responsible
+     * for adding the item to the model.
      *
-     * @param aType is the type of item:
-     *  DS_TEXT, DS_SEGMENT, DS_RECT, DS_POLYPOLYGON
-     * @param aIdx is the position in list to insert the new item.
+     * @param aType is the type of item DS_TEXT, DS_SEGMENT, DS_RECT, DS_POLYPOLYGON.
      * @return a reference to the new item.
      */
-    DS_DATA_ITEM* AddDrawingSheetItem( int aType );
+    DS_DATA_ITEM* CreateDrawingSheetItem( int aType );
+
+    /**
+     * Rebuild a data item's draw items in the live view, with the same text expansion
+     * context a full rebuild uses.
+     */
+    void SyncDataItem( DS_DATA_ITEM* aItem );
 
     /**
      * Must be called after a change in order to set the "modify" flag.
@@ -261,7 +262,7 @@ private:
 
 protected:
     /// The last filename chosen to be proposed to the user
-    PROPERTIES_FRAME* m_propertiesPagelayout;
+    PL_PROPERTIES_PANEL* m_propertiesPagelayout;
 
 private:
     PL_EDITOR_LAYOUT  m_pageLayout;

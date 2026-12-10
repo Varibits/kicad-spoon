@@ -14,19 +14,15 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
 
 #include <dialog_gen_footprint_position_file_base.h>
+#include <jobs/job_export_pcb_pos.h>
 
 class PCB_EDIT_FRAME;
-class JOB_EXPORT_PCB_POS;
 
 /**
  * The dialog to create footprint position files and choose options (one or 2 files, units
@@ -42,7 +38,6 @@ public:
     bool TransferDataToWindow() override;
 
 private:
-    void onOutputDirectoryBrowseClicked( wxCommandEvent& event ) override;
     void onGenerate( wxCommandEvent& event ) override;
 
     void onUpdateUIUnits( wxUpdateUIEvent& event ) override;
@@ -51,6 +46,14 @@ private:
     void onUpdateUInegXcoord( wxUpdateUIEvent& event ) override;
     void onUpdateUIExcludeTH( wxUpdateUIEvent& event ) override;
     void onUpdateUIincludeBoardEdge( wxUpdateUIEvent& event ) override;
+
+    /**
+     * Enable the checkbox that raised @a aEvent, clearing it when the selected output format
+     * cannot apply the option it controls.
+     */
+    void updateOptionCheckbox( wxUpdateUIEvent& aEvent, bool aSupported );
+
+    JOB_EXPORT_PCB_POS::FORMAT selectedFormat() const;
 
     /**
      * Creates files in text or csv format

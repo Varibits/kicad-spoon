@@ -14,29 +14,25 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#ifndef TOOLS_AUTOPLACE_TOOL_H
-#define TOOLS_AUTOPLACE_TOOL_H
+#pragma once
 
 #include <tools/pcb_tool_base.h>
 
 
 /**
- * Tool responsible for automagic placement of components.
+ * Tool responsible for automagic placement of footprints.
  */
 class AUTOPLACE_TOOL : public PCB_TOOL_BASE
 {
 public:
     AUTOPLACE_TOOL();
-    ~AUTOPLACE_TOOL();
+    ~AUTOPLACE_TOOL() {}
 
-    ///< Bind handlers to corresponding TOOL_ACTIONs.
+protected:
+    /// Bind handlers to corresponding TOOL_ACTIONs.
     void setTransitions() override;
 
 private:
@@ -45,6 +41,3 @@ private:
     int autoplaceSelected( const TOOL_EVENT& aEvent );
     int autoplaceOffboard( const TOOL_EVENT& aEvent );
 };
-
-
-#endif // TOOLS_AUTOPLACE_TOOL_H

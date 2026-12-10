@@ -1,5 +1,5 @@
 ///////////////////////////////////////////////////////////////////////////
-// C++ code generated with wxFormBuilder (version 4.2.1-0-g80c4cb6a-dirty)
+// C++ code generated with wxFormBuilder (version 4.2.1-0-g80c4cb6)
 // http://www.wxformbuilder.org/
 //
 // PLEASE DO *NOT* EDIT THIS FILE!
@@ -10,7 +10,7 @@
 #include <wx/artprov.h>
 #include <wx/xrc/xmlres.h>
 #include <wx/intl.h>
-class STD_BITMAP_BUTTON;
+class WX_FILEPICKERCTRL;
 
 #include "dialog_shim.h"
 #include <wx/string.h>
@@ -19,14 +19,13 @@ class STD_BITMAP_BUTTON;
 #include <wx/font.h>
 #include <wx/colour.h>
 #include <wx/settings.h>
-#include <wx/textctrl.h>
-#include <wx/bmpbuttn.h>
+#include <wx/filepicker.h>
+#include <wx/sizer.h>
+#include <wx/checkbox.h>
+#include <wx/button.h>
 #include <wx/bitmap.h>
 #include <wx/image.h>
 #include <wx/icon.h>
-#include <wx/button.h>
-#include <wx/sizer.h>
-#include <wx/checkbox.h>
 #include <wx/dialog.h>
 
 ///////////////////////////////////////////////////////////////////////////
@@ -40,8 +39,7 @@ class DIALOG_SCH_IMPORT_SETTINGS_BASE : public DIALOG_SHIM
 
 	protected:
 		wxBoxSizer* m_MainSizer;
-		wxTextCtrl* m_filePathCtrl;
-		STD_BITMAP_BUTTON* m_browseButton;
+		WX_FILEPICKERCTRL* m_filePickerCtrl;
 		wxBoxSizer* m_buttonsSizer;
 		wxButton* m_selectAllButton;
 		wxStdDialogButtonSizer* m_sdbSizer1;
@@ -49,7 +47,7 @@ class DIALOG_SCH_IMPORT_SETTINGS_BASE : public DIALOG_SHIM
 		wxButton* m_sdbSizer1Cancel;
 
 		// Virtual event handlers, override them in your derived class
-		virtual void OnBrowseClicked( wxCommandEvent& event ) { event.Skip(); }
+		virtual void OnCheckboxClicked( wxCommandEvent& event ) { event.Skip(); }
 		virtual void OnSelectAll( wxCommandEvent& event ) { event.Skip(); }
 
 
@@ -59,6 +57,7 @@ class DIALOG_SCH_IMPORT_SETTINGS_BASE : public DIALOG_SHIM
 		wxCheckBox* m_FieldNameTemplatesOpt;
 		wxCheckBox* m_BomPresetsOpt;
 		wxCheckBox* m_BomFmtPresetsOpt;
+		wxCheckBox* m_SymbolParityOpt;
 		wxCheckBox* m_SeveritiesOpt;
 		wxCheckBox* m_PinMapOpt;
 		wxCheckBox* m_NetClassesOpt;

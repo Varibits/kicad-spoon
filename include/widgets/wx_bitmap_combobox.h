@@ -14,17 +14,14 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef WX_BITMAP_COMBOBOX_H
 #define WX_BITMAP_COMBOBOX_H
 
 #include <wx/bmpcbox.h>
+#include <wx/weakref.h>
 
 class WX_BITMAP_COMBOBOX : public wxBitmapComboBox
 {
@@ -36,6 +33,25 @@ public:
                         const wxString& name = wxASCII_STR( wxBitmapComboBoxNameStr ) );
 
     wxSize DoGetBestSize() const override;
+
+#ifdef __WXMAC__
+protected:
+    void DoShowPopup( const wxRect& aRect, int aFlags ) override;
+
+private:
+    /**
+     * Stop wxPopupTransientWindow from releasing the drop-down list's mouse capture.
+     *
+     * The popup is never the key window, so macOS hands its mouse-moved events to the controls it
+     * covers and the list tracks the pointer only while it holds the capture.  Releasing it, as
+     * wxPopupTransientWindow does from idle once the pointer is inside, freezes the highlight.
+     *
+     * Called from DoShowPopup() because the popup window does not exist yet at dropdown time.
+     */
+    void holdPopupMouseCapture();
+
+    wxWindowRef m_hookedPopupWindow;
+#endif
 };
 
 

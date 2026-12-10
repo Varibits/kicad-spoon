@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <gerbview.h>
@@ -36,8 +32,7 @@
 
 
 /**
- * Function scaletoIU
- * converts a distance given in floating point to our internal units
+ * Convert a distance given in floating point to our internal units.
  */
 extern int scaletoIU( double aCoord, bool isMetric ); // defined it rs274d_read_XY_and_IJ_coordinates.cpp
 
@@ -189,6 +184,7 @@ void GERBER_FILE_IMAGE::ResetDefaultValues()
     m_InUse = false;
     m_GBRLayerParams.ResetDefaultValues();
     m_FileName.Empty();
+    m_ArchiveFileName.Empty();
     m_ImageName = wxEmptyString; // Image name from the IN command (deprecated)
     m_ImageNegative = false;     // true = Negative image
     m_IsX2_file = false;         // true only if a %TF, %TA or %TD command
@@ -245,11 +241,14 @@ void GERBER_FILE_IMAGE::ResetDefaultValues()
 
     m_DisplayOffset.x = m_DisplayOffset.y = 0;
     m_DisplayRotation = ANGLE_0;
+
+    m_SRBlockCollecting = false;
+    m_SRBlockStartIdx = 0;
 }
 
 
-/* Function HasNegativeItems
- * return true if at least one item must be drawn in background color
+/**
+ * Return true if at least one item must be drawn in background color
  * used to optimize screen refresh
  */
 bool GERBER_FILE_IMAGE::HasNegativeItems()
@@ -281,6 +280,7 @@ bool GERBER_FILE_IMAGE::HasNegativeItems()
     return m_hasNegativeItems == 1;
 }
 
+
 int GERBER_FILE_IMAGE::GetDcodesCount()
 {
     int count = 0;
@@ -299,16 +299,13 @@ int GERBER_FILE_IMAGE::GetDcodesCount()
 }
 
 
-/**
- * Function StepAndRepeatItem
- * Gerber format has a command Step an Repeat
- * This function must be called when reading a gerber file and
- * after creating a new gerber item that must be repeated
- * (i.e when m_XRepeatCount or m_YRepeatCount are > 1)
- * @param aItem = the item to repeat
- */
 void GERBER_FILE_IMAGE::StepAndRepeatItem( const GERBER_DRAW_ITEM& aItem )
 {
+    // When collecting items for a block-level SR replication, individual item
+    // replication is deferred until the SR block is closed.
+    if( m_SRBlockCollecting )
+        return;
+
     if( GetLayerParams().m_XRepeatCount < 2 && GetLayerParams().m_YRepeatCount < 2 )
         return; // Nothing to repeat
 
@@ -335,10 +332,51 @@ void GERBER_FILE_IMAGE::StepAndRepeatItem( const GERBER_DRAW_ITEM& aItem )
 }
 
 
+void GERBER_FILE_IMAGE::FinishStepAndRepeatBlock()
+{
+    if( !m_SRBlockCollecting )
+        return;
+
+    m_SRBlockCollecting = false;
+
+    const GERBER_LAYER& params = GetLayerParams();
+
+    if( params.m_XRepeatCount < 2 && params.m_YRepeatCount < 2 )
+        return;
+
+    int blockSize = static_cast<int>( m_drawings.size() ) - m_SRBlockStartIdx;
+
+    if( blockSize <= 0 )
+        return;
+
+    // Replicate the entire collected block for each SR copy (skipping the 0,0 original)
+    for( int ii = 0; ii < params.m_XRepeatCount; ii++ )
+    {
+        for( int jj = 0; jj < params.m_YRepeatCount; jj++ )
+        {
+            if( jj == 0 && ii == 0 )
+                continue;
+
+            VECTOR2I move_vector;
+            move_vector.x = scaletoIU( ii * params.m_StepForRepeat.x, params.m_StepForRepeatMetric );
+            move_vector.y = scaletoIU( jj * params.m_StepForRepeat.y, params.m_StepForRepeatMetric );
+
+            for( int kk = 0; kk < blockSize; kk++ )
+            {
+                GERBER_DRAW_ITEM* dupItem =
+                        new GERBER_DRAW_ITEM( *m_drawings[m_SRBlockStartIdx + kk] );
+                dupItem->MoveXY( move_vector );
+                AddItemToList( dupItem );
+            }
+        }
+    }
+}
+
+
 /**
- * Function DisplayImageInfo
- * has knowledge about the frame and how and where to put status information
+ * Has knowledge about the frame and how and where to put status information
  * about this object into the frame's message panel.
+ *
  * Display info about Image Parameters.
  * These parameters are valid for the entire file, and must set only once
  * (If more than once, only the last value is used)

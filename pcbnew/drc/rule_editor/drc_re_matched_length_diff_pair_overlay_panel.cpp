@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "drc_re_matched_length_diff_pair_overlay_panel.h"
@@ -33,7 +29,6 @@
 #include <wx/textctrl.h>
 #include <wx/stattext.h>
 #include <wx/checkbox.h>
-#include <dialogs/rule_editor_dialog_base.h>
 
 DRC_RE_MATCHED_LENGTH_DIFF_PAIR_OVERLAY_PANEL::DRC_RE_MATCHED_LENGTH_DIFF_PAIR_OVERLAY_PANEL(
         wxWindow* aParent, DRC_RE_MATCHED_LENGTH_DIFF_PAIR_CONSTRAINT_DATA* aData, EDA_UNITS aUnits ) :
@@ -72,21 +67,6 @@ DRC_RE_MATCHED_LENGTH_DIFF_PAIR_OVERLAY_PANEL::DRC_RE_MATCHED_LENGTH_DIFF_PAIR_O
     toleranceField->SetUnitBinder( m_toleranceBinder.get() );
     toleranceField->GetControl()->SetValidator( VALIDATOR_NUMERIC_CTRL( false, false ) );
 
-    // Add +/- decoration between opt and tolerance fields
-    {
-        const DRC_RE_FIELD_POSITION& optPos = positions[0];
-        const DRC_RE_FIELD_POSITION& tolPos = positions[1];
-        int                          fieldHeight = optLengthField->GetControl()->GetBestSize().GetHeight();
-
-        auto*         plusMinus = new wxStaticText( this, wxID_ANY, wxS( "\u00B1" ) );
-        wxSize        pmSize = plusMinus->GetBestSize();
-        wxStaticText* optMmLabel = optLengthField->GetLabel();
-        int           afterOptLabel = optMmLabel->GetPosition().x + optMmLabel->GetBestSize().GetWidth();
-        int           gapMid = ( afterOptLabel + tolPos.xStart ) / 2;
-        plusMinus->SetPosition(
-                wxPoint( gapMid - pmSize.GetWidth() / 2, optPos.yTop + ( fieldHeight - pmSize.GetHeight() ) / 2 ) );
-    }
-
     // Create max skew field
     auto* maxSkewField = AddField<wxTextCtrl>( wxS( "max_skew" ), positions[2], wxTE_CENTRE | wxTE_PROCESS_ENTER );
     m_maxSkewBinder = std::make_unique<UNIT_BINDER>( &m_unitsProvider, eventSource, nullptr, maxSkewField->GetControl(),
@@ -94,45 +74,12 @@ DRC_RE_MATCHED_LENGTH_DIFF_PAIR_OVERLAY_PANEL::DRC_RE_MATCHED_LENGTH_DIFF_PAIR_O
     maxSkewField->SetUnitBinder( m_maxSkewBinder.get() );
     maxSkewField->GetControl()->SetValidator( VALIDATOR_NUMERIC_CTRL( false, false ) );
 
-    {
-        const DRC_RE_FIELD_POSITION& skewPos = positions[2];
-        wxStaticText*                skewMmLabel = maxSkewField->GetLabel();
-        int afterSkewLabel = skewMmLabel->GetPosition().x + skewMmLabel->GetBestSize().GetWidth();
-        int fieldHeight = maxSkewField->GetControl()->GetBestSize().GetHeight();
-
-        m_withinDiffPairsCheckbox = new wxCheckBox( this, wxID_ANY, _( "Within diff pairs" ) );
-        wxSize cbSize = m_withinDiffPairsCheckbox->GetBestSize();
-        m_withinDiffPairsCheckbox->SetPosition(
-                wxPoint( afterSkewLabel + 8, skewPos.yTop + ( fieldHeight - cbSize.GetHeight() ) / 2 ) );
-    }
-
-    auto notifyModified = [this]( wxCommandEvent& )
-    {
-        RULE_EDITOR_DIALOG_BASE* dlg = RULE_EDITOR_DIALOG_BASE::GetDialog( this );
-        if( dlg )
-            dlg->SetModified();
-    };
-
-    optLengthField->GetControl()->Bind( wxEVT_TEXT, notifyModified );
-    toleranceField->GetControl()->Bind( wxEVT_TEXT, notifyModified );
-    maxSkewField->GetControl()->Bind( wxEVT_TEXT, notifyModified );
-    m_withinDiffPairsCheckbox->Bind( wxEVT_CHECKBOX, notifyModified );
-
-    auto notifySave = [this]( wxCommandEvent& aEvent )
-    {
-        RULE_EDITOR_DIALOG_BASE* dlg = RULE_EDITOR_DIALOG_BASE::GetDialog( this );
-        if( dlg )
-            dlg->OnSave( aEvent );
-    };
-
-    optLengthField->GetControl()->Bind( wxEVT_TEXT_ENTER, notifySave );
-    toleranceField->GetControl()->Bind( wxEVT_TEXT_ENTER, notifySave );
-    maxSkewField->GetControl()->Bind( wxEVT_TEXT_ENTER, notifySave );
-    m_withinDiffPairsCheckbox->Bind( wxEVT_CHECKBOX, notifySave );
+    auto* withinDiffPairs = AddCheckbox( wxS( "within_diff_pairs" ), positions[3] );
+    m_withinDiffPairsCheckbox = static_cast<wxCheckBox*>( withinDiffPairs->GetControl() );
 
     // Position all fields and update the panel layout
-    PositionFields();
     TransferDataToWindow();
+    PositionFields();
 }
 
 

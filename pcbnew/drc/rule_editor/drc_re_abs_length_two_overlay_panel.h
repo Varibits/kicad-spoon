@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef DRC_RE_ABS_LENGTH_TWO_OVERLAY_PANEL_H
@@ -56,12 +52,19 @@ public:
     wxString GenerateRule( const RULE_GENERATION_CONTEXT& aContext ) override;
 
 private:
+    void updateDomainUnits();
+
+    double displayToIU( double aValue ) const;
+    double iuToDisplay( double aValue ) const;
+
     DRC_RE_ABSOLUTE_LENGTH_TWO_CONSTRAINT_DATA* m_data;
 
     UNITS_PROVIDER m_unitsProvider;
 
     std::unique_ptr<UNIT_BINDER> m_optLengthBinder;
     std::unique_ptr<UNIT_BINDER> m_toleranceBinder;
+
+    wxCheckBox* m_timeDomainCheckbox = nullptr;
 };
 
 #endif // DRC_RE_ABS_LENGTH_TWO_OVERLAY_PANEL_H

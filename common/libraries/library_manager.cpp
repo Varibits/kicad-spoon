@@ -14,29 +14,44 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <common.h>
+#include <core/profile.h>
 #include <env_vars.h>
+#include <filesystem>
+#include <future>
+#include <gestfich.h>
+#include <hash.h>
 #include <list>
 #include <magic_enum.hpp>
 #include <thread_pool.h>
 #include <ranges>
 #include <set>
+#include <system_error>
+#include <thread>
 #include <unordered_set>
+#include <utility>
 
 #include <paths.h>
 #include <pgm_base.h>
+#include <progress_reporter.h>
 #include <richio.h>
+#include <string_utils.h>
 #include <trace_helpers.h>
 #include <wildcards_and_files_ext.h>
 
 #include <libraries/library_manager.h>
 
+#include <wx/thread.h>
+
 using namespace std::chrono_literals;
+#include <settings/common_settings.h>
 #include <settings/kicad_settings.h>
 #include <settings/settings_manager.h>
 #include <wx/dir.h>
@@ -48,22 +63,91 @@ struct LIBRARY_MANAGER_INTERNALS
 };
 
 
-LIBRARY_MANAGER::LIBRARY_MANAGER()
+static LIB_SOURCE sourceOf( const LIBRARY_TABLE_ROW& aRow )
+{
+    return { aRow.URI(), aRow.Type(), aRow.Options(), aRow.Disabled() };
+}
+
+
+size_t LIBRARY_MANAGER::FileStamp( const wxString& aUri )
+{
+    namespace fs = std::filesystem;
+
+    // On Windows a listed entry already holds the size and time, which a path would reopen the file for
+    auto stampOf = []( const fs::directory_entry& aFile )
+    {
+        std::error_code ec;
+        size_t          stamp = 0;
+
+        // libc++ counts file time in a 128-bit integer, and nanoseconds fit 64 bits until 2262
+        hash_combine( stamp, fs::hash_value( aFile.path().filename() ), aFile.file_size( ec ),
+                      static_cast<int64_t>( aFile.last_write_time( ec ).time_since_epoch().count() ) );
+
+        return stamp;
+    };
+
+    std::error_code           ec;
+    const fs::directory_entry entry( ToFsPath( aUri ), ec );
+    size_t                    stamp = 0;
+
+    if( entry.is_regular_file( ec ) )
+        return stampOf( entry );
+
+    // Summed so the order the folder lists its files in does not matter
+    for( fs::directory_iterator it( entry.path(), ec ), end; !ec && it != end; it.increment( ec ) )
+    {
+        if( it->is_regular_file( ec ) )
+            stamp += stampOf( *it );
+    }
+
+    return stamp;
+}
+
+
+std::recursive_mutex& LIBRARY_MANAGER_ADAPTER::pluginMutex( const wxString& aNickname )
+{
+    // Leaked and never erased: must outlive every caller including static teardown, and stable node
+    // addresses keep the returned reference valid.
+    static std::mutex&                                                registryLock = *new std::mutex;
+    static std::map<wxString, std::unique_ptr<std::recursive_mutex>>& registry =
+            *new std::map<wxString, std::unique_ptr<std::recursive_mutex>>;
+
+    std::lock_guard                        guard( registryLock );
+    std::unique_ptr<std::recursive_mutex>& slot = registry[aNickname];
+
+    if( !slot )
+        slot = std::make_unique<std::recursive_mutex>();
+
+    return *slot;
+}
+
+
+LIBRARY_MANAGER::LIBRARY_MANAGER( const PROJECT* aProject ) : m_project( aProject )
 {
 }
 
 
-LIBRARY_MANAGER::~LIBRARY_MANAGER() = default;
+LIBRARY_MANAGER::~LIBRARY_MANAGER()
+{
+    // Adapters join plugin worker threads that still query the row cache, so they must die before it
+    std::map<LIBRARY_TABLE_TYPE, std::unique_ptr<LIBRARY_MANAGER_ADAPTER>> adapters;
+
+    {
+        std::scoped_lock lock( m_adaptersMutex );
+        adapters.swap( m_adapters );
+    }
+}
+
+
+const PROJECT& LIBRARY_MANAGER::Project() const
+{
+    return m_project ? *m_project : Pgm().GetSettingsManager().Prj();
+}
 
 
 void LIBRARY_MANAGER::loadTables( const wxString& aTablePath, LIBRARY_TABLE_SCOPE aScope,
                                   std::vector<LIBRARY_TABLE_TYPE> aTablesToLoad )
 {
-    {
-        std::lock_guard lock( m_rowCacheMutex );
-        m_rowCache.clear();
-    }
-
     auto getTarget =
             [&]() -> std::map<LIBRARY_TABLE_TYPE, std::unique_ptr<LIBRARY_TABLE>>&
             {
@@ -85,10 +169,14 @@ void LIBRARY_MANAGER::loadTables( const wxString& aTablePath, LIBRARY_TABLE_SCOP
     if( aTablesToLoad.size() == 0 )
         aTablesToLoad = { LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_TYPE::FOOTPRINT, LIBRARY_TABLE_TYPE::DESIGN_BLOCK };
 
-    for( LIBRARY_TABLE_TYPE type : aTablesToLoad )
-    {
-        aTarget.erase( type );
+    // A repeated type would extract the table its first pass just installed
+    const std::set<LIBRARY_TABLE_TYPE> types( aTablesToLoad.begin(), aTablesToLoad.end() );
 
+    std::map<LIBRARY_TABLE_TYPE, std::unique_ptr<LIBRARY_TABLE>> loaded;
+    std::map<wxString, std::unique_ptr<LIBRARY_TABLE>>           children;
+
+    for( LIBRARY_TABLE_TYPE type : types )
+    {
         wxFileName fn( aTablePath, tableFileName( type ) );
 
         if( fn.IsFileReadable() )
@@ -106,18 +194,40 @@ void LIBRARY_MANAGER::loadTables( const wxString& aTablePath, LIBRARY_TABLE_SCOP
                 continue;
             }
 
-            aTarget[type] = std::move( table );
-            loadNestedTables( *aTarget[type] );
+            loadNestedTables( *table, children );
+            loaded[type] = std::move( table );
         }
         else
         {
             wxLogTrace( traceLibraries, "No library table found at %s", fn.GetFullPath() );
         }
     }
+
+    // Declared before the lock so the replaced tables are destroyed after it is released
+    std::map<LIBRARY_TABLE_TYPE, std::unique_ptr<LIBRARY_TABLE>> retired;
+    std::unique_lock                                             lock( m_tablesMutex );
+
+    {
+        std::lock_guard cacheLock( m_rowCacheMutex );
+        m_rowCache.clear();
+    }
+
+    for( LIBRARY_TABLE_TYPE type : types )
+    {
+        if( auto old = aTarget.extract( type ) )
+            retired.insert( std::move( old ) );
+
+        if( auto table = loaded.find( type ); table != loaded.end() )
+            aTarget[type] = std::move( table->second );
+    }
+
+    for( auto& [uri, child] : children )
+        std::swap( m_childTables[uri], child );
 }
 
 
-void LIBRARY_MANAGER::loadNestedTables( LIBRARY_TABLE& aRootTable )
+void LIBRARY_MANAGER::loadNestedTables( LIBRARY_TABLE&                                       aRootTable,
+                                         std::map<wxString, std::unique_ptr<LIBRARY_TABLE>>& aChildren )
 {
     std::unordered_set<wxString> seenTables;
 
@@ -133,7 +243,7 @@ void LIBRARY_MANAGER::loadNestedTables( LIBRARY_TABLE& aRootTable )
                 {
                     if( row.Type() == LIBRARY_TABLE_ROW::TABLE_TYPE_NAME )
                     {
-                        wxFileName file( ExpandURI( row.URI(), Pgm().GetSettingsManager().Prj() ) );
+                        wxFileName file( ExpandEnvVarSubstitutions( row.URI(), &Project() ) );
 
                         // URI may be relative to parent
                         file.MakeAbsolute( wxFileName( aTable.Path() ).GetPath() );
@@ -161,7 +271,7 @@ void LIBRARY_MANAGER::loadNestedTables( LIBRARY_TABLE& aRootTable )
 
                         applyLibOverrides( *child );
 
-                        m_childTables.insert_or_assign( row.URI(), std::move( child ) );
+                        aChildren.insert_or_assign( row.URI(), std::move( child ) );
                     }
                 }
             };
@@ -267,14 +377,19 @@ void LIBRARY_MANAGER::createEmptyTable( LIBRARY_TABLE_TYPE aType, LIBRARY_TABLE_
 
         m_tables[aType] = std::make_unique<LIBRARY_TABLE>( fn, LIBRARY_TABLE_SCOPE::GLOBAL );
         m_tables[aType]->SetType( aType );
+
+        // A file that exists but could not be read must stay not ok, so it is never saved over
+        if( !fn.FileExists() )
+            m_tables[aType]->SetOk();
     }
     else if( aScope == LIBRARY_TABLE_SCOPE::PROJECT )
     {
         wxCHECK( !m_projectTables.contains( aType ), /* void */ );
-        wxFileName fn( Pgm().GetSettingsManager().Prj().GetProjectDirectory(), tableFileName( aType ) );
+        wxFileName fn( Project().GetProjectDirectory(), tableFileName( aType ) );
 
         m_projectTables[aType] = std::make_unique<LIBRARY_TABLE>( fn, LIBRARY_TABLE_SCOPE::PROJECT );
         m_projectTables[aType]->SetType( aType );
+        m_projectTables[aType]->SetOk();
     }
 }
 
@@ -365,6 +480,10 @@ private:
     void addRowIfNecessary( LIBRARY_TABLE* aTable, const wxFileName& aSource, ADD_MODE aMode,
                             int aExtensionLength )
     {
+        // No global table file yet (first run): nothing to auto-add.
+        if( !aTable )
+            return;
+
         wxString versionedPath = wxString::Format( wxS( "${%s}" ),
         ENV_VAR::GetVersionedEnvVarName( wxS( "3RD_PARTY" ) ) );
 
@@ -436,6 +555,34 @@ wxString LIBRARY_MANAGER::StockTablePath( LIBRARY_TABLE_TYPE aType )
 }
 
 
+wxString LIBRARY_MANAGER::StockTableTokenizedURI( LIBRARY_TABLE_TYPE aType )
+{
+    wxString templateDirVar = ENV_VAR::GetVersionedEnvVarName( wxS( "TEMPLATE_DIR" ) );
+
+    return wxString::Format( wxS( "${%s}/%s" ), templateDirVar, tableFileName( aType ) );
+}
+
+
+wxString LIBRARY_MANAGER::StockTableReferenceURI( LIBRARY_TABLE_TYPE aType )
+{
+    const wxString templateDirVar = ENV_VAR::GetVersionedEnvVarName( wxS( "TEMPLATE_DIR" ) );
+
+    // Only relocatable installs (AppImage, Nix) export the template-dir variable so the stock
+    // path follows the remounted prefix. There we store the unresolved token, which re-resolves
+    // each launch instead of dangling. A standard install leaves the variable at its built-in
+    // default, so we keep the historical resolved absolute path.
+    if( COMMON_SETTINGS* common = Pgm().GetCommonSettings() )
+    {
+        auto it = common->m_Env.vars.find( templateDirVar );
+
+        if( it != common->m_Env.vars.end() && it->second.GetDefinedExternally() )
+            return StockTableTokenizedURI( aType );
+    }
+
+    return StockTablePath( aType );
+}
+
+
 bool LIBRARY_MANAGER::IsTableValid( const wxString& aPath )
 {
     if( wxFileName fn( aPath ); fn.IsFileReadable() )
@@ -485,19 +632,19 @@ bool LIBRARY_MANAGER::CreateGlobalTable( LIBRARY_TABLE_TYPE aType, bool aPopulat
 
     wxFileName defaultLib( StockTablePath( aType ) );
 
-    if( !defaultLib.IsFileReadable() )
-    {
-        wxLogTrace( traceLibraries, "Warning: couldn't read default library table for %s at '%s'",
-                    magic_enum::enum_name( aType ), defaultLib.GetFullPath() );
-    }
-
-    if( aPopulateDefaultLibraries )
+    if( aPopulateDefaultLibraries && defaultLib.IsFileReadable() )
     {
         LIBRARY_TABLE_ROW& chained = table.InsertRow();
         chained.SetType( LIBRARY_TABLE_ROW::TABLE_TYPE_NAME );
         chained.SetNickname( wxT( "KiCad" ) );
         chained.SetDescription( _( "KiCad Default Libraries" ) );
-        chained.SetURI( defaultLib.GetFullPath() );
+        chained.SetURI( StockTableReferenceURI( aType ) );
+    }
+    else if( aPopulateDefaultLibraries )
+    {
+        auto typeName = magic_enum::enum_name( aType );
+        wxLogTrace( traceLibraries, "No stock library table for %s at '%s'; creating empty global table",
+                    wxString( typeName.data(), typeName.size() ), defaultLib.GetFullPath() );
     }
 
     try
@@ -518,6 +665,18 @@ bool LIBRARY_MANAGER::CreateGlobalTable( LIBRARY_TABLE_TYPE aType, bool aPopulat
 
 void LIBRARY_MANAGER::LoadGlobalTables( std::initializer_list<LIBRARY_TABLE_TYPE> aTablesToLoad )
 {
+    // A passive load must not maintain or save the active user's library tables.
+    loadGlobalTables( aTablesToLoad, !IsProjectScoped() );
+}
+
+
+void LIBRARY_MANAGER::loadGlobalTables( std::initializer_list<LIBRARY_TABLE_TYPE> aTablesToLoad, bool aMaintainPcm )
+{
+    PROF_TIMER timer;
+
+    std::unique_lock globalTablesLock = LockGlobalTables();
+    m_globalTablesGeneration.fetch_add( 1 );
+
     // Cancel any in-progress load
     {
         std::scoped_lock lock( m_adaptersMutex );
@@ -526,8 +685,27 @@ void LIBRARY_MANAGER::LoadGlobalTables( std::initializer_list<LIBRARY_TABLE_TYPE
             adapter->GlobalTablesChanged( aTablesToLoad );
     }
 
+    const double cancelMs = timer.msecs( true );
+
     loadTables( PATHS::GetUserSettingsPath(), LIBRARY_TABLE_SCOPE::GLOBAL, aTablesToLoad );
 
+    if( aMaintainPcm )
+        maintainPcmLibraries();
+
+    const double parseMs = timer.msecs( true );
+
+    std::scoped_lock lock( m_adaptersMutex );
+
+    for( const std::unique_ptr<LIBRARY_MANAGER_ADAPTER>& adapter : m_adapters | std::views::values )
+        adapter->GlobalTablesReloaded( aTablesToLoad );
+
+    wxLogTrace( traceLibraries, "LoadGlobalTables: cancel %.0f ms, parse %.0f ms, keep %.0f ms", cancelMs, parseMs,
+                timer.msecs( true ) );
+}
+
+
+void LIBRARY_MANAGER::maintainPcmLibraries()
+{
     SETTINGS_MANAGER& mgr = Pgm().GetSettingsManager();
     KICAD_SETTINGS*   settings = mgr.GetAppSettings<KICAD_SETTINGS>( "kicad" );
 
@@ -535,6 +713,9 @@ void LIBRARY_MANAGER::LoadGlobalTables( std::initializer_list<LIBRARY_TABLE_TYPE
 
     const ENV_VAR_MAP& vars = Pgm().GetLocalEnvVariables();
     std::optional<wxString> packagesPath = ENV_VAR::GetVersionedEnvVarValue( vars, wxT( "3RD_PARTY" ) );
+
+    if( packagesPath )
+        packagesPath = ExpandEnvVarSubstitutions( *packagesPath, nullptr );
 
     if( packagesPath && settings->m_PcmLibAutoAdd )
     {
@@ -603,7 +784,7 @@ void LIBRARY_MANAGER::LoadGlobalTables( std::initializer_list<LIBRARY_TABLE_TYPE
 
 void LIBRARY_MANAGER::LoadProjectTables( std::initializer_list<LIBRARY_TABLE_TYPE> aTablesToLoad )
 {
-    LoadProjectTables( Pgm().GetSettingsManager().Prj().GetProjectDirectory(), aTablesToLoad );
+    LoadProjectTables( Project().GetProjectDirectory(), aTablesToLoad );
 }
 
 
@@ -614,7 +795,7 @@ void LIBRARY_MANAGER::ProjectChanged()
     // when loadTables() destroys and replaces the table objects.
     AbortAsyncLoads();
 
-    LoadProjectTables( Pgm().GetSettingsManager().Prj().GetProjectDirectory() );
+    LoadProjectTables( Project().GetProjectDirectory() );
 
     std::scoped_lock lock( m_adaptersMutex );
 
@@ -623,12 +804,52 @@ void LIBRARY_MANAGER::ProjectChanged()
 }
 
 
-void LIBRARY_MANAGER::AbortAsyncLoads()
+void LIBRARY_MANAGER::AbortAsyncLoads( bool aCancelPlugins )
+{
+    std::scoped_lock lock( m_adaptersMutex );
+
+    // An adapter's queued workers can wait for pool threads that another adapter's workers hold until that one
+    // stops too, so every adapter aborts at once. The pool may be full, so these are not pool threads
+    std::vector<std::future<void>> aborts;
+
+    for( const std::unique_ptr<LIBRARY_MANAGER_ADAPTER>& adapter : m_adapters | std::views::values )
+    {
+        aborts.push_back( std::async( std::launch::async,
+                                      [&adapter, aCancelPlugins]()
+                                      {
+                                          adapter->AbortAsyncLoad( aCancelPlugins );
+                                      } ) );
+    }
+
+    for( std::future<void>& abort : aborts )
+        abort.get();
+}
+
+
+void LIBRARY_MANAGER::AbortAsyncLoads( LIBRARY_TABLE_TYPE aType )
+{
+    std::scoped_lock lock( m_adaptersMutex );
+
+    if( auto it = m_adapters.find( aType ); it != m_adapters.end() )
+        it->second->AbortAsyncLoad( true );
+}
+
+
+void LIBRARY_MANAGER::RestartAsyncLoads()
 {
     std::scoped_lock lock( m_adaptersMutex );
 
     for( const std::unique_ptr<LIBRARY_MANAGER_ADAPTER>& adapter : m_adapters | std::views::values )
-        adapter->AbortAsyncLoad();
+        adapter->RestartAsyncLoad();
+}
+
+
+void LIBRARY_MANAGER::LeakCachesAtExit()
+{
+    std::scoped_lock lock( m_adaptersMutex );
+
+    for( const std::unique_ptr<LIBRARY_MANAGER_ADAPTER>& adapter : m_adapters | std::views::values )
+        adapter->LeakCachesAtExit();
 }
 
 
@@ -645,13 +866,16 @@ void LIBRARY_MANAGER::RegisterAdapter( LIBRARY_TABLE_TYPE aType,
 
 bool LIBRARY_MANAGER::RemoveAdapter( LIBRARY_TABLE_TYPE aType, LIBRARY_MANAGER_ADAPTER* aAdapter )
 {
-    std::scoped_lock lock( m_adaptersMutex );
+    std::unique_ptr<LIBRARY_MANAGER_ADAPTER> retired;
+    std::scoped_lock                         lock( m_adaptersMutex );
     if( !m_adapters.contains( aType ) )
         return false;
 
     if( m_adapters[aType].get() != aAdapter )
         return false;
 
+    // The adapter joins plugin worker threads, so it must not be destroyed under the adapters mutex
+    retired = std::move( m_adapters[aType] );
     m_adapters.erase( aType );
     return true;
 }
@@ -679,6 +903,8 @@ std::optional<LIBRARY_TABLE*> LIBRARY_MANAGER::Table( LIBRARY_TABLE_TYPE aType,
 
     case LIBRARY_TABLE_SCOPE::GLOBAL:
     {
+        std::shared_lock lock( m_tablesMutex );
+
         if( !m_tables.contains( aType ) )
         {
             wxLogTrace( traceLibraries, "WARNING: missing global table (%s)",
@@ -691,14 +917,21 @@ std::optional<LIBRARY_TABLE*> LIBRARY_MANAGER::Table( LIBRARY_TABLE_TYPE aType,
 
     case LIBRARY_TABLE_SCOPE::PROJECT:
     {
-        // TODO: handle multiple projects
-        if( !m_projectTables.contains( aType ) )
         {
-            if( !Pgm().GetSettingsManager().Prj().IsNullProject() )
-                createEmptyTable( aType, LIBRARY_TABLE_SCOPE::PROJECT );
-            else
-                return std::nullopt;
+            std::shared_lock lock( m_tablesMutex );
+
+            if( m_projectTables.contains( aType ) )
+                return m_projectTables.at( aType ).get();
         }
+
+        if( Project().IsNullProject() )
+            return std::nullopt;
+
+        std::unique_lock lock( m_tablesMutex );
+
+        // Another thread may have created it between the locks
+        if( !m_projectTables.contains( aType ) )
+            createEmptyTable( aType, LIBRARY_TABLE_SCOPE::PROJECT );
 
         return m_projectTables.at( aType ).get();
     }
@@ -710,6 +943,14 @@ std::optional<LIBRARY_TABLE*> LIBRARY_MANAGER::Table( LIBRARY_TABLE_TYPE aType,
 
 std::vector<LIBRARY_TABLE_ROW*> LIBRARY_MANAGER::Rows( LIBRARY_TABLE_TYPE aType, LIBRARY_TABLE_SCOPE aScope,
                                                        bool aIncludeInvalid ) const
+{
+    std::shared_lock lock( m_tablesMutex );
+    return listRows( aType, aScope, aIncludeInvalid );
+}
+
+
+std::vector<LIBRARY_TABLE_ROW*> LIBRARY_MANAGER::listRows( LIBRARY_TABLE_TYPE aType, LIBRARY_TABLE_SCOPE aScope,
+                                                           bool aIncludeInvalid ) const
 {
     std::map<wxString, LIBRARY_TABLE_ROW*> rows;
     std::vector<wxString> rowOrder;
@@ -788,26 +1029,48 @@ std::vector<LIBRARY_TABLE_ROW*> LIBRARY_MANAGER::Rows( LIBRARY_TABLE_TYPE aType,
 }
 
 
+size_t LIBRARY_MANAGER::tableShape( LIBRARY_TABLE_TYPE aType, LIBRARY_TABLE_SCOPE aScope ) const
+{
+    size_t shape = 0;
+
+    // Nested tables are left out because only loadTables() changes them, and it replaces their root too
+    auto addTable =
+            [&]( const std::map<LIBRARY_TABLE_TYPE, std::unique_ptr<LIBRARY_TABLE>>& aTables )
+            {
+                if( auto it = aTables.find( aType ); it != aTables.end() )
+                    hash_combine( shape, it->second.get(), it->second->Rows().size() );
+            };
+
+    if( aScope != LIBRARY_TABLE_SCOPE::PROJECT )
+        addTable( m_tables );
+
+    if( aScope != LIBRARY_TABLE_SCOPE::GLOBAL )
+        addTable( m_projectTables );
+
+    return shape;
+}
+
+
 std::optional<LIBRARY_TABLE_ROW*> LIBRARY_MANAGER::GetRow( LIBRARY_TABLE_TYPE  aType, const wxString& aNickname,
                                                            LIBRARY_TABLE_SCOPE aScope )
 {
-    {
-        std::lock_guard lock( m_rowCacheMutex );
-        auto            key = std::make_tuple( aType, aScope, aNickname );
+    std::shared_lock tablesLock( m_tablesMutex );
+    const size_t     shape = tableShape( aType, aScope );
+    std::lock_guard  lock( m_rowCacheMutex );
+    ROW_INDEX&       index = m_rowCache[{ aType, aScope }];
 
-        if( auto it = m_rowCache.find( key ); it != m_rowCache.end() )
-            return it->second;
+    // Index all rows at once so a caller walking every library does not rebuild the list per lookup or miss
+    if( index.rows.empty() || index.shape != shape )
+    {
+        index.shape = shape;
+        index.rows.clear();
+
+        for( LIBRARY_TABLE_ROW* row : listRows( aType, aScope, true ) )
+            index.rows[row->Nickname()] = row;
     }
 
-    for( LIBRARY_TABLE_ROW* row : Rows( aType, aScope, true ) )
-    {
-        if( row->Nickname() == aNickname )
-        {
-            std::lock_guard lock( m_rowCacheMutex );
-            m_rowCache[std::make_tuple( aType, aScope, aNickname )] = row;
-            return row;
-        }
-    }
+    if( auto it = index.rows.find( aNickname ); it != index.rows.end() )
+        return it->second;
 
     return std::nullopt;
 }
@@ -819,7 +1082,7 @@ std::optional<LIBRARY_TABLE_ROW*> LIBRARY_MANAGER::FindRowByURI( LIBRARY_TABLE_T
 {
     for( LIBRARY_TABLE_ROW* row : Rows( aType, aScope, true ) )
     {
-        if( UrisAreEquivalent( GetFullURI( row, true ), aUri ) )
+        if( UrisAreEquivalent( GetFullURI( row, true, &Project() ), aUri ) )
             return row;
     }
 
@@ -865,15 +1128,31 @@ void LIBRARY_MANAGER::LoadProjectTables( const wxString& aProjectPath,
     }
     else
     {
+        // Declared before the lock so the dropped tables are destroyed after it is released
+        std::map<LIBRARY_TABLE_TYPE, std::unique_ptr<LIBRARY_TABLE>> retired;
+        std::unique_lock                                             lock( m_tablesMutex );
+
         // loadTables() would have cleared m_rowCache before rebuilding the new
         // table; do the same here so cached entries don't point into the
         // project tables we are about to destroy.
         {
-            std::lock_guard lock( m_rowCacheMutex );
+            std::lock_guard cacheLock( m_rowCacheMutex );
             m_rowCache.clear();
         }
 
-        m_projectTables.clear();
+        if( aTablesToLoad.size() == 0 )
+        {
+            retired.swap( m_projectTables );
+        }
+        else
+        {
+            for( LIBRARY_TABLE_TYPE type : aTablesToLoad )
+            {
+                if( auto old = m_projectTables.extract( type ) )
+                    retired.insert( std::move( old ) );
+            }
+        }
+
         wxLogTrace( traceLibraries, "New project path %s is not readable, not loading project tables", aProjectPath );
     }
 
@@ -887,6 +1166,38 @@ void LIBRARY_MANAGER::LoadProjectTables( const wxString& aProjectPath,
         for( const std::unique_ptr<LIBRARY_MANAGER_ADAPTER>& adapter : m_adapters | std::views::values )
             adapter->ProjectTablesReloaded( aTablesToLoad );
     }
+}
+
+
+void LIBRARY_MANAGER::ReloadChangedTables( LIBRARY_TABLE_TYPE aType )
+{
+    auto changed = [aType]( const auto& aTables )
+    {
+        auto it = aTables.find( aType );
+
+        if( it == aTables.end() || !it->second->DiskChanged() )
+            return false;
+
+        wxLogTrace( traceLibraries, "Reloading %s, its file changed after it was loaded", it->second->Path() );
+        return true;
+    };
+
+    // Opening a dialog must never save, so this skips the PCM maintenance that can
+    if( changed( m_tables ) )
+        loadGlobalTables( { aType }, false );
+
+    // The dialogs always need a global table to edit, even when its file is missing. Locked in the order
+    // loadGlobalTables takes, since a pool thread's Rows() may be walking the map
+    {
+        std::unique_lock globalTablesLock = LockGlobalTables();
+        std::unique_lock tablesLock( m_tablesMutex );
+
+        if( !m_tables.contains( aType ) )
+            createEmptyTable( aType, LIBRARY_TABLE_SCOPE::GLOBAL );
+    }
+
+    if( changed( m_projectTables ) )
+        ReloadTables( LIBRARY_TABLE_SCOPE::PROJECT, { aType } );
 }
 
 
@@ -909,16 +1220,17 @@ std::optional<wxString> LIBRARY_MANAGER::GetFullURI( LIBRARY_TABLE_TYPE aType, c
                                                      bool aSubstituted )
 {
     if( std::optional<const LIBRARY_TABLE_ROW*> result = GetRow( aType, aNickname ) )
-        return GetFullURI( *result, aSubstituted );
+        return GetFullURI( *result, aSubstituted, &Project() );
 
     return std::nullopt;
 }
 
 
-wxString LIBRARY_MANAGER::GetFullURI( const LIBRARY_TABLE_ROW* aRow, bool aSubstituted )
+wxString LIBRARY_MANAGER::GetFullURI( const LIBRARY_TABLE_ROW* aRow, bool aSubstituted,
+                                    const PROJECT* aProject )
 {
     if( aSubstituted )
-        return ExpandEnvVarSubstitutions( aRow->URI(), &Pgm().GetSettingsManager().Prj() );
+        return ExpandEnvVarSubstitutions( aRow->URI(), aProject ? aProject : &Pgm().GetSettingsManager().Prj() );
 
     return aRow->URI();
 }
@@ -936,11 +1248,15 @@ wxString LIBRARY_MANAGER::ExpandURI( const wxString& aShortURI, const PROJECT& a
 
 bool LIBRARY_MANAGER::IsPcmManagedRow( const LIBRARY_TABLE_ROW& aRow )
 {
-    // PCM_LIB_TRAVERSER always stores URIs that begin with the versioned
-    // ${KICADn_3RD_PARTY} env var token. Any row whose URI does not start with that
-    // token was not added by PCM and must not be auto-removed even if its expanded
-    // absolute path happens to live inside the 3RD_PARTY directory via a different
-    // env var.
+    // PCM_LIB_TRAVERSER stores URIs of the form
+    //     ${KICADn_3RD_PARTY}/<category>/<pkgid>/<name>.<ext>
+    // where <category> is one of the fixed PCM content folders. Matching this full
+    // template is what uniquely identifies a PCM-added row. Matching only the leading
+    // ${KICADn_3RD_PARTY} token is not sufficient because users routinely repurpose
+    // that env var to point at their own library collection (as they did with
+    // KICAD8_3RD_PARTY in earlier versions). A row the user added by hand under their
+    // repurposed 3RD_PARTY directory must never be treated as PCM-managed, or the
+    // auto-remove pass would silently delete it.
     const wxString& uri = aRow.URI();
 
     if( !uri.StartsWith( wxS( "${" ) ) )
@@ -953,7 +1269,56 @@ bool LIBRARY_MANAGER::IsPcmManagedRow( const LIBRARY_TABLE_ROW& aRow )
 
     wxString varName = uri.SubString( 2, end - 1 );
 
-    return varName.Matches( wxS( "KICAD*_3RD_PARTY" ) );
+    if( !ENV_VAR::IsVersionedEnvVar( varName, wxS( "3RD_PARTY" ) ) )
+        return false;
+
+    // PCM_LIB_TRAVERSER always joins the URI with '/', so the token must be followed by a
+    // forward slash; a backslash or missing separator (e.g. "${KICAD10_3RD_PARTY}symbols/...")
+    // was never emitted by PCM.
+    if( end + 1 >= uri.length() || uri[end + 1] != wxS( '/' ) )
+        return false;
+
+    // PCM_LIB_TRAVERSER nests libraries at least as <category>/<pkgid>/<library>, so there
+    // must be a category folder, at least one package-id folder, and a library leaf, with no
+    // empty components. A user library placed directly under the repurposed 3RD_PARTY root
+    // (or in a same-named folder with no package level) does not match.
+    wxArrayString parts = wxSplit( uri.Mid( end + 2 ), '/', '\0' );
+
+    if( parts.size() < 3 )
+        return false;
+
+    for( const wxString& part : parts )
+    {
+        if( part.IsEmpty() )
+            return false;
+    }
+
+    wxString category = parts[0];
+    wxString leaf = parts.Last();
+
+    // The leaf must carry the category-appropriate library extension over a non-empty stem;
+    // a bare extension (e.g. a hidden ".kicad_sym") is never a PCM library and matching it
+    // would let the auto-remove pass delete an unrelated file in a same-named folder.
+    auto hasLibExtension = [&leaf]( const wxString& aExt )
+    {
+        return leaf.length() > aExt.length() && leaf.EndsWith( aExt );
+    };
+
+    if( category == wxS( "symbols" ) )
+        return hasLibExtension( wxS( ".kicad_sym" ) );
+
+    if( category == wxS( "footprints" ) )
+        return hasLibExtension( wxS( ".pretty" ) );
+
+    if( category == wxS( "design_blocks" ) )
+    {
+        static const wxString designBlockExt =
+                wxString::Format( wxS( ".%s" ), FILEEXT::KiCadDesignBlockLibPathExtension );
+
+        return hasLibExtension( designBlockExt );
+    }
+
+    return false;
 }
 
 
@@ -1005,14 +1370,25 @@ LIBRARY_MANAGER& LIBRARY_MANAGER_ADAPTER::Manager() const
 void LIBRARY_MANAGER_ADAPTER::ProjectChanged()
 {
     resetProjectCache();
+
+    // A global row may resolve per project, through ${KIPRJMOD} or a text variable, so load it again where it moved
+    extractGlobalEntries(
+            [this]( const LIB_DATA& aLib )
+            {
+                return aLib.global_owner == this && aLib.row && aLib.uri != getUri( aLib.row );
+            } );
 }
 
 
-void LIBRARY_MANAGER_ADAPTER::resetProjectCache()
+void LIBRARY_MANAGER_ADAPTER::resetProjectCache( bool aCancelPlugins )
 {
-    abortLoad();
+    abortLoad( aCancelPlugins );
 
-    std::unique_lock lock( m_librariesMutex );
+    stopRefreshThreads( m_libraries, m_librariesMutex );
+
+    // Declared before the lock so plugins die after it is released; their worker threads may need it
+    std::vector<std::unique_ptr<IO_BASE>> retired;
+    std::unique_lock                      lock( m_librariesMutex );
 
     // Reset entries in place rather than erasing them. Erasing would let
     // fetchIfLoaded() fall through to globalLibs() for any nickname that is
@@ -1021,55 +1397,270 @@ void LIBRARY_MANAGER_ADAPTER::resetProjectCache()
     // later prunes any sentinels whose nicknames are no longer in the rebuilt
     // project table, so stale shadowing cannot persist.
     for( auto& entry : m_libraries )
+    {
+        retired.push_back( std::move( entry.second.plugin ) );
         entry.second = LIB_DATA{};
+    }
 }
 
 
-void LIBRARY_MANAGER_ADAPTER::AbortAsyncLoad()
+void LIBRARY_MANAGER_ADAPTER::AbortAsyncLoad( bool aCancelPlugins )
 {
-    abortLoad();
+    abortLoad( aCancelPlugins );
+}
+
+
+void LIBRARY_MANAGER_ADAPTER::RestartAsyncLoad()
+{
+    // Blocking, since a lost try-lock would leave the cancelled libraries with nothing to restart them
+    std::lock_guard lock( m_loadMutex );
+
+    if( m_rearmPending )
+        asyncLoadLocked();
+}
+
+
+void LIBRARY_MANAGER_ADAPTER::LeakCachesAtExit()
+{
+    // Else a load still running could publish a plugin after the marking below
+    abortLoad( true );
+
+    {
+        std::shared_lock lock( m_librariesMutex );
+
+        for( LIB_DATA& lib : m_libraries | std::views::values )
+        {
+            if( lib.plugin )
+                lib.plugin->LeakCacheAtExit();
+        }
+    }
+
+    // Still held only when a global table reload threw part way
+    for( GLOBAL_ENTRY& entry : m_heldGlobalLibs )
+    {
+        if( entry.mapped().plugin )
+            entry.mapped().plugin->LeakCacheAtExit();
+    }
+
+    std::shared_lock lock( globalLibsMutex() );
+
+    for( LIB_DATA& lib : globalLibs() | std::views::values )
+    {
+        if( lib.global_owner == this && lib.plugin )
+            lib.plugin->LeakCacheAtExit();
+    }
+}
+
+
+bool LIBRARY_MANAGER_ADAPTER::handles( std::initializer_list<LIBRARY_TABLE_TYPE> aTables ) const
+{
+    return aTables.size() == 0 || std::ranges::find( aTables, Type() ) != aTables.end();
 }
 
 
 void LIBRARY_MANAGER_ADAPTER::GlobalTablesChanged( std::initializer_list<LIBRARY_TABLE_TYPE> aChangedTables )
 {
-    bool me = aChangedTables.size() == 0;
-
-    for( LIBRARY_TABLE_TYPE type : aChangedTables )
-    {
-        if( type == Type() )
-        {
-            me = true;
-            break;
-        }
-    }
-
-    if( !me )
+    if( !handles( aChangedTables ) )
         return;
 
-    abortLoad();
+    // A cancelled load is queued again by GlobalTablesReloaded()
+    abortLoad( true );
+
+    stopRefreshThreads( globalLibs(), globalLibsMutex() );
+
+    std::vector<GLOBAL_ENTRY> retired = extractGlobalEntries(
+            []( const LIB_DATA& )
+            {
+                return true;
+            } );
+
+    for( GLOBAL_ENTRY& entry : retired )
+    {
+        const LIB_DATA& lib = entry.mapped();
+
+        // A table dialog may have assigned over lib.row already, so it is not read. A library built from other
+        // libraries is never held, since they may change under it
+        if( lib.global_owner == this && lib.status.load_status == LOAD_STATUS::LOADED && lib.plugin
+            && !lib.plugin->UsesOtherLibraries() )
+        {
+            m_heldGlobalLibs.push_back( std::move( entry ) );
+        }
+    }
+}
+
+
+void LIBRARY_MANAGER_ADAPTER::GlobalTablesReloaded( std::initializer_list<LIBRARY_TABLE_TYPE> aChangedTables )
+{
+    // URI expansion below reads project data that only the main thread may touch
+    wxASSERT( wxIsMainThread() );
+
+    if( !handles( aChangedTables ) )
+        return;
+
+    PROF_TIMER timer;
+
+    std::map<wxString, LIBRARY_TABLE_ROW*> rows;
+
+    for( LIBRARY_TABLE_ROW* row : Rows( LIBRARY_TABLE_SCOPE::GLOBAL, true ) )
+        rows[row->Nickname()] = row;
+
+    // Declared before the lock so the entries left in it die after it is released
+    std::vector<GLOBAL_ENTRY> held = std::exchange( m_heldGlobalLibs, {} );
+    std::vector<GLOBAL_ENTRY> kept;
+
+    std::vector<std::pair<size_t, LIBRARY_TABLE_ROW*>> candidates;
+
+    for( size_t ii = 0; ii < held.size(); ++ii )
+    {
+        const LIB_DATA& lib = held[ii].mapped();
+        auto            it = rows.find( held[ii].key() );
+
+        // A changed path variable moves a library without touching its row
+        if( it != rows.end() && sourceOf( *it->second ) == lib.loaded_from && getUri( it->second ) == lib.uri )
+            candidates.emplace_back( ii, it->second );
+    }
+
+    // Stamping reads every file of every held library, which takes many seconds one library at a time. Not the
+    // pool, whose loading workers free up only once the whole preload is done
+    std::vector<char>   unchanged( candidates.size(), 0 );
+    std::atomic<size_t> next = 0;
+
+    auto stamp = [&]()
+    {
+        for( size_t ii = next++; ii < candidates.size(); ii = next++ )
+        {
+            const LIB_DATA& lib = held[candidates[ii].first].mapped();
+            unchanged[ii] = LIBRARY_MANAGER::FileStamp( lib.uri ) == lib.file_stamp;
+        }
+    };
+
+    {
+        std::vector<std::future<void>> stampers;
+        size_t count = std::min<size_t>( std::max( 1u, std::thread::hardware_concurrency() ), candidates.size() );
+
+        try
+        {
+            for( size_t ii = 0; ii < count; ++ii )
+                stampers.push_back( std::async( std::launch::async, stamp ) );
+        }
+        catch( const std::system_error& )
+        {
+            // Out of threads, so this one takes whatever the started workers leave
+            stamp();
+        }
+
+        for( std::future<void>& stamper : stampers )
+            stamper.get();
+    }
+
+    for( size_t ii = 0; ii < candidates.size(); ++ii )
+    {
+        if( !unchanged[ii] )
+            continue;
+
+        GLOBAL_ENTRY& entry = held[candidates[ii].first];
+        entry.mapped().row = candidates[ii].second;
+        kept.push_back( std::move( entry ) );
+    }
+
+    wxLogTrace( traceLibraries, "GlobalTablesReloaded: kept %zu of %zu held libraries, stamped in %.0f ms", kept.size(),
+                held.size(), timer.msecs() );
 
     {
         std::unique_lock lock( globalLibsMutex() );
-        globalLibs().clear();
+
+        for( GLOBAL_ENTRY& entry : kept )
+        {
+            // Another manager's adapter may have loaded the library again in the meantime
+            if( auto result = globalLibs().insert( std::move( entry ) ); !result.inserted )
+                held.push_back( std::move( result.node ) );
+        }
     }
+
+    RestartAsyncLoad();
+}
+
+
+std::vector<LIBRARY_MANAGER_ADAPTER::GLOBAL_ENTRY>
+LIBRARY_MANAGER_ADAPTER::extractGlobalEntries( const std::function<bool( const LIB_DATA& )>& aPredicate )
+{
+    std::vector<GLOBAL_ENTRY> extracted;
+    std::unique_lock          lock( globalLibsMutex() );
+
+    for( auto it = globalLibs().begin(); it != globalLibs().end(); )
+    {
+        if( aPredicate( it->second ) )
+            extracted.push_back( globalLibs().extract( it++ ) );
+        else
+            ++it;
+    }
+
+    return extracted;
+}
+
+
+void LIBRARY_MANAGER_ADAPTER::evictOwnedGlobalEntries()
+{
+    abortLoad( true );
+
+    stopRefreshThreads( globalLibs(), globalLibsMutex(),
+                        [this]( const wxString&, const LIB_DATA& aLib )
+                        {
+                            return aLib.global_owner == this;
+                        } );
+
+    // Drop entries this adapter owns, identified by global_owner rather than the row pointer,
+    // which another manager could reuse at the same address after this manager frees its tables.
+    extractGlobalEntries(
+            [this]( const LIB_DATA& aLib )
+            {
+                return aLib.global_owner == this;
+            } );
+}
+
+
+void LIBRARY_MANAGER_ADAPTER::retireAllLibraries()
+{
+    abortLoad( true );
+
+    stopRefreshThreads( m_libraries, m_librariesMutex );
+
+    stopRefreshThreads( globalLibs(), globalLibsMutex(),
+                        [this]( const wxString&, const LIB_DATA& aLib )
+                        {
+                            return aLib.global_owner == this;
+                        } );
+
+    resetProjectCache( true );
+    evictOwnedGlobalEntries();
+}
+
+
+void LIBRARY_MANAGER_ADAPTER::stopRefreshThreads(
+        std::map<wxString, LIB_DATA>& aLibs, std::shared_mutex& aMutex,
+        const std::function<bool( const wxString& aNickname, const LIB_DATA& aLib )>& aRetiring )
+{
+    std::vector<IO_BASE*> plugins;
+
+    {
+        std::shared_lock lock( aMutex );
+
+        for( const auto& [nickname, lib] : aLibs )
+        {
+            if( lib.plugin && ( !aRetiring || aRetiring( nickname, lib ) ) )
+                plugins.push_back( lib.plugin.get() );
+        }
+    }
+
+    // Unlocked as a refresh thread may wait on aMutex; the pointers stay valid since only this thread retires plugins
+    for( IO_BASE* plugin : plugins )
+        plugin->StopBackgroundRefresh();
 }
 
 
 void LIBRARY_MANAGER_ADAPTER::ProjectTablesChanged( std::initializer_list<LIBRARY_TABLE_TYPE> aChangedTables )
 {
-    bool me = aChangedTables.size() == 0;
-
-    for( LIBRARY_TABLE_TYPE type : aChangedTables )
-    {
-        if( type == Type() )
-        {
-            me = true;
-            break;
-        }
-    }
-
-    if( !me )
+    if( !handles( aChangedTables ) )
         return;
 
     resetProjectCache();
@@ -1079,18 +1670,7 @@ void LIBRARY_MANAGER_ADAPTER::ProjectTablesChanged( std::initializer_list<LIBRAR
 void LIBRARY_MANAGER_ADAPTER::ProjectTablesReloaded(
         std::initializer_list<LIBRARY_TABLE_TYPE> aChangedTables )
 {
-    bool me = aChangedTables.size() == 0;
-
-    for( LIBRARY_TABLE_TYPE type : aChangedTables )
-    {
-        if( type == Type() )
-        {
-            me = true;
-            break;
-        }
-    }
-
-    if( !me )
+    if( !handles( aChangedTables ) )
         return;
 
     // Erase sentinels installed by resetProjectCache() for nicknames that no
@@ -1099,19 +1679,43 @@ void LIBRARY_MANAGER_ADAPTER::ProjectTablesReloaded(
     // same-named global library from HasLibrary() / fetchIfLoaded() / etc.
     // GetRow() is safe to call here: loadTables() reset m_rowCache before
     // building the new table, and async loads were aborted in phase 1.
-    std::unique_lock lock( m_librariesMutex );
+    auto pruned =
+            [this]( const wxString& aNickname )
+            {
+                return !m_manager.GetRow( Type(), aNickname, LIBRARY_TABLE_SCOPE::PROJECT ).has_value();
+            };
 
-    std::erase_if( m_libraries,
-                   [this]( const auto& aEntry )
-                   {
-                       return !m_manager.GetRow( Type(), aEntry.first,
-                                                 LIBRARY_TABLE_SCOPE::PROJECT ).has_value();
-                   } );
+    stopRefreshThreads( m_libraries, m_librariesMutex,
+                        [&]( const wxString& aNickname, const LIB_DATA& )
+                        {
+                            return pruned( aNickname );
+                        } );
+
+    // Declared before the lock so any plugin loaded since the reset dies after it is released
+    std::vector<std::map<wxString, LIB_DATA>::node_type> retired;
+    std::unique_lock                                     lock( m_librariesMutex );
+
+    for( auto it = m_libraries.begin(); it != m_libraries.end(); )
+    {
+        if( pruned( it->first ) )
+            retired.push_back( m_libraries.extract( it++ ) );
+        else
+            ++it;
+    }
 }
 
 
 void LIBRARY_MANAGER_ADAPTER::CheckTableRow( LIBRARY_TABLE_ROW& aRow )
 {
+    // A disabled row is never used; skip validation so a disabled unreachable HTTP backend
+    // can't stall the library table dialog, and clear any stale error from an earlier check
+    if( aRow.Disabled() )
+    {
+        aRow.SetOk( true );
+        aRow.SetErrorDescription( wxEmptyString );
+        return;
+    }
+
     // Testing is expensive; skip it if we already have a library with the same
     // nickname and URI as the row under test
     if( std::optional<LIB_DATA*> libData = fetchIfLoaded( aRow.Nickname() ) )
@@ -1135,7 +1739,7 @@ void LIBRARY_MANAGER_ADAPTER::CheckTableRow( LIBRARY_TABLE_ROW& aRow )
         lib.row = &aRow;
         lib.plugin.reset( *plugin );
 
-        std::optional<LIB_STATUS> status = LoadOne( &lib );
+        std::optional<LIB_STATUS> status = CheckLibrary( &lib );
 
         if( status.has_value() )
         {
@@ -1176,7 +1780,7 @@ std::optional<wxString> LIBRARY_MANAGER_ADAPTER::FindLibraryByURI( const wxStrin
 {
     for( const LIBRARY_TABLE_ROW* row : m_manager.Rows( Type() ) )
     {
-        if( LIBRARY_MANAGER::UrisAreEquivalent( row->URI(), aURI ) )
+        if( LIBRARY_MANAGER::UrisAreEquivalent( LIBRARY_MANAGER::GetFullURI( row, true, &m_manager.Project() ), aURI ) )
             return row->Nickname();
     }
 
@@ -1200,6 +1804,8 @@ std::vector<wxString> LIBRARY_MANAGER_ADAPTER::GetLibraryNames() const
             ret.emplace_back( nickname );
     }
 
+    StrNumSort( ret, CMP_T::IGNORE_CASE );
+
     wxLogTrace( traceLibraries, "GetLibraryNames: returning %zu of %zu libraries", ret.size(), rows.size() );
     return ret;
 }
@@ -1222,6 +1828,10 @@ bool LIBRARY_MANAGER_ADAPTER::DeleteLibrary( const wxString& aNickname )
     {
         LIB_DATA* data = *result;
         std::map<std::string, UTF8> options = data->row->GetOptionsMap();
+
+        // Serialize cache teardown against readers. loadIfNeeded() already dropped the manager lock
+        // (manager > pluginMutex).
+        std::lock_guard pluginGuard( pluginMutex( aNickname ) );
 
         try
         {
@@ -1268,28 +1878,107 @@ std::optional<LIBRARY_TABLE_ROW*> LIBRARY_MANAGER_ADAPTER::FindRowByURI(
 }
 
 
-void LIBRARY_MANAGER_ADAPTER::abortLoad()
+void LIBRARY_MANAGER_ADAPTER::withPlugin( const LOADING_KEY& aKey, const std::function<void( IO_BASE& )>& aAction )
+{
+    const bool global = aKey.second == LIBRARY_TABLE_SCOPE::GLOBAL;
+
+    std::map<wxString, LIB_DATA>& libs = global ? globalLibs() : m_libraries;
+
+    // A plugin leaves the map only under the exclusive lock, so it stays alive for the call
+    std::shared_lock lock( global ? globalLibsMutex() : m_librariesMutex );
+
+    if( auto it = libs.find( aKey.first ); it != libs.end() && it->second.plugin )
+        aAction( *it->second.plugin );
+}
+
+
+std::vector<LIBRARY_MANAGER_ADAPTER::LOADING_KEY> LIBRARY_MANAGER_ADAPTER::loadingSnapshot()
+{
+    std::lock_guard lock( m_loadingMutex );
+    return std::vector<LOADING_KEY>( m_loading.begin(), m_loading.end() );
+}
+
+
+void LIBRARY_MANAGER_ADAPTER::cancelLoadingPlugins( const std::vector<LOADING_KEY>& aSnapshot )
+{
+    for( const LOADING_KEY& key : aSnapshot )
+    {
+        withPlugin( key,
+                    []( IO_BASE& aPlugin )
+                    {
+                        aPlugin.CancelLoad();
+                    } );
+    }
+}
+
+
+void LIBRARY_MANAGER_ADAPTER::resumeLoadingPlugins( const std::vector<LOADING_KEY>& aCancelled )
+{
+    for( const LOADING_KEY& key : aCancelled )
+    {
+        withPlugin( key,
+                    []( IO_BASE& aPlugin )
+                    {
+                        aPlugin.ResumeLoad();
+                    } );
+    }
+}
+
+
+void LIBRARY_MANAGER_ADAPTER::abortLoad( bool aCancelPlugins )
 {
     {
         std::lock_guard lock( m_loadMutex );
+
+        // Only abortLoad sets m_abort, so a ready future has worked through its whole queue
+        std::erase_if( m_futures,
+                       []( std::future<void>& aFuture )
+                       {
+                           return aFuture.valid() && aFuture.wait_for( 0s ) == std::future_status::ready;
+                       } );
 
         if( m_futures.empty() )
             return;
 
         wxLogTrace( traceLibraries, "Aborting library load..." );
         m_abort.store( true );
+
+        if( aCancelPlugins )
+        {
+            m_cancelling.store( true );
+            m_rearmPending = true;
+
+            // Bumped after the flags, so a load that reads the new generation also reads the cancel
+            m_abortGeneration.fetch_add( 1 );
+        }
     }
 
-    BlockUntilLoaded();
-    wxLogTrace( traceLibraries, "Aborted" );
-
+    // The snapshot follows m_cancelling, so a worker that lists itself later sees the flag instead
+    struct ABORT_SCOPE
     {
-        std::lock_guard lock( m_loadMutex );
-        m_abort.store( false );
-        m_futures.clear();
-        m_loadTotal.store( 0 );
-        m_loadCount.store( 0 );
-    }
+        LIBRARY_MANAGER_ADAPTER& adapter;
+        std::vector<LOADING_KEY> cancelled;
+
+        // Joins and resets on every exit, so a throwing cancel cannot leave m_abort set or a plugin cancelled
+        ~ABORT_SCOPE()
+        {
+            adapter.BlockUntilLoaded();
+            adapter.resumeLoadingPlugins( cancelled );
+            wxLogTrace( traceLibraries, "Aborted" );
+
+            std::lock_guard lock( adapter.m_loadMutex );
+            adapter.m_abort.store( false );
+            adapter.m_cancelling.store( false );
+            adapter.m_futures.clear();
+            adapter.m_loadTotal.store( 0 );
+            adapter.m_loadCount.store( 0 );
+        }
+    } scope{ *this, {} };
+
+    if( aCancelPlugins )
+        scope.cancelled = loadingSnapshot();
+
+    cancelLoadingPlugins( scope.cancelled );
 }
 
 
@@ -1302,6 +1991,55 @@ std::optional<float> LIBRARY_MANAGER_ADAPTER::AsyncLoadProgress() const
 
     size_t loaded = m_loadCount.load();
     return loaded / static_cast<float>( total );
+}
+
+
+bool LIBRARY_MANAGER_ADAPTER::RunPreload( PROGRESS_REPORTER& aReporter, std::atomic_bool& aAbort )
+{
+    constexpr std::chrono::milliseconds interval( 150 );
+
+    uint64_t generation = 0;
+
+    // Waits for the load lock, since a dropped try-lock would read as a finished load
+    auto queue =
+            [&]()
+            {
+                std::unique_lock globalTablesLock = m_manager.LockGlobalTables();
+                std::lock_guard  loadLock( m_loadMutex );
+
+                generation = m_manager.GlobalTablesGeneration();
+                asyncLoadLocked();
+            };
+
+    queue();
+
+    while( !aAbort.load() )
+    {
+        std::this_thread::sleep_for( interval );
+
+        std::optional<float> progress = AsyncLoadProgress();
+        aReporter.SetCurrentProgress( progress.value_or( 1 ) );
+
+        if( progress.value_or( 1 ) < 1 )
+            continue;
+
+        // A global reload resets the count when it cancels the load, so queue the new rows instead of finishing
+        if( m_manager.GlobalTablesGeneration() != generation )
+        {
+            queue();
+            continue;
+        }
+
+        // Workers can still be retiring once the count reaches the total
+        BlockUntilLoaded();
+        return true;
+    }
+
+    aAbort.store( false );
+
+    // Plugins that can end a load early do so instead of being waited out
+    AbortAsyncLoad( true );
+    return false;
 }
 
 
@@ -1375,12 +2113,14 @@ std::vector<std::pair<wxString, LIB_STATUS>> LIBRARY_MANAGER_ADAPTER::GetLibrary
         }
         else
         {
-            // This should probably never happen, but until that can be proved...
+            // The row came from the library table, so the missing entry means the async
+            // preload has not reached it yet (or was pre-empted by a project change), not
+            // that the library is absent. Reporting a load error here surfaces a spurious
+            // error indicator while background loading races schematic auto-open. Genuine
+            // failures carry their own LOAD_ERROR entry, and the library still loads on
+            // demand, so report it as not-yet-loaded instead.
             ret.emplace_back( std::make_pair( row->Nickname(),
-                                              LIB_STATUS( {
-                                                  .load_status = LOAD_STATUS::LOAD_ERROR,
-                                                  .error = LIBRARY_ERROR( _( "Library not found in library table" ) )
-                                              } ) ) );
+                                              LIB_STATUS( { .load_status = LOAD_STATUS::INVALID } ) ) );
         }
     }
 
@@ -1388,19 +2128,23 @@ std::vector<std::pair<wxString, LIB_STATUS>> LIBRARY_MANAGER_ADAPTER::GetLibrary
 }
 
 
-wxString LIBRARY_MANAGER_ADAPTER::GetLibraryLoadErrors() const
+std::vector<KI_ERROR> LIBRARY_MANAGER_ADAPTER::GetLibraryLoadErrors() const
 {
-    wxString errors;
+    std::vector<KI_ERROR> errors;
 
     for( const auto& [nickname, status] : GetLibraryStatuses() )
     {
         if( status.load_status == LOAD_STATUS::LOAD_ERROR && status.error )
         {
-            if( !errors.IsEmpty() )
-                errors += wxS( "\n" );
-
-            errors += wxString::Format( _( "Library '%s': %s" ),
-                                         nickname, status.error->message );
+            wxString title = status.error->message.BeforeFirst( '\n' );
+            title.StartsWith( wxS( "IO_ERROR: " ), &title );
+            errors.emplace_back(
+                    KI_ERROR( RPT_SEVERITY_ERROR, wxString::Format( _( "Error loading library '%s'" ), nickname ) )
+                            .SetDescription( title )
+#ifdef DEBUG
+                            .SetDebugText( status.error->details )
+#endif
+                            );
         }
     }
 
@@ -1419,13 +2163,33 @@ std::optional<LIB_STATUS> LIBRARY_MANAGER_ADAPTER::LoadLibraryEntry( const wxStr
 }
 
 
+bool LIBRARY_MANAGER_ADAPTER::LoadEnabledLibrary( const wxString& aNickname )
+{
+    std::optional<LIBRARY_TABLE_ROW*> row = GetRow( aNickname );
+
+    if( !row || ( *row )->Disabled() )
+        return false;
+
+    // HasLibrary follows the project row's precedence, where IsLibraryLoaded can answer for a shadowed global
+    if( !HasLibrary( aNickname ) )
+        LoadLibraryEntry( aNickname );
+
+    return HasLibrary( aNickname );
+}
+
+
 void LIBRARY_MANAGER_ADAPTER::ReloadLibraryEntry( const wxString& aNickname, LIBRARY_TABLE_SCOPE aScope )
 {
+    // Drain the async load before erasing, else a worker mid-enumerate writes status through the
+    // freed LIB_DATA (every other invalidator already does this).
+    abortLoad( true );
+
     auto reloadScope =
             [&]( LIBRARY_TABLE_SCOPE aScopeToReload, std::map<wxString, LIB_DATA>& aTarget,
                  std::shared_mutex& aMutex )
             {
-                bool wasLoaded = false;
+                bool                                    wasLoaded = false;
+                std::map<wxString, LIB_DATA>::node_type retired;
 
                 {
                     std::unique_lock lock( aMutex );
@@ -1434,15 +2198,22 @@ void LIBRARY_MANAGER_ADAPTER::ReloadLibraryEntry( const wxString& aNickname, LIB
                     if( it != aTarget.end() && it->second.plugin )
                     {
                         wasLoaded = true;
-                        aTarget.erase( it );
+                        retired = aTarget.extract( it );
                     }
                 }
+
+                // Destroyed unlocked since the plugin's worker thread may be blocked on aMutex
+                retired = {};
 
                 if( wasLoaded )
                 {
                     LIBRARY_RESULT<LIB_DATA*> result = loadFromScope( aNickname, aScopeToReload, aTarget, aMutex );
 
-                    if( !result.has_value() )
+                    if( result.has_value() && *result )
+                    {
+                        LoadOne( *result );
+                    }
+                    else if( !result.has_value() )
                     {
                         wxLogTrace( traceLibraries, "ReloadLibraryEntry: failed to reload %s (%s): %s",
                                     aNickname, magic_enum::enum_name( aScopeToReload ),
@@ -1467,6 +2238,9 @@ void LIBRARY_MANAGER_ADAPTER::ReloadLibraryEntry( const wxString& aNickname, LIB
         reloadScope( LIBRARY_TABLE_SCOPE::GLOBAL, globalLibs(), globalLibsMutex() );
         break;
     }
+
+    // Both scopes are swapped by now, so the cancelled libraries can be queued again
+    RestartAsyncLoad();
 }
 
 
@@ -1475,6 +2249,11 @@ bool LIBRARY_MANAGER_ADAPTER::IsWritable( const wxString& aNickname ) const
     if( std::optional<const LIB_DATA*> result = fetchIfLoaded( aNickname ) )
     {
         const LIB_DATA* rowData = *result;
+
+        // IsLibraryWritable() may rebuild the cache via validateCache(); serialize against readers.
+        // fetchIfLoaded() already dropped the manager lock.
+        std::lock_guard pluginGuard( pluginMutex( aNickname ) );
+
         return rowData->plugin->IsLibraryWritable( getUri( rowData->row ) );
     }
 
@@ -1488,6 +2267,9 @@ bool LIBRARY_MANAGER_ADAPTER::CreateLibrary( const wxString& aNickname )
     {
         LIB_DATA* data = *result;
         std::map<std::string, UTF8> options = data->row->GetOptionsMap();
+
+        // Serialize cache replacement against readers; loadIfNeeded() already dropped the manager lock.
+        std::lock_guard pluginGuard( pluginMutex( aNickname ) );
 
         try
         {
@@ -1513,9 +2295,9 @@ bool LIBRARY_MANAGER_ADAPTER::CreateLibrary( const wxString& aNickname )
 }
 
 
-wxString LIBRARY_MANAGER_ADAPTER::getUri( const LIBRARY_TABLE_ROW* aRow )
+wxString LIBRARY_MANAGER_ADAPTER::getUri( const LIBRARY_TABLE_ROW* aRow ) const
 {
-    return LIBRARY_MANAGER::ExpandURI( aRow->URI(), Pgm().GetSettingsManager().Prj() );
+    return LIBRARY_MANAGER::ExpandURI( aRow->URI(), m_manager.Project() );
 }
 
 
@@ -1532,6 +2314,9 @@ std::optional<const LIB_DATA*> LIBRARY_MANAGER_ADAPTER::fetchIfLoaded( const wxS
             return std::nullopt;
         }
     }
+
+    if( m_manager.GetRow( Type(), aNickname, LIBRARY_TABLE_SCOPE::PROJECT ) )
+        return std::nullopt; // project row exists but is not loaded
 
     {
         std::shared_lock lock( globalLibsMutex() );
@@ -1563,6 +2348,9 @@ std::optional<LIB_DATA*> LIBRARY_MANAGER_ADAPTER::fetchIfLoaded( const wxString&
         }
     }
 
+    if( m_manager.GetRow( Type(), aNickname, LIBRARY_TABLE_SCOPE::PROJECT ) )
+        return std::nullopt; // project row exists but is not loaded
+
     {
         std::shared_lock lock( globalLibsMutex() );
 
@@ -1579,10 +2367,9 @@ std::optional<LIB_DATA*> LIBRARY_MANAGER_ADAPTER::fetchIfLoaded( const wxString&
 }
 
 
-LIBRARY_RESULT<LIB_DATA*> LIBRARY_MANAGER_ADAPTER::loadFromScope( const wxString& aNickname,
-                                                                  LIBRARY_TABLE_SCOPE aScope,
+LIBRARY_RESULT<LIB_DATA*> LIBRARY_MANAGER_ADAPTER::loadFromScope( const wxString& aNickname, LIBRARY_TABLE_SCOPE aScope,
                                                                   std::map<wxString, LIB_DATA>& aTarget,
-                                                                  std::shared_mutex& aMutex )
+                                                                  std::shared_mutex& aMutex, const wxString* aUri )
 {
     bool present = false;
 
@@ -1601,13 +2388,32 @@ LIBRARY_RESULT<LIB_DATA*> LIBRARY_MANAGER_ADAPTER::loadFromScope( const wxString
 
             if( LIBRARY_RESULT<IO_BASE*> plugin = createPlugin( row ); plugin.has_value() )
             {
-                std::unique_lock lock( aMutex );
+                wxString uri = aUri ? *aUri : getUri( row );
 
-                aTarget[ row->Nickname() ].status.load_status = LOAD_STATUS::LOADING;
-                aTarget[ row->Nickname() ].row = row;
-                aTarget[ row->Nickname() ].plugin.reset( *plugin );
+                // Taken before the plugin reads anything, so a rewrite in between only costs a reload. Only a global
+                // library is held across reloads
+                size_t stamp = aScope == LIBRARY_TABLE_SCOPE::GLOBAL ? LIBRARY_MANAGER::FileStamp( uri ) : 0;
 
-                return &aTarget.at( aNickname );
+                // Declared before the lock so a losing candidate dies unlocked; its worker may need the mutex
+                std::unique_ptr<IO_BASE> candidate( *plugin );
+                std::unique_lock         lock( aMutex );
+                LIB_DATA&                slot = aTarget[row->Nickname()];
+
+                // Another creator may have installed a plugin while the lock was released
+                if( !slot.plugin )
+                {
+                    slot.status.load_status = LOAD_STATUS::LOADING;
+                    slot.row = row;
+                    slot.uri = uri;
+                    slot.loaded_from = sourceOf( *row );
+                    slot.file_stamp = stamp;
+                    slot.plugin = std::move( candidate );
+
+                    if( aScope == LIBRARY_TABLE_SCOPE::GLOBAL )
+                        slot.global_owner = this;
+                }
+
+                return &slot;
             }
             else
             {
@@ -1623,21 +2429,39 @@ LIBRARY_RESULT<LIB_DATA*> LIBRARY_MANAGER_ADAPTER::loadFromScope( const wxString
 }
 
 
-LIBRARY_RESULT<LIB_DATA*> LIBRARY_MANAGER_ADAPTER::loadIfNeeded( const wxString& aNickname )
+LIBRARY_RESULT<LIB_DATA*> LIBRARY_MANAGER_ADAPTER::loadIfNeeded( const wxString& aNickname, const wxString* aUri )
 {
-    LIBRARY_RESULT<LIB_DATA*> result = loadFromScope( aNickname, LIBRARY_TABLE_SCOPE::PROJECT,
-                                                      m_libraries, m_librariesMutex );
+    LIBRARY_RESULT<LIB_DATA*> result =
+            loadFromScope( aNickname, LIBRARY_TABLE_SCOPE::PROJECT, m_libraries, m_librariesMutex, aUri );
 
     if( !result.has_value() || *result )
         return result;
 
-    result = loadFromScope( aNickname, LIBRARY_TABLE_SCOPE::GLOBAL, globalLibs(), globalLibsMutex() );
+    result = loadFromScope( aNickname, LIBRARY_TABLE_SCOPE::GLOBAL, globalLibs(), globalLibsMutex(), aUri );
 
     if( !result.has_value() || *result )
         return result;
 
     wxString msg = wxString::Format( _( "Library %s not found" ), aNickname );
     return tl::unexpected( LIBRARY_ERROR( msg ) );
+}
+
+
+size_t LIBRARY_MANAGER_ADAPTER::LoadedFileStamp( const wxString& aNickname ) const
+{
+    {
+        std::shared_lock lock( m_librariesMutex );
+
+        if( auto it = m_libraries.find( aNickname ); it != m_libraries.end() )
+            return it->second.file_stamp;
+    }
+
+    std::shared_lock lock( globalLibsMutex() );
+
+    if( auto it = globalLibs().find( aNickname ); it != globalLibs().end() )
+        return it->second.file_stamp;
+
+    return 0;
 }
 
 
@@ -1663,11 +2487,19 @@ std::optional<LIB_STATUS> LIBRARY_MANAGER_ADAPTER::GetLibraryStatus( const wxStr
 
 void LIBRARY_MANAGER_ADAPTER::AsyncLoad()
 {
+    // Waits out a global reload on another thread, which frees the rows this would queue
+    std::unique_lock globalTablesLock = m_manager.LockGlobalTables();
     std::unique_lock<std::mutex> asyncLock( m_loadMutex, std::try_to_lock );
 
     if( !asyncLock )
         return;
 
+    asyncLoadLocked();
+}
+
+
+void LIBRARY_MANAGER_ADAPTER::asyncLoadLocked()
+{
     std::erase_if( m_futures,
                    []( std::future<void>& aFuture )
                    {
@@ -1689,6 +2521,7 @@ void LIBRARY_MANAGER_ADAPTER::AsyncLoad()
     if( rows.empty() )
     {
         wxLogTrace( traceLibraries, "AsyncLoad: no libraries left to load; exiting" );
+        m_rearmPending = false;
         return;
     }
 
@@ -1712,13 +2545,6 @@ void LIBRARY_MANAGER_ADAPTER::AsyncLoad()
 
     // Collect work items with pre-resolved URIs. URI expansion accesses PROJECT data
     // (text variables, env vars) that is not thread-safe, so resolve on the calling thread.
-    struct LOAD_WORK
-    {
-        wxString              nickname;
-        LIBRARY_TABLE_SCOPE   scope;
-        wxString              uri;
-    };
-
     auto workQueue = std::make_shared<std::vector<LOAD_WORK>>();
     workQueue->reserve( rows.size() );
 
@@ -1727,13 +2553,21 @@ void LIBRARY_MANAGER_ADAPTER::AsyncLoad()
         wxString nickname = row->Nickname();
         LIBRARY_TABLE_SCOPE scope = row->Scope();
 
+        // Disabled libraries must never be contacted; skipping here keeps a broken or slow
+        // backend (e.g. an unreachable HTTP library) from blocking startup loads
+        if( row->Disabled() )
+        {
+            m_loadTotal.fetch_sub( 1 );
+            continue;
+        }
+
         if( check( nickname, m_libraries, m_librariesMutex ) )
         {
             m_loadTotal.fetch_sub( 1 );
             continue;
         }
 
-        if( check( nickname, globalLibs(), globalLibsMutex() ) )
+        if( check( nickname, globalLibs(), globalLibsMutex() ) && scope != LIBRARY_TABLE_SCOPE::PROJECT )
         {
             m_loadTotal.fetch_sub( 1 );
             continue;
@@ -1745,6 +2579,7 @@ void LIBRARY_MANAGER_ADAPTER::AsyncLoad()
     if( workQueue->empty() )
     {
         wxLogTrace( traceLibraries, "AsyncLoad: all libraries already loaded; exiting" );
+        m_rearmPending = false;
         return;
     }
 
@@ -1776,65 +2611,152 @@ void LIBRARY_MANAGER_ADAPTER::AsyncLoad()
                             return;
 
                         const LOAD_WORK& work = ( *workQueue )[idx];
-                        LIBRARY_RESULT<LIB_DATA*> result = loadIfNeeded( work.nickname );
 
-                        if( result.has_value() )
+                        // Any other exception, from the factory or the enumerate, is still counted, else the progress
+                        // never reaches 1
+                        try
                         {
-                            LIB_DATA* lib = *result;
-
-                            try
-                            {
-                                {
-                                    std::unique_lock lock(
-                                            work.scope == LIBRARY_TABLE_SCOPE::GLOBAL
-                                                    ? globalLibsMutex()
-                                                    : m_librariesMutex );
-                                    lib->status.load_status = LOAD_STATUS::LOADING;
-                                }
-
-                                enumerateLibrary( lib, work.uri );
-
-                                {
-                                    std::unique_lock lock(
-                                            work.scope == LIBRARY_TABLE_SCOPE::GLOBAL
-                                                    ? globalLibsMutex()
-                                                    : m_librariesMutex );
-                                    lib->status.load_status = LOAD_STATUS::LOADED;
-                                }
-                            }
-                            catch( IO_ERROR& e )
-                            {
-                                std::unique_lock lock(
-                                        work.scope == LIBRARY_TABLE_SCOPE::GLOBAL
-                                                ? globalLibsMutex()
-                                                : m_librariesMutex );
-                                lib->status.load_status = LOAD_STATUS::LOAD_ERROR;
-                                lib->status.error = LIBRARY_ERROR( { e.What() } );
-                                wxLogTrace( traceLibraries, "%s: plugin threw exception: %s",
-                                            work.nickname, e.What() );
-                            }
+                            if( !loadQueuedRow( work ) )
+                                continue;
                         }
-                        else
+                        catch( std::exception& e )
                         {
-                            std::unique_lock lock(
-                                    work.scope == LIBRARY_TABLE_SCOPE::GLOBAL
-                                            ? globalLibsMutex()
-                                            : m_librariesMutex );
+                            std::unique_lock lock( scopeMutex( work.scope ) );
 
-                            std::map<wxString, LIB_DATA>& target =
-                                    ( work.scope == LIBRARY_TABLE_SCOPE::GLOBAL ) ? globalLibs()
-                                                                                  : m_libraries;
+                            LIB_STATUS& status = queuedRowEntry( work ).status;
 
-                            target[work.nickname].status = LIB_STATUS( {
-                                    .load_status = LOAD_STATUS::LOAD_ERROR,
-                                    .error = result.error()
-                            } );
+                            // Counted even when cancelled, since the abort resets the count anyway
+                            if( m_cancelling.load() )
+                            {
+                                status.load_status = LOAD_STATUS::INVALID;
+                                status.error.reset();
+                            }
+                            else
+                            {
+                                status.load_status = LOAD_STATUS::LOAD_ERROR;
+                                status.error = LIBRARY_ERROR( wxString::FromUTF8( e.what() ) );
+                            }
                         }
 
                         ++m_loadCount;
                     }
-                }, BS::pr::lowest ) );
+                },
+                BS::pr::lowest ) );
     }
 
+    m_rearmPending = false;
     wxLogTrace( traceLibraries, "Started async load of %zu libraries", workQueue->size() );
+}
+
+
+bool LIBRARY_MANAGER_ADAPTER::loadQueuedRow( const LOAD_WORK& aWork )
+{
+    // URI expansion reads project data that is not thread-safe, so the queue resolved it already
+    LIBRARY_RESULT<LIB_DATA*> result = loadIfNeeded( aWork.nickname, &aWork.uri );
+
+    if( result.has_value() )
+    {
+        LIB_DATA* lib = *result;
+
+        // Listed while enumerating so a cancel can reach the plugin; the cancel flag is read
+        // after listing, so either the abort sees the entry or the worker sees the flag
+        struct LOADING_ENTRY
+        {
+            LIBRARY_MANAGER_ADAPTER& adapter;
+            LOADING_KEY              key;
+
+            ~LOADING_ENTRY()
+            {
+                std::lock_guard lock( adapter.m_loadingMutex );
+                adapter.m_loading.erase( key );
+            }
+        } loadingEntry{ *this, { aWork.nickname, aWork.scope } };
+
+        {
+            std::lock_guard lock( m_loadingMutex );
+            m_loading.insert( loadingEntry.key );
+        }
+
+        try
+        {
+            {
+                std::unique_lock lock( scopeMutex( aWork.scope ) );
+
+                // A cancelled load is picked up again by the next AsyncLoad
+                if( m_cancelling.load() )
+                {
+                    lib->status.load_status = LOAD_STATUS::INVALID;
+                    return false;
+                }
+
+                // A caller that needed the library at once loaded it already, and reading it again would hide it
+                if( lib->status.load_status == LOAD_STATUS::LOADED )
+                    return true;
+
+                lib->status.load_status = LOAD_STATUS::LOADING;
+            }
+
+            enumerateLibrary( lib, aWork.uri );
+
+            {
+                std::unique_lock lock( scopeMutex( aWork.scope ) );
+                lib->status.load_status = LOAD_STATUS::LOADED;
+            }
+        }
+        catch( IO_ERROR& e )
+        {
+            std::unique_lock lock( scopeMutex( aWork.scope ) );
+
+            // A load the abort cut short is not a failure of the library
+            if( m_cancelling.load() )
+            {
+                lib->status.load_status = LOAD_STATUS::INVALID;
+                lib->status.error.reset();
+                return false;
+            }
+
+            lib->status.load_status = LOAD_STATUS::LOAD_ERROR;
+            lib->status.error = LIBRARY_ERROR( e.Problem(), e.Where() );
+            wxLogTrace( traceLibraries, "%s: plugin threw exception: %s", aWork.nickname, e.What() );
+        }
+    }
+    else
+    {
+        std::unique_lock lock( scopeMutex( aWork.scope ) );
+
+        queuedRowEntry( aWork ).status =
+                LIB_STATUS( { .load_status = LOAD_STATUS::LOAD_ERROR, .error = result.error() } );
+    }
+
+    return true;
+}
+
+
+LIB_STATUS LIBRARY_MANAGER_ADAPTER::setStatus( LIB_DATA* aLib, const LIB_STATUS& aStatus )
+{
+    std::unique_lock lock( scopeMutex( aLib->row->Scope() ) );
+
+    aLib->status = aStatus;
+    return aStatus;
+}
+
+
+std::shared_mutex& LIBRARY_MANAGER_ADAPTER::scopeMutex( LIBRARY_TABLE_SCOPE aScope )
+{
+    return aScope == LIBRARY_TABLE_SCOPE::GLOBAL ? globalLibsMutex() : m_librariesMutex;
+}
+
+
+LIB_DATA& LIBRARY_MANAGER_ADAPTER::queuedRowEntry( const LOAD_WORK& aWork )
+{
+    if( aWork.scope != LIBRARY_TABLE_SCOPE::GLOBAL )
+        return m_libraries[aWork.nickname];
+
+    LIB_DATA& entry = globalLibs()[aWork.nickname];
+
+    // An entry nobody owns would outlive the rows it names, since only its owner evicts it
+    if( !entry.global_owner )
+        entry.global_owner = this;
+
+    return entry;
 }

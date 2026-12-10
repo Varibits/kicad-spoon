@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
@@ -79,7 +75,7 @@ SELECTION_CONDITION EDITOR_CONDITIONS::GridVisible()
     // The grid visibility check requires a draw frame
     EDA_DRAW_FRAME* drwFrame = dynamic_cast<EDA_DRAW_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &EDITOR_CONDITIONS::gridFunc, _1, drwFrame );
 }
@@ -90,7 +86,7 @@ SELECTION_CONDITION EDITOR_CONDITIONS::GridOverrides()
     // The grid lock check requires a draw frame
     EDA_DRAW_FRAME* drwFrame = dynamic_cast<EDA_DRAW_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &EDITOR_CONDITIONS::gridOverridesFunc, _1, drwFrame );
 }
@@ -101,7 +97,7 @@ SELECTION_CONDITION EDITOR_CONDITIONS::PolarCoordinates()
     // The polar coordinates require a draw frame
     EDA_DRAW_FRAME* drwFrame = dynamic_cast<EDA_DRAW_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &EDITOR_CONDITIONS::polarCoordFunc, _1, drwFrame );
 }
@@ -111,7 +107,7 @@ SELECTION_CONDITION EDITOR_CONDITIONS::CursorSmallCrosshairs()
 {
     EDA_DRAW_FRAME* drwFrame = dynamic_cast<EDA_DRAW_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &EDITOR_CONDITIONS::cursorFunc, _1, drwFrame,
                       KIGFX::CROSS_HAIR_MODE::SMALL_CROSS );
@@ -122,7 +118,7 @@ SELECTION_CONDITION EDITOR_CONDITIONS::CursorFullCrosshairs()
 {
     EDA_DRAW_FRAME* drwFrame = dynamic_cast<EDA_DRAW_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &EDITOR_CONDITIONS::cursorFunc, _1, drwFrame,
                       KIGFX::CROSS_HAIR_MODE::FULLSCREEN_CROSS );
@@ -133,7 +129,7 @@ SELECTION_CONDITION EDITOR_CONDITIONS::Cursor45Crosshairs()
 {
     EDA_DRAW_FRAME* drwFrame = dynamic_cast<EDA_DRAW_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &EDITOR_CONDITIONS::cursorFunc, _1, drwFrame,
                       KIGFX::CROSS_HAIR_MODE::FULLSCREEN_DIAGONAL );
@@ -144,7 +140,7 @@ SELECTION_CONDITION EDITOR_CONDITIONS::BoundingBoxes()
 {
     EDA_DRAW_FRAME* drwFrame = dynamic_cast<EDA_DRAW_FRAME*>( m_frame );
 
-    wxASSERT( drwFrame );
+    wxCHECK( drwFrame, SELECTION_CONDITIONS::ShowNever );
 
     return std::bind( &EDITOR_CONDITIONS::bboxesFunc, _1, drwFrame );
 }

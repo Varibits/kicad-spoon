@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "pads_parser.h"
@@ -28,12 +24,32 @@
 #include <iostream>
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <wx/log.h>
+#include <trace_helpers.h>
 
 namespace PADS_IO
 {
+
+bool IsThermalReliefPadRow( const PAD_STACK_LAYER& aLayer )
+{
+    return aLayer.shape == "RT" || aLayer.shape == "ST";
+}
+
+
+bool IsAntiPadRow( const PAD_STACK_LAYER& aLayer )
+{
+    return aLayer.shape == "RA" || aLayer.shape == "SA";
+}
+
+
+bool IsCopperPadRow( const PAD_STACK_LAYER& aLayer )
+{
+    return !IsThermalReliefPadRow( aLayer ) && !IsAntiPadRow( aLayer );
+}
+
 
 /**
  * Expand a shortcut format string like "PRE{n1-n2}" into individual names.
@@ -82,7 +98,7 @@ static std::vector<std::string> expandShortcutPattern( const std::string& aPatte
 
     if( std::abs( end - start ) > MAX_EXPANSION )
     {
-        wxLogWarning( wxT( "PADS Import: shortcut range {%d-%d} exceeds limit, skipped" ),
+        wxLogTrace( tracePadsIo, wxT( "PADS Import: shortcut range {%d-%d} exceeds limit, skipped" ),
                       start, end );
         result.push_back( aPattern );
         return result;
@@ -94,6 +110,16 @@ static std::vector<std::string> expandShortcutPattern( const std::string& aPatte
     }
 
     return result;
+}
+
+
+static std::string normalizeNetName( const std::string& aNetName )
+{
+    // PADS uses numeric sentinels in optional owner/signame fields for unassigned nets.
+    if( aNetName == "-1" || aNetName == "0" )
+        return {};
+
+    return aNetName;
 }
 
 
@@ -239,6 +265,13 @@ void PARSER::Parse( const wxString& aFileName )
         m_is_basic_units = true;
     }
 
+    // PADS V3-V5 use 2-line text/label entries (no font line). The version
+    // sequence then jumps to the year releases V2003/V2005/V2007 and to V9+,
+    // all of which insert a font style line between the attribute and name
+    // lines. An unrecognized header defaults to the modern 3-line format.
+    int majorVer = parseMajorVersion();
+    m_has_font_lines = ( majorVer == 0 || majorVer >= 9 );
+
     while( readLine( file, line ) )
     {
         if( line.empty() ) continue;
@@ -349,6 +382,31 @@ void PARSER::pushBackLine( const std::string& aLine )
     m_pushed_line = aLine;
 }
 
+
+int PARSER::parseMajorVersion() const
+{
+    const std::string& ver = m_file_header.version;
+
+    // Version strings look like "V5.0", "V9.4", "V2005.0", etc.
+    size_t start = 0;
+
+    if( !ver.empty() && ( ver[0] == 'V' || ver[0] == 'v' ) )
+        start = 1;
+
+    size_t dot = ver.find( '.', start );
+    std::string major_str = ( dot != std::string::npos ) ? ver.substr( start, dot - start )
+                                                         : ver.substr( start );
+
+    try
+    {
+        return std::stoi( major_str );
+    }
+    catch( const std::exception& )
+    {
+        return 0;
+    }
+}
+
 void PARSER::parseSectionPCB( std::ifstream& aStream )
 {
     std::string line;
@@ -426,46 +484,57 @@ void PARSER::parseSectionPCB( std::ifstream& aStream )
         else if( token == "MINCLEAR" )
         {
             iss >> m_design_rules.min_clearance;
+            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::MIN_CLEARANCE );
         }
         else if( token == "DEFAULTCLEAR" )
         {
             iss >> m_design_rules.default_clearance;
+            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::DEFAULT_CLEARANCE );
         }
         else if( token == "MINTRACKWID" )
         {
             iss >> m_design_rules.min_track_width;
+            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::MIN_TRACK_WIDTH );
         }
         else if( token == "DEFAULTTRACKWID" )
         {
             iss >> m_design_rules.default_track_width;
+            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::DEFAULT_TRACK_WIDTH );
         }
         else if( token == "MINVIASIZE" )
         {
             iss >> m_design_rules.min_via_size;
+            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::MIN_VIA_SIZE );
         }
         else if( token == "DEFAULTVIASIZE" )
         {
             iss >> m_design_rules.default_via_size;
+            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::DEFAULT_VIA_SIZE );
         }
         else if( token == "MINVIADRILL" )
         {
             iss >> m_design_rules.min_via_drill;
+            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::MIN_VIA_DRILL );
         }
         else if( token == "DEFAULTVIADRILL" )
         {
             iss >> m_design_rules.default_via_drill;
+            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::DEFAULT_VIA_DRILL );
         }
         else if( token == "HOLEHOLE" )
         {
             iss >> m_design_rules.hole_to_hole;
+            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::HOLE_TO_HOLE );
         }
         else if( token == "SILKCLEAR" )
         {
             iss >> m_design_rules.silk_clearance;
+            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::SILK_CLEARANCE );
         }
         else if( token == "MASKCLEAR" )
         {
             iss >> m_design_rules.mask_clearance;
+            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::MASK_CLEARANCE );
         }
     }
 }
@@ -653,11 +722,12 @@ void PARSER::parseSectionPARTS( std::ifstream& aStream )
                 attr.right_reading = ( right_reading_str == "Y" || right_reading_str == "ORTHO" );
             }
 
-            // Line 2: Font
-            if( !readLine( aStream, line ) ) break;
-            attr.font_info = line;
+            if( m_has_font_lines )
+            {
+                if( !readLine( aStream, line ) ) break;
+                attr.font_info = line;
+            }
 
-            // Line 3: Name
             if( !readLine( aStream, line ) ) break;
             attr.name = line;
 
@@ -1106,6 +1176,12 @@ void PARSER::parseSectionVIA( std::ifstream& aStream )
                 def.has_mask_back = true;
         }
 
+        if( def.drill_start > 0 && def.drill_end > 0 )
+        {
+            min_layer = std::min( def.drill_start, def.drill_end );
+            max_layer = std::max( def.drill_start, def.drill_end );
+        }
+
         // Determine layer span and via type
         if( min_layer <= max_layer )
         {
@@ -1193,7 +1269,7 @@ void PARSER::parseSectionPOUR( std::ifstream& aStream )
 
             POUR pour;
             pour.name = name;
-            pour.net_name = signame;
+            pour.net_name = normalizeNetName( signame );
             pour.layer = level;
             pour.priority = priority;
             pour.width = width;
@@ -1227,16 +1303,29 @@ void PARSER::parseSectionPOUR( std::ifstream& aStream )
             // Handle different piece types
             if( poly_type == "CIRCLE" || poly_type == "CIRCUT" )
             {
-                // Circle piece: one line with center and radius info
-                // Format: xloc yloc radius
-                if( !readLine( aStream, line ) )
-                    break;
+                // Circle piece: `corners` lines (always 2 in practice), each a diametrically
+                // opposite endpoint -- not a single "xloc yloc radius" line.
+                std::vector<std::pair<double, double>> endpoints;
 
-                std::stringstream iss3( line );
-                double cx = 0.0, cy = 0.0, radius = 0.0;
-
-                if( iss3 >> cx >> cy >> radius )
+                for( int j = 0; j < corners; ++j )
                 {
+                    if( !readLine( aStream, line ) )
+                        break;
+
+                    std::stringstream iss3( line );
+                    double px = 0.0, py = 0.0;
+
+                    if( iss3 >> px >> py )
+                        endpoints.emplace_back( px, py );
+                }
+
+                if( endpoints.size() == 2 )
+                {
+                    double cx = ( endpoints[0].first + endpoints[1].first ) / 2.0;
+                    double cy = ( endpoints[0].second + endpoints[1].second ) / 2.0;
+                    double radius = std::hypot( endpoints[1].first - endpoints[0].first,
+                                                endpoints[1].second - endpoints[0].second ) / 2.0;
+
                     // Create arc representing full circle
                     ARC arc{};
                     arc.cx = x + cx;
@@ -1489,32 +1578,30 @@ void PARSER::parseSectionPARTDECAL( std::ifstream& aStream )
         }
 
         // Parse Text/Labels
-        // The header says how many text/labels.
-        // In the example:
-        // VALUE ...
-        // Regular ...
-        // Part Type
-        // VALUE ...
-        // Regular ...
-        // Ref.Des.
-
-        // Each text/label seems to take 3 lines?
-        // VALUE line, Font line, Content line.
+        // V9+ format: 3 lines per entry (VALUE line, font line, name line)
+        // V5.x format: 2 lines per entry (VALUE line, name line, no font)
 
         for( int i = 0; i < text_cnt + labels; ++i )
         {
-             std::string line1, line2, line3;
-             if( !readLine( aStream, line1 ) ) break;
-             if( !readLine( aStream, line2 ) ) break;
-             if( !readLine( aStream, line3 ) ) break;
+             std::string attrLine, fontLine, nameLine;
+
+             if( !readLine( aStream, attrLine ) )
+                 break;
+
+             if( m_has_font_lines )
+             {
+                 if( !readLine( aStream, fontLine ) )
+                     break;
+             }
+
+             if( !readLine( aStream, nameLine ) )
+                 break;
 
              ATTRIBUTE attr;
-             // Line 1: VALUE X Y ...
-             std::stringstream ss( line1 );
+             std::stringstream ss( attrLine );
              std::string type_token;
              ss >> type_token;
 
-             // First token is visibility type: VALUE, FULL_NAME, NAME, FULL_BOTH, BOTH, NONE
              std::string mirrored_str, right_reading_str;
 
              if( ss >> attr.x >> attr.y >> attr.orientation >> attr.level
@@ -1528,34 +1615,38 @@ void PARSER::parseSectionPARTDECAL( std::ifstream& aStream )
                  attr.right_reading = ( right_reading_str == "Y" || right_reading_str == "ORTHO" );
              }
 
-             attr.font_info = line2;
-             attr.name = line3;
+             attr.font_info = fontLine;
+             attr.name = nameLine;
 
              decal.attributes.push_back( attr );
-        }        // Parse Terminals (T lines)
+        }
+
+        // Parse Terminals (T lines)
         // T-150  -110  -150  -110  1
-        // Format: T X Y NMX NMY PINNUM
-        // Wait, the example has: T-150 -110 -150 -110 1
-        // It seems to be T<X> <Y> <NMX> <NMY> <PINNUM>
-        // Note: T is attached to X coordinate sometimes? "T-150"
+        // Format: T X Y NMX NMY [PINNUM]
+        // The T prefix is concatenated with the X coordinate (e.g. "T-150").
+        // V5.x omits the pin number; V9+ includes it.
 
         for( int i = 0; i < terminals; ++i )
         {
             if( !readLine( aStream, line ) ) break;
 
-            // Handle T prefix
             size_t t_pos = line.find( 'T' );
+
             if( t_pos != std::string::npos )
-            {
-                line[t_pos] = ' '; // Replace T with space
-            }
+                line[t_pos] = ' ';
 
             std::stringstream iss_t( line );
             TERMINAL term;
             double nmx = 0.0, nmy = 0.0;
 
-            if( iss_t >> term.x >> term.y >> nmx >> nmy >> term.name )
+            if( iss_t >> term.x >> term.y >> nmx >> nmy )
             {
+                iss_t >> term.name;
+
+                if( term.name.empty() )
+                    term.name = std::to_string( i + 1 );
+
                 decal.terminals.push_back( term );
             }
         }
@@ -1829,12 +1920,16 @@ void PARSER::parseSectionROUTES( std::ifstream& aStream )
     double last_plane_connection_width = 0;
     bool last_plane_on_copper = false;
     std::string default_via_name;
+    bool has_pending_arc_center = false;
+    ARC_POINT pending_arc_center;
+    std::string pending_arc_dir;
 
     while( readLine( aStream, line ) )
     {
         if( line[0] == '*' )
         {
-             if( line.rfind( "*SIGNAL*", 0 ) == 0 )
+             // Pulsonix abbreviates the signal header to *SIG*
+             if( line.rfind( "*SIGNAL*", 0 ) == 0 || line.rfind( "*SIG*", 0 ) == 0 )
              {
                  if( in_track && current_route )
                  {
@@ -1844,10 +1939,11 @@ void PARSER::parseSectionROUTES( std::ifstream& aStream )
                  }
 
                  prev_is_plane_connection = false;
+                 has_pending_arc_center = false;
 
                  std::istringstream iss( line );
                  std::string token;
-                 iss >> token; // *SIGNAL*
+                 iss >> token; // *SIGNAL* or *SIG*
 
                  std::string net_name;
                  iss >> net_name;
@@ -2099,18 +2195,52 @@ void PARSER::parseSectionROUTES( std::ifstream& aStream )
             }
         }
 
-        // If an arc direction was specified, mark this as an arc point
-        // The arc center will be calculated from the previous and next points
+        // A corner carrying an arc direction is the arc's center, not a track vertex.
+        // Per the PADS ASCII spec the arc begins on the preceding corner and ends on
+        // the following one, curving around this corner. Defer it and attach explicit
+        // geometry to the next corner.
         if( !arc_dir.empty() )
         {
-            // For route arcs, we need previous point to calculate arc parameters
-            // The arc goes from previous point to this point with given direction
-            // PADS uses CW/CCW to indicate arc direction
-            // We'll store a placeholder arc and the loader will need to compute it
-            pt.is_arc = true;
+            pending_arc_center = pt;
+            pending_arc_dir = arc_dir;
+            has_pending_arc_center = true;
+            continue;
+        }
 
-            // Delta angle sign indicates direction: positive = CCW, negative = CW
-            pt.arc.delta_angle = ( arc_dir == "CCW" ) ? 90.0 : -90.0;
+        if( has_pending_arc_center )
+        {
+            has_pending_arc_center = false;
+
+            if( in_track && !current_track.points.empty() )
+            {
+                const ARC_POINT& arc_start = current_track.points.back();
+                double dx0 = arc_start.x - pending_arc_center.x;
+                double dy0 = arc_start.y - pending_arc_center.y;
+                double start_angle = std::atan2( dy0, dx0 );
+                double end_angle =
+                        std::atan2( pt.y - pending_arc_center.y, pt.x - pending_arc_center.x );
+                double sweep = end_angle - start_angle;
+
+                // atan2 differences land in (-2pi, 2pi); pull the sweep onto the arc's
+                // side so the winding matches the recorded direction.
+                if( pending_arc_dir == "CCW" )
+                {
+                    while( sweep <= 0.0 )
+                        sweep += 2.0 * M_PI;
+                }
+                else
+                {
+                    while( sweep >= 0.0 )
+                        sweep -= 2.0 * M_PI;
+                }
+
+                pt.is_arc = true;
+                pt.arc.cx = pending_arc_center.x;
+                pt.arc.cy = pending_arc_center.y;
+                pt.arc.radius = std::sqrt( dx0 * dx0 + dy0 * dy0 );
+                pt.arc.start_angle = start_angle * 180.0 / M_PI;
+                pt.arc.delta_angle = sweep * 180.0 / M_PI;
+            }
         }
 
         // Per PADS spec: Layer 0 means "unrouted portion" - these are NOT physical tracks.
@@ -2418,58 +2548,62 @@ void PARSER::parseSectionTEXT( std::ifstream& aStream )
             }
         }
 
-        // Read Font line
-        // Format: fontstyle[:fontheight:fontdescent] fontface
-        if( readLine( aStream, line ) )
+        if( m_has_font_lines )
         {
-            std::istringstream fiss( line );
-            std::string font_style_part;
-
-            fiss >> font_style_part;
-
-            size_t colon_pos = font_style_part.find( ':' );
-
-            if( colon_pos != std::string::npos )
+            // Read Font line
+            // Format: fontstyle[:fontheight:fontdescent] fontface
+            if( readLine( aStream, line ) )
             {
-                text.font_style = font_style_part.substr( 0, colon_pos );
-                std::string remaining = font_style_part.substr( colon_pos + 1 );
+                std::istringstream fiss( line );
+                std::string font_style_part;
 
-                size_t second_colon = remaining.find( ':' );
+                fiss >> font_style_part;
 
-                if( second_colon != std::string::npos )
+                size_t colon_pos = font_style_part.find( ':' );
+
+                if( colon_pos != std::string::npos )
                 {
-                    text.font_height = PADS_COMMON::ParseDouble(
-                            remaining.substr( 0, second_colon ), 0.0, "font height" );
-                    text.font_descent = PADS_COMMON::ParseDouble(
-                            remaining.substr( second_colon + 1 ), 0.0, "font descent" );
+                    text.font_style = font_style_part.substr( 0, colon_pos );
+                    std::string remaining = font_style_part.substr( colon_pos + 1 );
+
+                    size_t second_colon = remaining.find( ':' );
+
+                    if( second_colon != std::string::npos )
+                    {
+                        text.font_height = PADS_COMMON::ParseDouble(
+                                remaining.substr( 0, second_colon ), 0.0, "font height" );
+                        text.font_descent = PADS_COMMON::ParseDouble(
+                                remaining.substr( second_colon + 1 ), 0.0, "font descent" );
+                    }
+                    else
+                    {
+                        text.font_height =
+                                PADS_COMMON::ParseDouble( remaining, 0.0, "font height" );
+                    }
                 }
                 else
                 {
-                    text.font_height = PADS_COMMON::ParseDouble( remaining, 0.0, "font height" );
+                    text.font_style = font_style_part;
                 }
-            }
-            else
-            {
-                text.font_style = font_style_part;
-            }
 
-            // Extract font face (after angle brackets or rest of line)
-            size_t bracket_start = line.find( '<' );
-            size_t bracket_end = line.find( '>' );
+                size_t bracket_start = line.find( '<' );
+                size_t bracket_end = line.find( '>' );
 
-            if( bracket_start != std::string::npos && bracket_end != std::string::npos )
-            {
-                text.font_face = line.substr( bracket_start + 1, bracket_end - bracket_start - 1 );
-            }
-            else
-            {
-                std::string rest;
-                std::getline( fiss, rest );
+                if( bracket_start != std::string::npos && bracket_end != std::string::npos )
+                {
+                    text.font_face =
+                            line.substr( bracket_start + 1, bracket_end - bracket_start - 1 );
+                }
+                else
+                {
+                    std::string rest;
+                    std::getline( fiss, rest );
 
-                if( !rest.empty() && rest[0] == ' ' )
-                    rest = rest.substr( 1 );
+                    if( !rest.empty() && rest[0] == ' ' )
+                        rest = rest.substr( 1 );
 
-                text.font_face = rest;
+                    text.font_face = rest;
+                }
             }
         }
 
@@ -2670,26 +2804,49 @@ void PARSER::parseSectionLINES( std::ifstream& aStream )
              break;
         }
 
-        // Header format: name type xloc yloc pieces flags [text [signame]]
+        // Header format: name type xloc yloc pieces flags [text] [signame]
+        // While the docs claim `... pieces flags [text [signame]]`, and the `*REMARK*` lines our
+        // sample files claim `... pieces text signame`, the files themselves clearly contain many
+        // instances of `pieces flags signame`.
         std::istringstream iss( line );
         std::string name, type;
         double xloc = 0.0, yloc = 0.0;
         int pieces = 0, flags = 0, textCount = 0;
+        std::string seventhToken, eighthToken;
         std::string signame;
 
-        iss >> name >> type >> xloc >> yloc >> pieces >> flags;
+        iss >> name >> type >> xloc >> yloc >> pieces >> flags >> seventhToken >> eighthToken;
 
-        // Try to read optional text count and signal name (for COPPER type).
-        // Standard format: pieces flags textcount signame
-        // EasyEDA format:  pieces flags signame (no text count)
-        if( iss >> textCount )
+        if( !eighthToken.empty() )
         {
-            iss >> signame;
+            // If we have the full eight tokens, the last two must be text-count and signame.
+
+            signame = eighthToken;
+
+            std::istringstream tiss( seventhToken );
+            tiss >> textCount;
         }
-        else
+        else if( !seventhToken.empty() )
         {
-            iss.clear();
-            iss >> signame;
+            // Here's where it gets dicey: with seven tokens we don't know whether the last
+            // is a text-count or a signame.  We can't compare with known signal names, as
+            // they're all later in the file.  The best we can do is assume that anything that
+            // is all digits is a text-count, and that any signame will contain at least one
+            // symbol or letter.
+
+            if( std::all_of( seventhToken.begin(), seventhToken.end(),
+                             [](unsigned char c)
+                             {
+                                 return std::isdigit( c );
+                             } ) )
+            {
+                std::istringstream tiss( seventhToken );
+                tiss >> textCount;
+            }
+            else
+            {
+                signame = seventhToken;
+            }
         }
 
         // Check for optional .REUSE. line after header
@@ -2957,7 +3114,7 @@ void PARSER::parseSectionLINES( std::ifstream& aStream )
                 dim.points.push_back( pt2 );
             }
 
-            // Parse text items for this dimension (same 3-line format as board text).
+            // Parse text items for this dimension.
             // The first text is used as the dimension value label.
             for( int t = 0; t < textCount; ++t )
             {
@@ -2976,8 +3133,11 @@ void PARSER::parseSectionLINES( std::ifstream& aStream )
 
                 if( tiss.fail() )
                 {
-                    readLine( aStream, line );
-                    readLine( aStream, line );
+                    int skipLines = m_has_font_lines ? 2 : 1;
+
+                    for( int s = 0; s < skipLines; ++s )
+                        readLine( aStream, line );
+
                     continue;
                 }
 
@@ -2986,9 +3146,11 @@ void PARSER::parseSectionLINES( std::ifstream& aStream )
                 double theight = 0.0, twidth = 0.0;
                 tiss >> trot >> tlayer >> theight >> twidth;
 
-                // Font line
-                if( !readLine( aStream, line ) )
-                    break;
+                if( m_has_font_lines )
+                {
+                    if( !readLine( aStream, line ) )
+                        break;
+                }
 
                 // Content line
                 if( !readLine( aStream, line ) )
@@ -3267,7 +3429,7 @@ void PARSER::parseSectionLINES( std::ifstream& aStream )
                 copper.name = name;
                 copper.layer = level;
                 copper.width = width;
-                copper.net_name = signame;
+                copper.net_name = normalizeNetName( signame );
 
                 copper.filled = ( shape_type == "COPCLS" || shape_type == "COPCIR" );
                 copper.is_cutout = ( shape_type == "COPCUT" || shape_type == "COPCCO" ||
@@ -3524,8 +3686,9 @@ void PARSER::parseSectionLINES( std::ifstream& aStream )
             }
         }
 
-        // Parse text items that follow the pieces (3 lines each: properties, font, content).
-        // Text coordinates are relative to the drawing item origin.
+        // Parse text items that follow the pieces.
+        // V9+ format: 3 lines each (properties, font, content)
+        // V5.x format: 2 lines each (properties, content)
         for( int t = 0; t < textCount; ++t )
         {
             if( !readLine( aStream, line ) )
@@ -3545,9 +3708,11 @@ void PARSER::parseSectionLINES( std::ifstream& aStream )
 
             if( tiss.fail() )
             {
-                // Consume remaining 2 lines and continue
-                readLine( aStream, line );
-                readLine( aStream, line );
+                int skipLines = m_has_font_lines ? 2 : 1;
+
+                for( int s = 0; s < skipLines; ++s )
+                    readLine( aStream, line );
+
                 continue;
             }
 
@@ -3559,32 +3724,37 @@ void PARSER::parseSectionLINES( std::ifstream& aStream )
             text.mirrored = ( mirrored == "M" );
             tiss >> text.hjust >> text.vjust;
 
-            // Font line
-            if( !readLine( aStream, line ) )
-                break;
-
-            if( line[0] == '*' )
+            if( m_has_font_lines )
             {
-                pushBackLine( line );
-                return;
+                if( !readLine( aStream, line ) )
+                    break;
+
+                if( line[0] == '*' )
+                {
+                    pushBackLine( line );
+                    return;
+                }
+
+                size_t bracket_start = line.find( '<' );
+                size_t bracket_end = line.find( '>' );
+
+                if( bracket_start != std::string::npos && bracket_end != std::string::npos )
+                {
+                    text.font_face =
+                            line.substr( bracket_start + 1, bracket_end - bracket_start - 1 );
+                }
+
+                std::istringstream fiss( line );
+                std::string font_style_part;
+                fiss >> font_style_part;
+
+                size_t colon_pos = font_style_part.find( ':' );
+
+                if( colon_pos != std::string::npos )
+                    text.font_style = font_style_part.substr( 0, colon_pos );
+                else
+                    text.font_style = font_style_part;
             }
-
-            size_t bracket_start = line.find( '<' );
-            size_t bracket_end = line.find( '>' );
-
-            if( bracket_start != std::string::npos && bracket_end != std::string::npos )
-                text.font_face = line.substr( bracket_start + 1, bracket_end - bracket_start - 1 );
-
-            std::istringstream fiss( line );
-            std::string font_style_part;
-            fiss >> font_style_part;
-
-            size_t colon_pos = font_style_part.find( ':' );
-
-            if( colon_pos != std::string::npos )
-                text.font_style = font_style_part.substr( 0, colon_pos );
-            else
-                text.font_style = font_style_part;
 
             // Content line
             if( !readLine( aStream, line ) )
@@ -3605,8 +3775,15 @@ void PARSER::parseSectionLINES( std::ifstream& aStream )
 void PARSER::parseSectionPARTTYPE( std::ifstream& aStream )
 {
     std::string line;
-    PART_TYPE* currentPartType = nullptr;
-    GATE_DEF* currentGate = nullptr;
+    PART_TYPE*  currentPartType = nullptr;
+    GATE_DEF*   currentGate = nullptr;
+
+    // Records carry no terminator and a part type name can look exactly like pin data, so the
+    // header counts are the only reliable way to find where a record ends
+    int pendingGates = 0;
+    int pendingGatePins = 0;
+    int pendingSigPins = 0;
+    int pendingUnusedPins = 0;
 
     // Helper to parse pin electrical type character
     auto parsePinElecType = []( char c ) -> PIN_ELEC_TYPE {
@@ -3624,6 +3801,23 @@ void PARSER::parseSectionPARTTYPE( std::ifstream& aStream )
         }
     };
 
+    auto isInteger = []( const std::string& aToken ) -> bool
+    {
+        return !aToken.empty() && aToken.find_first_not_of( "0123456789" ) == std::string::npos;
+    };
+
+    auto tokenize = []( const std::string& aLine ) -> std::vector<std::string>
+    {
+        std::istringstream       lss( aLine );
+        std::vector<std::string> tokens;
+        std::string              token;
+
+        while( lss >> token )
+            tokens.push_back( token );
+
+        return tokens;
+    };
+
     while( readLine( aStream, line ) )
     {
         if( line[0] == '*' )
@@ -3632,129 +3826,12 @@ void PARSER::parseSectionPARTTYPE( std::ifstream& aStream )
             break;
         }
 
-        if( line.empty() )
-            continue;
-
-        // Gate line: G gateswap pins
-        if( line.rfind( "G ", 0 ) == 0 && currentPartType )
-        {
-            std::istringstream gss( line );
-            std::string g_keyword;
-            int gateSwap = 0, pinCount = 0;
-            gss >> g_keyword >> gateSwap >> pinCount;
-
-            GATE_DEF gate;
-            gate.gate_swap_type = gateSwap;
-            currentPartType->gates.push_back( gate );
-            currentGate = &currentPartType->gates.back();
-            continue;
-        }
-
-        // SIGPIN pinno width signm
-        if( line.rfind( "SIGPIN", 0 ) == 0 && currentPartType )
-        {
-            std::istringstream sss( line );
-            std::string keyword;
-            SIGPIN sigpin;
-
-            sss >> keyword >> sigpin.pin_number >> sigpin.width >> sigpin.signal_name;
-
-            if( !sigpin.pin_number.empty() )
-                currentPartType->signal_pins.push_back( sigpin );
-
-            continue;
-        }
-
-        // Check if this line contains pin definitions (format: pinnumber.swptyp.pintyp[.funcname])
-        // These follow a gate definition. Pin definition tokens have at least 3 dot-separated parts.
-        // Part type header lines may also contain dots in the name (e.g., "CAPSMT0.1UF0402X7R50V")
-        // but their first token won't have 3+ parts, so we check for that.
-        if( line.find( '.' ) != std::string::npos && currentPartType )
-        {
-            // First check if this could be a part type header line with a dot in the name.
-            // Part type headers have format: NAME DECAL CLASS ATTRS ... where NAME may contain dots
-            // but the first dot-separated segment will have <3 parts.
-            std::stringstream check_ss( line );
-            std::string first_token;
-            check_ss >> first_token;
-
-            int dot_count = 0;
-
-            for( char c : first_token )
-            {
-                if( c == '.' )
-                    dot_count++;
-            }
-
-            // If first token has <2 dots, this could be a part type header, not a pin definition
-            if( dot_count < 2 )
-            {
-                // Fall through to part type header parsing below
-            }
-            else
-            {
-            std::stringstream ss( line );
-            std::string token;
-
-            while( ss >> token )
-            {
-                // Parse pin format: PINNAME.SWAPTYPE.PINTYPE[.FUNCNAME] or PINNAME.PADINDEX.TYPE.NET
-                std::vector<std::string> parts;
-                size_t start = 0;
-                size_t pos = 0;
-
-                while( ( pos = token.find( '.', start ) ) != std::string::npos )
-                {
-                    parts.push_back( token.substr( start, pos - start ) );
-                    start = pos + 1;
-                }
-
-                parts.push_back( token.substr( start ) );
-
-                if( parts.size() >= 3 )
-                {
-                    // Check if this is a gate pin definition or pad stack mapping
-                    // Gate pin: pinnumber.swaptype.pintype[.funcname]
-                    // Pad map: pinname.padindex.type.netname
-
-                    bool isNumericSecond = !parts[1].empty() &&
-                        std::all_of( parts[1].begin(), parts[1].end(), ::isdigit );
-
-                    if( currentGate && parts[2].size() == 1 && !isNumericSecond )
-                    {
-                        // This looks like a gate pin definition
-                        GATE_PIN gpin;
-                        gpin.pin_number = parts[0];
-                        gpin.swap_type = PADS_COMMON::ParseInt( parts[1], 0, "gate pin swap" );
-
-                        if( !parts[2].empty() )
-                            gpin.elec_type = parsePinElecType( parts[2][0] );
-
-                        if( parts.size() >= 4 )
-                            gpin.func_name = parts[3];
-
-                        currentGate->pins.push_back( gpin );
-                    }
-                    else if( isNumericSecond )
-                    {
-                        int padIdx = PADS_COMMON::ParseInt( parts[1], -1, "pad index" );
-
-                        if( padIdx >= 0 )
-                            currentPartType->pin_pad_map[parts[0]] = padIdx;
-                    }
-                }
-            }
-
-            continue;
-            }
-        }
-
         // Attribute block enclosed in braces
         if( line[0] == '{' && currentPartType )
         {
             while( readLine( aStream, line ) )
             {
-                if( line.empty() || line[0] == '}' )
+                if( line[0] == '}' )
                     break;
 
                 if( line[0] == '*' )
@@ -3795,19 +3872,142 @@ void PARSER::parseSectionPARTTYPE( std::ifstream& aStream )
         if( line[0] == '{' || line[0] == '}' )
             continue;
 
-        // Part type definition line: NAME DECAL CLASS ATTRS GATES SIGS PINSEQ STATE
-        std::stringstream ss( line );
-        std::string name, decal;
-        ss >> name >> decal;
+        std::vector<std::string> tokens = tokenize( line );
 
-        if( !name.empty() && name[0] != 'G' )
+        if( tokens.empty() )
+            continue;
+
+        // Pin tokens wrap freely across lines, so the gate's declared count marks the end
+        if( pendingGatePins > 0 )
         {
-            PART_TYPE pt;
-            pt.name = name;
-            pt.decal_name = decal;
-            m_part_types[name] = pt;
-            currentPartType = &m_part_types[name];
-            currentGate = nullptr;
+            for( const std::string& token : tokens )
+            {
+                if( pendingGatePins == 0 )
+                    break;
+
+                pendingGatePins--;
+
+                // Parse pin format: PINNAME.SWAPTYPE.PINTYPE[.FUNCNAME] or PINNAME.PADINDEX.TYPE.NET
+                std::vector<std::string> parts;
+                size_t                   start = 0;
+                size_t                   pos = 0;
+
+                while( ( pos = token.find( '.', start ) ) != std::string::npos )
+                {
+                    parts.push_back( token.substr( start, pos - start ) );
+                    start = pos + 1;
+                }
+
+                parts.push_back( token.substr( start ) );
+
+                if( parts.size() < 3 )
+                    continue;
+
+                // Check if this is a gate pin definition or pad stack mapping
+                // Gate pin: pinnumber.swaptype.pintype[.funcname]
+                // Pad map: pinname.padindex.type.netname
+                bool isNumericSecond = isInteger( parts[1] );
+
+                if( currentGate && parts[2].size() == 1 && !isNumericSecond )
+                {
+                    GATE_PIN gpin;
+                    gpin.pin_number = parts[0];
+                    gpin.swap_type = PADS_COMMON::ParseInt( parts[1], 0, "gate pin swap" );
+
+                    if( !parts[2].empty() )
+                        gpin.elec_type = parsePinElecType( parts[2][0] );
+
+                    if( parts.size() >= 4 )
+                        gpin.func_name = parts[3];
+
+                    currentGate->pins.push_back( gpin );
+                }
+                else if( isNumericSecond )
+                {
+                    int padIdx = PADS_COMMON::ParseInt( parts[1], -1, "pad index" );
+
+                    if( padIdx >= 0 )
+                        currentPartType->pin_pad_map[parts[0]] = padIdx;
+                }
+            }
+
+            continue;
+        }
+
+        // Unused pin names are discarded, but still have to be counted off so a run of bare
+        // pin numbers is not read as the next header
+        if( pendingGates == 0 && pendingSigPins == 0 && pendingUnusedPins > 0 )
+        {
+            pendingUnusedPins -= std::min<int>( pendingUnusedPins, tokens.size() );
+            continue;
+        }
+
+        // Gate line: G gateswap pins
+        if( currentPartType && tokens.size() >= 3 && tokens[0] == "G" && isInteger( tokens[1] )
+            && isInteger( tokens[2] ) )
+        {
+            GATE_DEF gate;
+            gate.gate_swap_type = PADS_COMMON::ParseInt( tokens[1], 0, "gate swap" );
+            currentPartType->gates.push_back( gate );
+            currentGate = &currentPartType->gates.back();
+
+            pendingGatePins = PADS_COMMON::ParseInt( tokens[2], 0, "gate pin count" );
+
+            if( pendingGates > 0 )
+                pendingGates--;
+
+            continue;
+        }
+
+        // SIGPIN pinno width signm
+        if( currentPartType && tokens[0] == "SIGPIN" )
+        {
+            std::istringstream sss( line );
+            std::string        keyword;
+            SIGPIN             sigpin;
+
+            sss >> keyword >> sigpin.pin_number >> sigpin.width >> sigpin.signal_name;
+
+            if( !sigpin.pin_number.empty() )
+                currentPartType->signal_pins.push_back( sigpin );
+
+            if( pendingSigPins > 0 )
+                pendingSigPins--;
+
+            continue;
+        }
+
+        // Header is NAME DECALNM [UNITS] TYPE GATES SIGPINS UNUSEDPINNMS FLAGS ECO, and V5.0
+        // and V2005.0 insert UNITS, so the counts start at the first numeric column past the decal
+        PART_TYPE pt;
+        pt.name = tokens[0];
+
+        if( tokens.size() > 1 )
+            pt.decal_name = tokens[1];
+
+        m_part_types[pt.name] = pt;
+        currentPartType = &m_part_types[pt.name];
+        currentGate = nullptr;
+
+        pendingGates = 0;
+        pendingGatePins = 0;
+        pendingSigPins = 0;
+        pendingUnusedPins = 0;
+
+        for( size_t ii = 2; ii < tokens.size(); ++ii )
+        {
+            if( !isInteger( tokens[ii] ) )
+                continue;
+
+            pendingGates = PADS_COMMON::ParseInt( tokens[ii], 0, "part type gates" );
+
+            if( ii + 1 < tokens.size() && isInteger( tokens[ii + 1] ) )
+                pendingSigPins = PADS_COMMON::ParseInt( tokens[ii + 1], 0, "part type sigpins" );
+
+            if( ii + 2 < tokens.size() && isInteger( tokens[ii + 2] ) )
+                pendingUnusedPins = PADS_COMMON::ParseInt( tokens[ii + 2], 0, "part type unused pins" );
+
+            break;
         }
     }
 }
@@ -4093,11 +4293,13 @@ void PARSER::parseSectionJUMPER( std::ifstream& aStream )
                 attr.right_reading = ( right_reading_str == "Y" || right_reading_str == "ORTHO" );
             }
 
-            // Line 2: Font info
-            if( !readLine( aStream, line ) )
-                break;
+            if( m_has_font_lines )
+            {
+                if( !readLine( aStream, line ) )
+                    break;
 
-            attr.font_info = line;
+                attr.font_info = line;
+            }
 
             jumper.labels.push_back( attr );
         }
@@ -4518,6 +4720,15 @@ void PARSER::parseSectionMISC( std::ifstream& aStream )
 
                     if( isDefaultRuleSet )
                     {
+                        if( m_design_rules.default_clearance != std::numeric_limits<double>::max() )
+                        {
+                            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::DEFAULT_CLEARANCE );
+                            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::MIN_CLEARANCE );
+                        }
+
+                        if( m_design_rules.copper_edge_clearance != std::numeric_limits<double>::max() )
+                            m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::COPPER_EDGE_CLEARANCE );
+
                         if( m_design_rules.default_clearance
                             == std::numeric_limits<double>::max() )
                         {
@@ -4638,14 +4849,17 @@ void PARSER::parseSectionMISC( std::ifstream& aStream )
                     if( token == "MIN_TRACK_WIDTH" )
                     {
                         m_design_rules.min_track_width = val;
+                        m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::MIN_TRACK_WIDTH );
                     }
                     else if( token == "REC_TRACK_WIDTH" )
                     {
                         m_design_rules.default_track_width = val;
+                        m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::DEFAULT_TRACK_WIDTH );
                     }
                     else if( token == "DRILL_TO_DRILL" )
                     {
                         m_design_rules.hole_to_hole = val;
+                        m_design_rules.MarkSpecified( DESIGN_RULE_FIELD::HOLE_TO_HOLE );
                     }
                     else if( token == "OUTLINE_TO_TRACK" || token == "OUTLINE_TO_VIA"
                              || token == "OUTLINE_TO_PAD" || token == "OUTLINE_TO_COPPER"

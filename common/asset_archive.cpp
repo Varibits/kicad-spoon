@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <wx/tarstrm.h>
@@ -97,7 +97,7 @@ long ASSET_ARCHIVE::GetFilePointer( const wxString& aFilePath, const unsigned ch
     if( aFilePath.IsEmpty() )
         return -1;
 
-    wxASSERT( aDest );
+    wxCHECK( aDest, -1 );
 
     if( !m_fileInfoCache.count( aFilePath ) )
         return -1;

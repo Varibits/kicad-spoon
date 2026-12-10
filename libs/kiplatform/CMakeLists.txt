@@ -3,16 +3,19 @@ set( PLATFORM_COMPILE_DEFS "" )
 # Add port-specific files and definitions
 if( KICAD_WX_PORT STREQUAL osx )
     set( PLATFORM_SRCS
+        port/wxosx/touchpad.mm
         port/wxosx/ui.mm
         port/wxosx/webview.mm
         )
 elseif( KICAD_WX_PORT STREQUAL msw )
     set( PLATFORM_SRCS
+        port/wxmsw/touchpad.cpp
         port/wxmsw/ui.cpp
         port/wxmsw/webview.cpp
         )
 elseif( KICAD_WX_PORT STREQUAL gtk )
     set( PLATFORM_SRCS
+        port/wxgtk/touchpad.cpp
         port/wxgtk/ui.cpp
         port/wxgtk/webview.cpp
         )
@@ -20,9 +23,14 @@ elseif( KICAD_WX_PORT STREQUAL gtk )
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
 
+    # X11 is used directly for the window-manager class hint (see port/wxgtk/ui.cpp); GTK links
+    # it only privately, so we need it explicitly on the final link line.
+    find_package( X11 REQUIRED )
+
     # Detect GTK3 and configure it
     set( PLATFORM_LIBS
         ${GTK3_LIBRARIES}
+        X11::X11
         )
 
     include_directories( SYSTEM ${GTK3_INCLUDE_DIRS} )

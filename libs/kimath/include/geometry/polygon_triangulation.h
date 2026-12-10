@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  *
  * Based on Uniform Plane Subdivision algorithm from Lamot, Marko, and Borut Žalik.
  * "A fast polygon triangulation algorithm based on uniform plane subdivision."
@@ -48,6 +44,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <deque>
 #include <cmath>
 #include <vector>
@@ -66,12 +63,22 @@
 #if defined( __MINGW32__ )
     #define TRIANGULATESIMPLIFICATIONLEVEL 50
     #define TRIANGULATEMINIMUMAREA 1000
+    #define TRIANGULATEDELAUNAYREFINE true
 #else
     #define TRIANGULATESIMPLIFICATIONLEVEL ADVANCED_CFG::GetCfg().m_TriangulateSimplificationLevel
     #define TRIANGULATEMINIMUMAREA ADVANCED_CFG::GetCfg().m_TriangulateMinimumArea
+    #define TRIANGULATEDELAUNAYREFINE ADVANCED_CFG::GetCfg().m_TriangulateDelaunayRefine
 #endif
 
 #define TRIANGULATE_TRACE "triangulate"
+
+
+/// Whether the sliver-minimizing flip post-pass runs, from the TriangulateDelaunayRefine setting.
+static inline bool triangulationRefineEnabled()
+{
+    return TRIANGULATEDELAUNAYREFINE;
+}
+
 
 class POLYGON_TRIANGULATION : public VERTEX_SET
 {
@@ -151,12 +158,19 @@ public:
 
         outerRing->updateList();
 
+        if( VERTEX* decimated = decimateList( outerRing ) )
+            outerRing = decimated;
+
         auto retval = earcutList( outerRing );
 
         if( !retval )
         {
             wxLogTrace( TRIANGULATE_TRACE, "Tesselation with holes failed, logging remaining vertices" );
             logRemaining();
+        }
+        else if( triangulationRefineEnabled() )
+        {
+            m_result.Refine();
         }
 
         m_vertices.clear();
@@ -205,12 +219,19 @@ public:
         }
         else
         {
+            if( VERTEX* decimated = decimateList( firstVertex ) )
+                firstVertex = decimated;
+
             auto retval = earcutList( firstVertex );
 
             if( !retval )
             {
                 wxLogTrace( TRIANGULATE_TRACE, "Tesselation failed, logging remaining vertices" );
                 logRemaining();
+            }
+            else if( triangulationRefineEnabled() )
+            {
+                m_result.Refine();
             }
 
             m_vertices.clear();
@@ -539,6 +560,165 @@ private:
     }
 
     /**
+     * Replace near-collinear runs with a single chord.  Returns the new list head, or nullptr
+     * if nothing was removed.
+     *
+     * A run is absorbed only when every vertex deviates from the chord by at most the
+     * simplification level and the spanned triangle contains no other vertex.  Empty triangles
+     * are what guarantee no self-intersection: a segment can cross the new chord without
+     * crossing the edges it replaces only if an endpoint lies inside that triangle, so this
+     * keeps fracture bridges intact.  Requires a z-sorted list; run after updateList().
+     */
+    VERTEX* decimateList( VERTEX* aStart )
+    {
+        if( !aStart || aStart->next == aStart->prev )
+            return nullptr;
+
+        const double eps = TRIANGULATESIMPLIFICATIONLEVEL;
+        const double epsSq = eps * eps;
+
+        // Caps the quadratic chord re-validation as a run grows.
+        constexpr size_t kMaxRun = 256;
+
+        size_t  ringSize = 1;
+        VERTEX* head = aStart;
+
+        // The sentinel is never absorbed; anchor it at the lexicographic max, a hull corner
+        // no valid decimation would remove.
+        for( VERTEX* v = head->next; v != head; v = v->next )
+        {
+            ++ringSize;
+
+            if( v->x > aStart->x || ( v->x == aStart->x && v->y > aStart->y ) )
+                aStart = v;
+        }
+
+        if( ringSize < 8 )
+            return nullptr;
+
+        // Cumulative signed-area budget bounds net drift even when every removal cuts the same
+        // way.  Absolute term caps large rings to the QA coverage tolerance; relative term
+        // keeps small rings honest.
+        const double areaBudget = std::min( std::abs( aStart->area() ) * 2e-4, 2.5e8 );
+        double       areaUsed = 0.0;
+
+        auto inBand =
+                []( const VERTEX* p, const VERTEX* a, const VERTEX* b, double aEpsSq )
+                {
+                    double dx = b->x - a->x;
+                    double dy = b->y - a->y;
+                    double vx = p->x - a->x;
+                    double vy = p->y - a->y;
+                    double lenSq = dx * dx + dy * dy;
+                    double dot = dx * vx + dy * vy;
+
+                    if( lenSq <= 0.0 )
+                        return vx * vx + vy * vy <= aEpsSq;
+
+                    if( dot < 0.0 || dot > lenSq )
+                        return false;
+
+                    double cross = dx * vy - dy * vx;
+
+                    return cross * cross <= aEpsSq * lenSq;
+                };
+
+        // Boundary-inclusive, mirroring isEar(): fracture-bridge feet land on the triangle
+        // boundary and reject the removal.
+        auto triangleIsEmpty =
+                [this]( VERTEX* aA, VERTEX* aB, VERTEX* aC )
+                {
+                    VERTEX* a = aA;
+                    VERTEX* c = aC;
+
+                    // inTriangle() assumes the negative-area winding isEar() queries with.
+                    if( area( aA, aB, aC ) > 0 )
+                        std::swap( a, c );
+
+                    const double minTX = std::min( a->x, std::min( aB->x, c->x ) );
+                    const double minTY = std::min( a->y, std::min( aB->y, c->y ) );
+                    const double maxTX = std::max( a->x, std::max( aB->x, c->x ) );
+                    const double maxTY = std::max( a->y, std::max( aB->y, c->y ) );
+
+                    const uint32_t minZ = zOrder( minTX, minTY );
+                    const uint32_t maxZ = zOrder( maxTX, maxTY );
+
+                    for( VERTEX* p = aB->nextZ; p && p->z <= maxZ; p = p->nextZ )
+                    {
+                        if( p != aA && p != aC && p->inTriangle( *a, *aB, *c ) )
+                            return false;
+                    }
+
+                    for( VERTEX* p = aB->prevZ; p && p->z >= minZ; p = p->prevZ )
+                    {
+                        if( p != aA && p != aC && p->inTriangle( *a, *aB, *c ) )
+                            return false;
+                    }
+
+                    return true;
+                };
+
+        std::vector<const VERTEX*> absorbed;
+        absorbed.reserve( kMaxRun );
+
+        size_t  removed = 0;
+        VERTEX* anchor = aStart;
+
+        do
+        {
+            VERTEX* end = anchor->next;
+            absorbed.clear();
+
+            while( end != aStart && absorbed.size() < kMaxRun && ringSize - removed >= 4 )
+            {
+                VERTEX* tryEnd = end->next;
+
+                // A degenerate chord would leave coordinate-duplicate neighbors behind.
+                if( *anchor == *tryEnd )
+                    break;
+
+                if( !triangleIsEmpty( anchor, end, tryEnd ) )
+                    break;
+
+                double delta = 0.5 * area( anchor, end, tryEnd );
+
+                if( std::abs( areaUsed + delta ) > areaBudget )
+                    break;
+
+                // Re-validate the whole run against the grown chord, so acceptance never
+                // depends on removal order.
+                bool ok = inBand( end, anchor, tryEnd, epsSq );
+
+                for( const VERTEX* v : absorbed )
+                {
+                    if( !ok )
+                        break;
+
+                    ok = inBand( v, anchor, tryEnd, epsSq );
+                }
+
+                if( !ok )
+                    break;
+
+                areaUsed += delta;
+                absorbed.push_back( end );
+                end->remove();
+                ++removed;
+                end = tryEnd;
+            }
+
+            anchor = end;
+        } while( anchor != aStart );
+
+        wxLogTrace( TRIANGULATE_TRACE, "Removed %zu points in decimateList", removed );
+
+        if( removed )
+            return aStart;
+
+        return nullptr;
+    }
+
+    /**
      * Iterate through the list to remove NULL triangles if they exist.
      *
      * This should only be called as a last resort when tesselation fails
@@ -627,6 +807,15 @@ private:
      */
     bool earcutList( VERTEX* aPoint, int pass = 0 )
     {
+        bool retval = earcutRing( aPoint, pass );
+
+        // Other isEar() callers must not scan an index built for a ring they do not walk
+        m_reflexIndexValid = false;
+        return retval;
+    }
+
+    bool earcutRing( VERTEX* aPoint, int pass )
+    {
         constexpr int kMaxRecursion = 64;
 
         if( pass >= kMaxRecursion )
@@ -646,8 +835,24 @@ private:
         int internal_pass = 1;
         constexpr int kEarLookahead = 2;
 
+        // Below this size, building the index costs more than the ear tests it saves
+        constexpr size_t kReflexIndexMinVertices = 8192;
+        size_t           ringSize = 0;
+        const VERTEX*    walk = aPoint;
+
+        do
+        {
+            ringSize++;
+            walk = walk->next;
+        } while( walk != aPoint && ringSize < kReflexIndexMinVertices );
+
+        const bool useReflexIndex = ringSize >= kReflexIndexMinVertices;
+
         while( aPoint->prev != aPoint->next )
         {
+            if( useReflexIndex && !m_reflexIndexValid )
+                buildReflexIndex( aPoint );
+
             prev = aPoint->prev;
             next = aPoint->next;
 
@@ -677,6 +882,10 @@ private:
                 m_result.AddTriangle( prev->i, bestEar->i, next->i );
                 bestEar->remove();
 
+                // A degenerate ear can leave a neighbor reflex that the index never recorded
+                if( isUnindexedReflex( prev ) || isUnindexedReflex( next ) )
+                    m_reflexIndexValid = false;
+
                 // Skip one vertex as the triangle will account for the prev node
                 aPoint = next->next;
                 stop = next->next;
@@ -697,6 +906,7 @@ private:
                 // remove two nodes involved
                 next->remove();
                 aPoint->remove();
+                m_reflexIndexValid = false;
 
                 aPoint = nextNext;
                 stop = nextNext;
@@ -713,6 +923,9 @@ private:
             if( aPoint == stop && aPoint->prev != aPoint->next )
             {
                 VERTEX* newPoint;
+
+                // Every recovery step below edits the ring
+                m_reflexIndexValid = false;
 
                 // Removing null triangles will remove steiner points as well as colinear points
                 // that are three in a row.  Because our next step is to subdivide the polygon,
@@ -770,6 +983,11 @@ private:
         return true;
     }
 
+
+    bool isUnindexedReflex( const VERTEX* aPoint ) const
+    {
+        return !aPoint->m_inReflexIndex && area( aPoint->prev, aPoint, aPoint->next ) >= 0;
+    }
 
     /**
      * Check whether a given vertex is too small to matter.
@@ -875,12 +1093,24 @@ private:
             VERTEX* leftmost = hole;
             VERTEX* p = hole->next;
 
+            if( !p )
+            {
+                wxFAIL;
+                break;
+            }
+
             while( p != hole )
             {
                 if( p->x < leftmost->x || ( p->x == leftmost->x && p->y < leftmost->y ) )
                     leftmost = p;
 
                 p = p->next;
+
+                if( !p )
+                {
+                    wxFAIL;
+                    break;
+                }
             }
 
             holes.push_back( { leftmost, leftmost->x } );
@@ -1218,7 +1448,39 @@ private:
         } while( origPoly != start );
 
         wxLogTrace( TRIANGULATE_TRACE, "Could not find a valid split point" );
-        return false;
+        return clipRemainingEars( start );
+    }
+
+    /**
+     * Last resort for a ring that can be neither ear clipped nor split, typically a hatch
+     * sliver whose ears were all rejected by isTooSmall().  Those ears are still valid, and
+     * clipping them beats failing the whole polygon over a few square nanometres.
+     */
+    bool clipRemainingEars( VERTEX* aStart )
+    {
+        VERTEX* p = aStart;
+        VERTEX* stop = aStart;
+
+        while( p->prev != p->next )
+        {
+            if( p->isEar() )
+            {
+                VERTEX* next = p->next;
+
+                m_result.AddTriangle( p->prev->i, p->i, next->i );
+                p->remove();
+                p = next;
+                stop = next;
+                continue;
+            }
+
+            p = p->next;
+
+            if( p == stop )
+                return false;
+        }
+
+        return true;
     }
 
     /**

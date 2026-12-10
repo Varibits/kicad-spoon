@@ -13,11 +13,7 @@
 # GNU General Public License for more details.
 #
 # You should have received a copy of the GNU General Public License
-# along with this program; if not, you may find one here:
-# http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
-# or you may search the http://www.gnu.org website for the version 2 license,
-# or you may write to the Free Software Foundation, Inc.,
-# 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #
 # Unit tests for KiCad math routines.
@@ -29,6 +25,8 @@ set( QA_KIMATH_SRCS
 
     geometry/geom_test_utils.cpp
     geometry/test_arc_chord_params.cpp
+    geometry/test_arc_construction.cpp
+    geometry/test_bezier.cpp
     geometry/test_chamfer.cpp
     geometry/test_circle.cpp
     geometry/test_distribute.cpp
@@ -37,11 +35,15 @@ set( QA_KIMATH_SRCS
     geometry/test_ellipse_to_bezier.cpp
     geometry/test_fillet.cpp
     geometry/test_half_line.cpp
+    geometry/test_orthogonal_hull.cpp
+    geometry/test_intersection.cpp
     geometry/test_oval.cpp
+    geometry/test_poisson_disk.cpp
     geometry/test_poly_triangulation.cpp
     geometry/test_triangulation_benchmark.cpp
-    geometry/test_pip_benchmark.cpp
+    geometry/test_poly_ystripes_index.cpp
     geometry/test_segment.cpp
+    geometry/test_segment_index.cpp
     geometry/test_shape_compound_collision.cpp
     geometry/test_shape_arc.cpp
     geometry/test_shape_ellipse.cpp
@@ -52,10 +54,13 @@ set( QA_KIMATH_SRCS
     geometry/test_shape_poly_set_distance.cpp
     geometry/test_shape_poly_set_iterator.cpp
     geometry/test_shape_poly_set_split_outlines.cpp
+    geometry/test_shape_poly_set_triangle_index.cpp
     geometry/test_shape_line_chain.cpp
     geometry/test_shape_line_chain_collision.cpp
+    geometry/test_transform_trs.cpp
     geometry/test_vector_utils.cpp
     geometry/test_shape_rect_corner.cpp
+    geometry/test_roundrect.cpp
     geometry/test_packed_rtree.cpp
     geometry/test_dynamic_rtree.cpp
 
@@ -64,6 +69,7 @@ set( QA_KIMATH_SRCS
     math/test_vector2.cpp
     math/test_vector3.cpp
     math/test_util.cpp
+    math/test_wide_int.cpp
 )
 
 if( WIN32 )

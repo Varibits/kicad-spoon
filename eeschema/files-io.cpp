@@ -17,15 +17,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
 #include <algorithm>
+#include <filesystem>
 
 #include <confirm.h>
 #include <common.h>
@@ -33,29 +30,36 @@
 #include <dialog_migrate_buses.h>
 #include <dialog_symbol_remap.h>
 #include <dialog_import_choose_project.h>
+#include <embedded_files.h>
 #include <eeschema_settings.h>
+#include <gestfich.h>
 #include <id.h>
 #include <kiface_base.h>
 #include <kiplatform/app.h>
 #include <kiplatform/ui.h>
+#include <libraries/legacy_cache_reconcile.h>
 #include <libraries/legacy_symbol_library.h>
 #include <libraries/symbol_library_adapter.h>
 #include <local_history.h>
-#include <sch_symbol.h>
-#include <set>
 #include <lockfile.h>
+#include <mdw/client/mdw_client.h>
+#include <mdw/client/mdw_library_sources.h>
+#include <widgets/mdw_library_notice.h>
 #include <pgm_base.h>
 #include <core/profile.h>
 #include <project/project_file.h>
 #include <project_rescue.h>
 #include <project_sch.h>
 #include <dialog_HTML_reporter_base.h>
+#include <import_proj_properties.h>
 #include <io/common/plugin_common_choose_project.h>
 #include <reporter.h>
 #include <richio.h>
+#include <sch_footprint_field_reconciler.h>
 #include <sch_bus_entry.h>
 #include <sch_commit.h>
 #include <sch_edit_frame.h>
+#include <sch_draw_panel.h>
 #include <sch_io/kicad_legacy/sch_io_kicad_legacy.h>
 #include <sch_file_versions.h>
 #include <sch_line.h>
@@ -64,13 +68,16 @@
 #include <schematic.h>
 #include <settings/settings_manager.h>
 #include <sim/simulator_frame.h>
+#include <symbol_import_reconciler.h>
 #include <tool/actions.h>
 #include <tool/tool_manager.h>
+#include <tools/sch_actions.h>
 #include <tools/sch_editor_control.h>
 #include <tools/sch_navigate_tool.h>
 #include <trace_helpers.h>
 #include <widgets/filedlg_import_non_kicad.h>
 #include <widgets/kistatusbar.h>
+#include <widgets/mdw_save_prompt.h>
 #include <widgets/wx_infobar.h>
 #include <wildcards_and_files_ext.h>
 #include <local_history.h>
@@ -94,6 +101,82 @@
 #include "widgets/panel_remote_symbol.h"
 #include "save_project_utils.h"
 
+
+bool SCH_EDIT_FRAME::ReloadFromDisk()
+{
+    if( IsClosing() )
+        return false;
+
+    wxString file = Schematic().GetFileName();
+
+    if( file.IsEmpty() )
+        return false;
+
+    // Resolve the filename before changing sheets.
+    file = Prj().AbsolutePath( file );
+
+    // A pull can replace the first top-level sheet, and the load follows the project's list anyway
+    bool legacy = wxFileName( file ).GetExt() == FILEEXT::LegacySchematicFileExtension;
+
+    for( const TOP_LEVEL_SHEET_INFO& info : Prj().GetProjectFile().GetTopLevelSheets() )
+    {
+        wxFileName listed = SCHEMATIC::TopLevelSheetFile( info, Prj().GetProjectPath(), legacy );
+
+        if( listed.IsFileReadable() )
+        {
+            file = listed.GetFullPath();
+            break;
+        }
+    }
+
+    if( GetCurrentSheet().Last() != &Schematic().Root() )
+    {
+        // Use the hierarchy's root path so it includes the root sheet's KIID.
+        SCH_SHEET_PATH rootSheetPath = Schematic().Hierarchy().at( 0 );
+        GetToolManager()->RunAction<SCH_SHEET_PATH*>( SCH_ACTIONS::changeSheet, &rootSheetPath );
+    }
+
+    // The caller already handled confirmation, so skip the save prompt.
+    SCH_SCREENS screens( Schematic().Root() );
+
+    for( SCH_SCREEN* screen = screens.GetFirst(); screen; screen = screens.GetNext() )
+        screen->SetContentModified( false );
+
+    ReleaseFile();
+    return OpenProjectFiles( std::vector<wxString>( 1, file ), KICTL_REVERT );
+}
+
+
+bool SCH_EDIT_FRAME::ConfirmReloadFromDisk( const wxString& aMessage, const wxString& aTitle )
+{
+    if( !IsContentModified() )
+        return true;
+
+    wxMessageDialog dlg( this, aMessage, aTitle, wxYES_NO | wxNO_DEFAULT | wxICON_WARNING | wxCENTER );
+    dlg.SetYesNoLabels( _( "&Reload" ), _( "&Keep My Edits" ) );
+
+    return dlg.ShowModal() == wxID_YES;
+}
+
+
+bool SCH_EDIT_FRAME::TopLevelSheetsChangedOnDisk()
+{
+    PROJECT_FILE& projectFile = Prj().GetProjectFile();
+
+    if( !projectFile.TopLevelSheetsChangedOnLoad() )
+        return false;
+
+    // A list that only spells the open sheets differently is settled, so a later local edit is not taken for it
+    if( Schematic().TopLevelSheetsMatch( projectFile.GetTopLevelSheets() ) )
+    {
+        projectFile.AcknowledgeTopLevelSheetChange();
+        return false;
+    }
+
+    return true;
+}
+
+
 bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, int aCtl )
 {
     // ensure the splash screen does not obscure any dialog at startup
@@ -114,9 +197,6 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
 
     wxString   fullFileName( aFileSet[0] );
     wxFileName wx_filename( fullFileName );
-
-    if( !Prj().IsNullProject() )
-        Kiway().LocalHistory().Init( Prj().GetProjectPath() );
 
     // We insist on caller sending us an absolute path, if it does not, we say it's a bug.
     wxASSERT_MSG( wx_filename.IsAbsolute(), wxS( "Path is not absolute!" ) );
@@ -156,8 +236,7 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
     if( is_new && !( aCtl & KICTL_CREATE ) )
     {
         // notify user that fullFileName does not exist, ask if user wants to create it.
-        msg.Printf( _( "Schematic '%s' does not exist.  Do you wish to create it?" ),
-                    fullFileName );
+        msg.Printf( _( "Schematic '%s' does not exist.  Do you wish to create it?" ), fullFileName );
 
         if( !IsOK( this, msg ) )
             return false;
@@ -172,6 +251,7 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
         ClearRepeatItemsList();
         SetScreen( nullptr );
         m_toolManager->GetTool<SCH_INSPECTION_TOOL>()->Reset( TOOL_BASE::SUPERMODEL_RELOAD );
+        destroySymbolFieldsTable();
     }
 
     SetStatusText( wxEmptyString );
@@ -180,13 +260,13 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
     if( KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( GetStatusBar() ) )
         statusBar->ClearWarningMessages( "load" );
 
-    WX_PROGRESS_REPORTER progressReporter( this, is_new ? _( "Create Schematic" )
-                                                        : _( "Load Schematic" ), 1,
+    WX_PROGRESS_REPORTER progressReporter( this, is_new ? _( "Create Schematic" ) : _( "Load Schematic" ), 1,
                                            PR_CAN_ABORT );
     WX_STRING_REPORTER loadReporter;
     LOAD_INFO_REPORTER_SCOPE loadReporterScope( &loadReporter );
 
-    bool differentProject = pro.GetFullPath() != Prj().GetProjectFullName();
+    // A revert reloads the open project, whose first top-level sheet need not share its name
+    bool differentProject = !( aCtl & KICTL_REVERT ) && pro.GetFullPath() != Prj().GetProjectFullName();
 
     // This is for handling standalone mode schematic changes
     if( differentProject )
@@ -215,13 +295,26 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
     // Crash-recovery: when zip-format autosave is active, look for autosave files newer
     // than the saved schematic and offer to recover them before any sheet is loaded.
     if( !is_new )
-        CheckForAutosaveFiles( wx_filename.GetPath(), { FILEEXT::KiCadSchematicFileExtension } );
+        CheckForAutosaveFiles( wx_filename.GetPath(), { FILEEXT::KiCadSchematicFileExtension }, aCtl );
 
     // Start a new schematic object now that we sorted out our project
     std::unique_ptr<SCHEMATIC> newSchematic = std::make_unique<SCHEMATIC>( &Prj() );
 
-    SCH_IO_MGR::SCH_FILE_T schFileType = SCH_IO_MGR::GuessPluginTypeFromSchPath( fullFileName,
-                                                                                 KICTL_KICAD_ONLY );
+    SCH_IO_MGR::SCH_FILE_T schFileType = SCH_IO_MGR::GuessPluginTypeFromSchPath( fullFileName, aCtl );
+
+    bool isNonKicadImport = schFileType != SCH_IO_MGR::SCH_KICAD
+                            && schFileType != SCH_IO_MGR::SCH_LEGACY
+                            && schFileType != SCH_IO_MGR::SCH_FILE_UNKNOWN;
+
+    // If this is a recognised non-KiCad format, delegate to the import path.
+    // Callers that pass KICTL_KICAD_ONLY (e.g. GUI open) won't reach
+    // this branch because GuessPluginTypeFromSchPath already returns SCH_FILE_UNKNOWN
+    // for these formats.
+    if( isNonKicadImport )
+    {
+        progressReporter.Hide();
+        return importFile( fullFileName, schFileType, nullptr );
+    }
 
     if( schFileType == SCH_IO_MGR::SCH_LEGACY )
     {
@@ -244,7 +337,7 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
         Prj().SetElem( PROJECT::ELEM::LEGACY_SYMBOL_LIBS, nullptr );
     }
 
-    wxFileName rfn( GetCurrentFileName() );
+    wxFileName rfn( fullFileName );
     rfn.MakeRelativeTo( Prj().GetProjectPath() );
     LoadWindowState( rfn.GetFullPath() );
 
@@ -266,9 +359,16 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
 
         if( schFileType == SCH_IO_MGR::SCH_FILE_T::SCH_FILE_UNKNOWN )
         {
-            msg.Printf( _( "'%s' is not a KiCad schematic file.\nUse File -> Import for "
-                           "non-KiCad schematic files." ),
-                        fullFileName );
+            if( aCtl & KICTL_KICAD_ONLY )
+            {
+                msg.Printf( _( "'%s' is not a KiCad schematic file.\n"
+                               "Use File -> Import for non-KiCad schematic files." ), fullFileName );
+            }
+            else
+            {
+                // Even the non-KiCad plugin type didn't know
+                msg.Printf( _( "'%s' is not a recognised schematic format." ), fullFileName );
+            }
 
             progressReporter.Hide();
             DisplayErrorMessage( this, msg );
@@ -283,6 +383,7 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
         pi->SetProgressReporter( &progressReporter );
 
         bool failedLoad = false;
+        bool cancelledLoad = false;
 
         try
         {
@@ -296,18 +397,15 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
 
                 if( !topLevelSheets.empty() )
                 {
-                    std::vector<SCH_SHEET*> loadedSheets;
+                    // Owned until every root has loaded, so one that throws does not leak the others
+                    std::vector<std::unique_ptr<SCH_SHEET>> loadedSheets;
 
                     // Load each top-level sheet
                     for( const TOP_LEVEL_SHEET_INFO& sheetInfo : topLevelSheets )
                     {
-                        wxFileName sheetFileName( Prj().GetProjectPath(), sheetInfo.filename );
-
-                        // When loading legacy schematic files, ensure we are referencing the correct extension
-                        if( schFileType == SCH_IO_MGR::SCH_LEGACY )
-                            sheetFileName.SetExt( FILEEXT::LegacySchematicFileExtension );
-
-                        wxString sheetPath = sheetFileName.GetFullPath();
+                        wxString sheetPath = SCHEMATIC::TopLevelSheetFile( sheetInfo, Prj().GetProjectPath(),
+                                                                           schFileType == SCH_IO_MGR::SCH_LEGACY )
+                                                     .GetFullPath();
 
                         if( !wxFileName::FileExists( sheetPath ) )
                         {
@@ -315,7 +413,7 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
                             continue;
                         }
 
-                        SCH_SHEET* sheet = pi->LoadSchematicFile( sheetPath, newSchematic.get() );
+                        std::unique_ptr<SCH_SHEET> sheet( pi->LoadSchematicFile( sheetPath, newSchematic.get() ) );
 
                         if( sheet )
                         {
@@ -327,24 +425,29 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
                             }
 
                             sheet->SetName( sheetInfo.name );
-                            loadedSheets.push_back( sheet );
 
-                            wxLogTrace( tracePathsAndFiles,
-                                       wxS( "Loaded top-level sheet '%s' (UUID %s) from %s" ),
-                                       sheet->GetName(),
-                                       sheet->m_Uuid.AsString(),
-                                       sheetPath );
+                            wxLogTrace( tracePathsAndFiles, wxS( "Loaded top-level sheet '%s' (UUID %s) from %s" ),
+                                        sheet->GetName(), sheet->m_Uuid.AsString(), sheetPath );
+
+                            loadedSheets.push_back( std::move( sheet ) );
                         }
                     }
 
                     if( !loadedSheets.empty() )
                     {
-                        newSchematic->SetTopLevelSheets( loadedSheets );
+                        std::vector<SCH_SHEET*> topSheets;
+
+                        topSheets.reserve( loadedSheets.size() );
+
+                        for( std::unique_ptr<SCH_SHEET>& sheet : loadedSheets )
+                            topSheets.push_back( sheet.release() );
+
+                        newSchematic->SetTopLevelSheets( topSheets );
                     }
                     else
                     {
                         wxLogTrace( tracePathsAndFiles,
-                                   wxS( "Loaded multi-root schematic with no top-level sheets!" ) );
+                                    wxS( "Loaded multi-root schematic with no top-level sheets!" ) );
                         newSchematic->CreateDefaultScreens();
                     }
                 }
@@ -362,14 +465,13 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
                         if( SCH_SHEET* topSheet = newSchematic->GetTopLevelSheet() )
                             topSheet->SetName( _( "Root" ) );
 
-                        wxLogTrace( tracePathsAndFiles,
-                                   wxS( "Loaded schematic with root sheet UUID %s" ),
-                                   rootSheet->m_Uuid.AsString() );
+                        wxLogTrace( tracePathsAndFiles, wxS( "Loaded schematic with root sheet UUID %s" ),
+                                    rootSheet->m_Uuid.AsString() );
                         wxLogTrace( traceSchCurrentSheet,
-                                   "After loading: Current sheet path='%s', size=%zu, empty=%d",
-                                   newSchematic->CurrentSheet().Path().AsString(),
-                                   newSchematic->CurrentSheet().size(),
-                                   newSchematic->CurrentSheet().empty() ? 1 : 0 );
+                                    wxS( "After loading: Current sheet path='%s', size=%zu, empty=%d" ),
+                                    newSchematic->CurrentSheet().Path().AsString(),
+                                    newSchematic->CurrentSheet().size(),
+                                    newSchematic->CurrentSheet().empty() ? 1 : 0 );
                     }
                     else
                     {
@@ -394,6 +496,14 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
             DisplayErrorMessage( this, msg, ffe.Problem() );
 
             failedLoad = true;
+        }
+        catch( const IO_CANCELLED& )
+        {
+            newSchematic->CreateDefaultScreens();
+            progressReporter.Hide();
+
+            failedLoad = true;
+            cancelledLoad = true;
         }
         catch( const IO_ERROR& ioe )
         {
@@ -423,17 +533,18 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
 
         if( failedLoad )
         {
-            // Do not leave g_RootSheet == NULL because it is expected to be
-            // a valid sheet. Therefore create a dummy empty root sheet and screen.
-            CreateDefaultScreens();
-            m_toolManager->RunAction( ACTIONS::zoomFitScreen );
+            showEmptySchematic();
 
-            // Show any messages collected before the failure
-            if( KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( GetStatusBar() ) )
-                statusBar->AddWarningMessages( "load", loadReporter.GetMessages() );
+            // A cancel is the user's choice, so it reports no failure
+            if( !cancelledLoad )
+            {
+                // Show any messages collected before the failure
+                if( KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( GetStatusBar() ) )
+                    statusBar->AddWarningMessages( "load", loadReporter.GetMessages() );
 
-            msg.Printf( _( "Failed to load '%s'." ), fullFileName );
-            SetMsgPanel( wxEmptyString, msg );
+                msg.Printf( _( "Failed to load '%s'." ), fullFileName );
+                SetMsgPanel( wxEmptyString, msg );
+            }
 
             return false;
         }
@@ -442,21 +553,25 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
         // update some of the needed schematic settings such as drawing defaults
         LoadProjectSettings();
 
-        // It's possible the schematic parser fixed errors due to bugs so warn the user
-        // that the schematic has been fixed (modified).
         SCH_SHEET_LIST sheetList = Schematic().Hierarchy();
 
-        if( sheetList.IsModified() )
-        {
-            DisplayInfoMessage( this,
-                                _( "An error was found when loading the schematic that has "
-                                   "been automatically fixed.  Please save the schematic to "
-                                   "repair the broken file or it may not be usable with other "
-                                   "versions of KiCad." ) );
-        }
+        bool repairedPageNumbers = false;
 
         if( sheetList.AllSheetPageNumbersEmpty() )
             sheetList.SetInitialPageNumbers();
+        else
+            repairedPageNumbers = sheetList.RepairPageNumbers();
+
+        // It's possible the schematic parser fixed errors due to bugs, or that we reassigned
+        // duplicate or blank sheet page numbers, so warn the user that the schematic has been
+        // fixed (modified).
+        if( sheetList.IsModified() || repairedPageNumbers )
+        {
+            DisplayInfoMessage( this, _( "An error was found when loading the schematic that has been "
+                                         "automatically fixed.  Please save the schematic to repair the "
+                                         "broken file or it may not be usable with other versions of "
+                                         "KiCad." ) );
+        }
 
         UpdateFileHistory( fullFileName );
 
@@ -514,20 +629,17 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
                 {
                     if( eeconfig()->m_Appearance.show_illegal_symbol_lib_dialog )
                     {
-                        wxRichMessageDialog invalidLibDlg(
-                                this,
-                                _( "Illegal entry found in project file symbol library list." ),
-                                _( "Project Load Warning" ),
-                                wxOK | wxCENTER | wxICON_EXCLAMATION );
-                        invalidLibDlg.ShowDetailedText(
-                                _( "Symbol libraries defined in the project file symbol library "
-                                   "list are no longer supported and will be removed.\n\n"
-                                   "This may cause broken symbol library links under certain "
-                                   "conditions." ) );
-                        invalidLibDlg.ShowCheckBox( _( "Do not show this dialog again." ) );
-                        invalidLibDlg.ShowModal();
-                        eeconfig()->m_Appearance.show_illegal_symbol_lib_dialog =
-                                !invalidLibDlg.IsCheckBoxChecked();
+                        wxRichMessageDialog dlg( this,
+                                                 _( "Illegal entry found in project file symbol library list." ),
+                                                 _( "Project Load Warning" ),
+                                                 wxOK | wxCENTER | wxICON_EXCLAMATION );
+                        dlg.ShowDetailedText( _( "Symbol libraries defined in the project file symbol library "
+                                                 "list are no longer supported and will be removed.\n\n"
+                                                 "This may cause broken symbol library links under certain "
+                                                 "conditions." ) );
+                        dlg.ShowCheckBox( _( "Do not show this dialog again." ) );
+                        dlg.ShowModal();
+                        eeconfig()->m_Appearance.show_illegal_symbol_lib_dialog = !dlg.IsCheckBoxChecked();
                     }
 
                     libNames.Clear();
@@ -560,55 +672,12 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
                             (*table)->Save();
                         }
 
-                        std::vector<wxString> cacheSymbols = adapter->GetSymbolNames( nickname );
-                        std::set<wxString> cacheSymbolSet( cacheSymbols.begin(), cacheSymbols.end() );
+                        std::vector<KI_ERROR> libErrors;
 
-                        if( !cacheSymbolSet.empty() )
-                        {
-                            std::vector<wxString> loadedLibs;
+                        ReconcileLegacyCacheSymbols( *adapter, nickname, schematic, libErrors );
 
-                            for( const wxString& libName : adapter->GetLibraryNames() )
-                            {
-                                if( libName == nickname )
-                                    continue;
-
-                                std::optional<LIB_STATUS> status = adapter->GetLibraryStatus( libName );
-
-                                if( status && status->load_status == LOAD_STATUS::LOADED )
-                                    loadedLibs.push_back( libName );
-                            }
-
-                            for( SCH_SCREEN* screen = schematic.GetFirst(); screen; screen = schematic.GetNext() )
-                            {
-                                for( SCH_ITEM* item : screen->Items().OfType( SCH_SYMBOL_T ) )
-                                {
-                                    SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
-                                    LIB_ID newId = symbol->GetLibId();
-                                    UTF8 fullLibName = newId.Format();
-
-                                    if( cacheSymbolSet.count( fullLibName.wx_str() ) )
-                                    {
-                                        bool alreadyExists = false;
-
-                                        for( const wxString& libName : loadedLibs )
-                                        {
-                                            if( adapter->LoadSymbol( libName, fullLibName.wx_str() ) )
-                                            {
-                                                alreadyExists = true;
-                                                break;
-                                            }
-                                        }
-
-                                        if( !alreadyExists )
-                                        {
-                                            newId.SetLibNickname( nickname );
-                                            newId.SetLibItemName( fullLibName );
-                                            symbol->SetLibId( newId );
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        if( KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( GetStatusBar() ) )
+                            statusBar->AddWarningMessages( "load", libErrors );
                     }
                 }
 
@@ -624,7 +693,6 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
 
             if( legacyLibs->GetLibraryCount() == 0 )
             {
-                wxString extMsg;
                 wxFileName cacheFn = pro;
 
                 wxLogTrace( traceAutoSave, "[SetName dbg] cacheFn BEFORE path='%s' name='%s' full='%s' arg='%s'",
@@ -634,25 +702,21 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
                             cacheFn.GetPath(), cacheFn.GetName(), cacheFn.GetFullPath() );
                 cacheFn.SetExt( FILEEXT::LegacySymbolLibFileExtension );
 
-                msg.Printf( _( "The project symbol library cache file '%s' was not found." ),
-                            cacheFn.GetFullName() );
-                extMsg = _( "This can result in a broken schematic under certain conditions.  "
-                            "If the schematic does not have any missing symbols upon opening, "
-                            "save it immediately before making any changes to prevent data "
-                            "loss.  If there are missing symbols, either manual recovery of "
-                            "the schematic or recovery of the symbol cache library file and "
-                            "reloading the schematic is required." );
+                msg.Printf( _( "The project symbol library cache file '%s' was not found." ), cacheFn.GetFullName() );
 
-                KICAD_MESSAGE_DIALOG dlgMissingCache( this, msg, _( "Warning" ),
-                                                      wxOK | wxCANCEL | wxICON_EXCLAMATION | wxCENTER );
-                dlgMissingCache.SetExtendedMessage( extMsg );
-                dlgMissingCache.SetOKCancelLabels( KICAD_MESSAGE_DIALOG::ButtonLabel( _( "Load Without Cache File" ) ),
-                                                   KICAD_MESSAGE_DIALOG::ButtonLabel( _( "Abort" ) ) );
+                KICAD_MESSAGE_DIALOG dlg( this, msg, _( "Warning" ), wxOK | wxCANCEL | wxICON_EXCLAMATION | wxCENTER );
+                dlg.SetExtendedMessage( _( "This can result in a broken schematic under certain conditions.  If the "
+                                           "schematic does not have any missing symbols upon opening, save it "
+                                           "immediately before making any changes to prevent data loss.  If there "
+                                           "are missing symbols, either manual recovery of the schematic or "
+                                           "recovery of the symbol cache library file and reloading the schematic is "
+                                           "required." ) );
+                dlg.SetOKCancelLabels( KICAD_MESSAGE_DIALOG::ButtonLabel( _( "Load Without Cache File" ) ),
+                                       KICAD_MESSAGE_DIALOG::ButtonLabel( _( "Abort" ) ) );
 
-                if( dlgMissingCache.ShowModal() == wxID_CANCEL )
+                if( dlg.ShowModal() == wxID_CANCEL )
                 {
-                    Schematic().Reset();
-                    CreateDefaultScreens();
+                    showEmptySchematic();
                     return false;
                 }
             }
@@ -660,11 +724,7 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
             // Update all symbol library links for all sheets.
             schematic.UpdateSymbolLinks( &loadReporter );
 
-            m_infoBar->RemoveAllButtons();
-            m_infoBar->AddCloseButton();
-            m_infoBar->ShowMessage( _( "This file was created by an older version of KiCad. "
-                                       "It will be converted to the new format when saved." ),
-                                    wxICON_WARNING, WX_INFOBAR::MESSAGE_TYPE::OUTDATED_SAVE );
+            showOutdatedFormatInfo( false );
 
             // Legacy schematic can have duplicate time stamps so fix that before converting
             // to the s-expression format.
@@ -685,13 +745,7 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
                 first_screen = schematic.GetNext();
 
             if( first_screen && first_screen->GetFileFormatVersionAtLoad() < SEXPR_SCHEMATIC_FILE_VERSION )
-            {
-                m_infoBar->RemoveAllButtons();
-                m_infoBar->AddCloseButton();
-                m_infoBar->ShowMessage( _( "This file was created by an older version of KiCad. "
-                                           "It will be converted to the new format when saved." ),
-                                        wxICON_WARNING, WX_INFOBAR::MESSAGE_TYPE::OUTDATED_SAVE );
-            }
+                showOutdatedFormatInfo( true );
 
             for( SCH_SCREEN* screen = schematic.GetFirst(); screen; screen = schematic.GetNext() )
                 screen->UpdateLocalLibSymbolLinks();
@@ -714,7 +768,7 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
                 screen->MigrateSimModels();
 
             Schematic().LoadVariants();
-            UpdateVariantSelectionCtrl( Schematic().GetVariantNamesForUI() );
+            SyncVariantUI();
         }
 
         // After the schematic is successfully loaded, we load the drawing sheet.
@@ -722,10 +776,8 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
         // instead of the default one.
         LoadDrawingSheet();
 
-        wxLogTrace( traceSchCurrentSheet,
-                   "Before CheckForMissingSymbolInstances: Current sheet path='%s', size=%zu",
-                   GetCurrentSheet().Path().AsString(),
-                   GetCurrentSheet().size() );
+        wxLogTrace( traceSchCurrentSheet, "Before CheckForMissingSymbolInstances: Current sheet path='%s', size=%zu",
+                    GetCurrentSheet().Path().AsString(), GetCurrentSheet().size() );
 
         // Check must run before pruning so variant data on a stale instance path is migrated
         // onto the new instance before the orphan is removed.
@@ -738,19 +790,24 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
 
         SetScreen( GetCurrentSheet().LastScreen() );
 
-        wxLogTrace( traceSchCurrentSheet,
-                   "After SetScreen: Current sheet path='%s', size=%zu",
-                   GetCurrentSheet().Path().AsString(),
-                   GetCurrentSheet().size() );
-
-        // Migrate conflicting bus definitions
-        // TODO(JE) This should only run once based on schematic file version
-        if( Schematic().ConnectionGraph()->GetBusesNeedingMigration().size() > 0 )
-        {
-            DIALOG_MIGRATE_BUSES dlg( this );
-            dlg.ShowQuasiModal();
+        // Repaired page numbers changed in-memory sheet instances; flag the schematic so the
+        // fixed numbering can be saved instead of silently reverting on the next load.
+        if( repairedPageNumbers )
             OnModify();
-        }
+
+        wxLogTrace( traceSchCurrentSheet, "After SetScreen: Current sheet path='%s', size=%zu",
+                    GetCurrentSheet().Path().AsString(), GetCurrentSheet().size() );
+
+        // Older files can omit implied junctions. Repair them before publishing connectivity;
+        // repairing current files could instead connect an intentional wire crossing.
+        const bool nativeNeedsFixup = schFileType == SCH_IO_MGR::SCH_KICAD
+                            && Schematic().RootScreen()->GetFileFormatVersionAtLoad() < SEXPR_SCHEMATIC_FILE_VERSION;
+
+        // Don't include in commit or call OnModify(); this fixup is necessary to move forward
+        // but isn't required in the older files.  If they discard this file and open it again,
+        // we'll just re-apply the fixup.
+        if( schFileType == SCH_IO_MGR::SCH_LEGACY || nativeNeedsFixup )
+            Schematic().FixupJunctionsAfterImport();
 
         SCH_COMMIT dummy( this );
 
@@ -758,6 +815,34 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
         progressReporter.KeepRefreshing();
 
         RecalculateConnections( &dummy, GLOBAL_CLEANUP, &progressReporter );
+        dummy.Push( _( "Schematic Cleanup" ), SKIP_UNDO | SKIP_SET_DIRTY | SKIP_CONNECTIVITY | DELETE_REMOVED_ITEMS );
+
+        // Migrate conflicting bus definitions, but only for files old enough to store them.
+        // The connection graph must be rebuilt first so GetBusesNeedingMigration() can see the
+        // conflicting subgraphs; the earlier Reset() clears them.
+        SCH_SCREEN* schRootScreen = Schematic().RootScreen();
+        int         schFileVersion = schRootScreen ? schRootScreen->GetFileFormatVersionAtLoad() : 0;
+
+        if( DIALOG_MIGRATE_BUSES::ShouldPrompt(
+                    schFileVersion, Schematic().ConnectionGraph()->GetBusesNeedingMigration().size() ) )
+        {
+            progressReporter.Hide();
+
+            // The rebuild below frees the subgraphs the dialog caches, and a progress update can
+            // dispatch queued UI events into its still-bound handlers, so destroy the dialog first.
+            {
+                DIALOG_MIGRATE_BUSES dlg( this );
+                dlg.ShowQuasiModal();
+            }
+
+            OnModify();
+            progressReporter.Show();
+
+            // Relabeling the conflicting buses changes connectivity, so rebuild it.
+            RecalculateConnections( &dummy, GLOBAL_CLEANUP, &progressReporter );
+            dummy.Push( _( "Schematic Cleanup" ),
+                        SKIP_UNDO | SKIP_SET_DIRTY | SKIP_CONNECTIVITY | DELETE_REMOVED_ITEMS );
+        }
 
         if( schematic.HasSymbolFieldNamesWithWhiteSpace() )
         {
@@ -776,17 +861,6 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
     RecomputeIntersheetRefs();
     GetCurrentSheet().UpdateAllScreenReferences();
 
-    // Re-create junctions if needed. Eeschema optimizes wires by merging
-    // colinear segments. If a schematic is saved without a valid
-    // cache library or missing installed libraries, this can cause connectivity errors
-    // unless junctions are added.
-    //
-    // TODO: (RFB) This really needs to be put inside the Load() function of the SCH_IO_KICAD_LEGACY
-    // I can't put it right now because of the extra code that is above to convert legacy bus-bus
-    // entries to bus wires
-    if( schFileType == SCH_IO_MGR::SCH_LEGACY )
-        Schematic().FixupJunctionsAfterImport();
-
     SyncView();
     GetScreen()->ClearDrawingState();
 
@@ -796,14 +870,11 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
     CallAfter(
             [this]()
             {
-                if( m_netNavigator && m_netNavigator->IsEmpty() )
-                {
+                if( m_netNavigator && m_netNavigatorStale )
                     RefreshNetNavigator();
-                }
             } );
 
-    wxCommandEvent changedEvt( EDA_EVT_SCHEMATIC_CHANGED );
-    ProcessEventLocally( changedEvt );
+    broadcastSchematicChanged();
 
     if( !differentProject )
     {
@@ -814,22 +885,10 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
         ProjectChanged();
     }
 
-    for( wxEvtHandler* listener : m_schematicChangeListeners )
-    {
-        wxCHECK2( listener, continue );
-
-        // Use the windows variant when handling event messages in case there is any special
-        // event handler pre and/or post processing specific to windows.
-        wxWindow* win = dynamic_cast<wxWindow*>( listener );
-
-        if( win )
-            win->HandleWindowEvent( e );
-        else
-            listener->SafelyProcessEvent( e );
-    }
-
     updateTitle();
+    UpdateWorkspacePill();
     m_toolManager->GetTool<SCH_NAVIGATE_TOOL>()->ResetHistory();
+    Prj().GetProjectFile().AcknowledgeTopLevelSheetChange();
 
     wxFileName fn = Prj().AbsolutePath( GetScreen()->GetFileName() );
 
@@ -837,8 +896,8 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
     {
         m_infoBar->RemoveAllButtons();
         m_infoBar->AddCloseButton();
-        m_infoBar->ShowMessage( _( "Schematic is read only." ),
-                                wxICON_WARNING, WX_INFOBAR::MESSAGE_TYPE::OUTDATED_SAVE );
+        m_infoBar->ShowMessage( _( "Schematic is read only." ), wxICON_WARNING,
+                                WX_INFOBAR::MESSAGE_TYPE::OUTDATED_SAVE );
     }
 
 #ifdef PROFILE
@@ -849,7 +908,8 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
         GetCanvas()->DisplaySheet( GetCurrentSheet().LastScreen() );
 
     // Trigger a library load to handle any project-specific libraries
-    CallAfter( [&]()
+    CallAfter(
+            [&]()
             {
                 KIFACE *schface = Kiway().KiFACE( KIWAY::FACE_SCH );
                 schface->PreloadLibraries( &Kiway() );
@@ -859,7 +919,51 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
 
     m_remoteSymbolPane->BindWebViewLoaded();
 
+    // A standalone editor has no project manager to attach the git session for it.
+    RefreshGitCommitPane();
+
+    ShowTeamLibraryNotice( this, Prj() );
     return true;
+}
+
+
+void SCH_EDIT_FRAME::showEmptySchematic()
+{
+    // Do not leave g_RootSheet == NULL because it is expected to be
+    // a valid sheet. Therefore create a dummy empty root sheet and screen.
+    CreateDefaultScreens();
+
+    initScreenZoom();
+    SetSheetNumberAndCount();
+    SyncView();
+
+    // The navigator and the navigation history still hold paths into the freed hierarchy
+    UpdateHierarchyNavigator( false, true );
+    m_toolManager->GetTool<SCH_NAVIGATE_TOOL>()->ResetHistory();
+
+    broadcastSchematicChanged();
+    updateTitle();
+}
+
+
+void SCH_EDIT_FRAME::broadcastSchematicChanged()
+{
+    wxCommandEvent changedEvt( EDA_EVT_SCHEMATIC_CHANGED );
+    ProcessEventLocally( changedEvt );
+
+    for( wxEvtHandler* listener : m_schematicChangeListeners )
+    {
+        wxCHECK2( listener, continue );
+
+        // Use the windows variant when handling event messages in case there is any special
+        // event handler pre and/or post processing specific to windows.
+        wxWindow* win = dynamic_cast<wxWindow*>( listener );
+
+        if( win )
+            win->HandleWindowEvent( changedEvt );
+        else
+            listener->SafelyProcessEvent( changedEvt );
+    }
 }
 
 
@@ -906,11 +1010,10 @@ void SCH_EDIT_FRAME::OnImportProject()
             allWildcardsStr << wxS( "*." ) << formatWildcardExt( ext ) << wxS( ";" );
     }
 
-    fileFiltersStr = _( "All supported formats" ) + wxS( "|" ) + allWildcardsStr + wxS( "|" )
-                     + fileFiltersStr;
+    fileFiltersStr = _( "All supported formats" ) + wxS( "|" ) + allWildcardsStr + wxS( "|" ) + fileFiltersStr;
 
     wxFileDialog dlg( this, _( "Import Schematic" ), path, wxEmptyString, fileFiltersStr,
-                      wxFD_OPEN | wxFD_FILE_MUST_EXIST ); // TODO
+                      wxFD_OPEN | wxFD_FILE_MUST_EXIST );
 
     FILEDLG_IMPORT_NON_KICAD importOptions( eeconfig()->m_System.show_import_issues );
     dlg.SetCustomizeHook( importOptions );
@@ -921,6 +1024,14 @@ void SCH_EDIT_FRAME::OnImportProject()
         return;
 
     eeconfig()->m_System.show_import_issues = importOptions.GetShowIssues();
+
+    wxFileName fn = dlg.GetPath();
+
+    if( !fn.IsFileReadable() )
+    {
+        wxLogError( _( "Insufficient permissions to read file '%s'." ), fn.GetFullPath() );
+        return;
+    }
 
     // Don't leave dangling pointers to previously-opened document.
     m_toolManager->GetTool<SCH_SELECTION_TOOL>()->ClearSelection();
@@ -935,19 +1046,15 @@ void SCH_EDIT_FRAME::OnImportProject()
         // Clear view before destroying schematic as repaints depend on schematic being valid
         SetScreen( nullptr );
 
+        // Tools must let go of the hierarchy before it is freed
+        m_toolManager->ResetTools( TOOL_BASE::SUPERMODEL_RELOAD );
+
+        releaseSchematic();
         Schematic().Reset();
 
         wxFileName projectFn( dlg.GetPath() );
         projectFn.SetExt( FILEEXT::ProjectFileExtension );
         GetSettingsManager()->LoadProject( projectFn.GetFullPath() );
-    }
-
-    wxFileName fn = dlg.GetPath();
-
-    if( !fn.IsFileReadable() )
-    {
-        wxLogError( _( "Insufficient permissions to read file '%s'." ), fn.GetFullPath() );
-        return;
     }
 
     SCH_IO_MGR::SCH_FILE_T pluginType = SCH_IO_MGR::SCH_FILE_T::SCH_FILE_UNKNOWN;
@@ -980,7 +1087,29 @@ void SCH_EDIT_FRAME::OnImportProject()
 }
 
 
-bool SCH_EDIT_FRAME::saveSchematicFile( SCH_SHEET* aSheet, const wxString& aSavePath )
+void SCH_EDIT_FRAME::showOutdatedFormatInfo( bool aOfferUpgrade )
+{
+    m_infoBar->RemoveAllButtons();
+    m_infoBar->AddCloseButton();
+
+    if( aOfferUpgrade && Pgm().GetCommonSettings()->m_Git.enableGit && !Prj().IsNullProject()
+        && Prj().AttachGitRepository() )
+    {
+        // SaveProject writes every screen while the loaded format is older than the current one
+        m_infoBar->AddLink( _( "Upgrade Format Now" ),
+                            [this]( wxHyperlinkEvent& )
+                            {
+                                CallAfter( [this]() { SaveProject(); } );
+                            } );
+    }
+
+    m_infoBar->ShowMessage( _( "This file was created by an older version of KiCad. "
+                               "It will be converted to the new format when saved." ),
+                            wxICON_WARNING, WX_INFOBAR::MESSAGE_TYPE::OUTDATED_SAVE );
+}
+
+
+bool SCH_EDIT_FRAME::saveSchematicFile( SCH_SHEET* aSheet, const wxString& aSavePath, bool isSaveAs )
 {
     wxString msg;
     wxFileName schematicFileName;
@@ -1032,11 +1161,7 @@ bool SCH_EDIT_FRAME::saveSchematicFile( SCH_SHEET* aSheet, const wxString& aSave
     // Save
     wxLogTrace( traceAutoSave, wxS( "Saving file " ) + schematicFileName.GetFullPath() );
 
-    if( m_infoBar->GetMessageType() == WX_INFOBAR::MESSAGE_TYPE::OUTDATED_SAVE )
-        m_infoBar->Dismiss();
-
-    SCH_IO_MGR::SCH_FILE_T pluginType = SCH_IO_MGR::GuessPluginTypeFromSchPath(
-            schematicFileName.GetFullPath() );
+    SCH_IO_MGR::SCH_FILE_T pluginType = SCH_IO_MGR::GuessPluginTypeFromSchPath( schematicFileName.GetFullPath() );
 
     if( pluginType == SCH_IO_MGR::SCH_FILE_UNKNOWN )
         pluginType = SCH_IO_MGR::SCH_KICAD;
@@ -1065,7 +1190,8 @@ bool SCH_EDIT_FRAME::saveSchematicFile( SCH_SHEET* aSheet, const wxString& aSave
 
     if( success )
     {
-        screen->SetContentModified( false );
+        if( !isSaveAs )
+            screen->SetContentModified( false );
 
         msg.Printf( _( "File '%s' saved." ),  screen->GetFileName() );
         SetStatusText( msg, 0 );
@@ -1075,11 +1201,80 @@ bool SCH_EDIT_FRAME::saveSchematicFile( SCH_SHEET* aSheet, const wxString& aSave
 }
 
 
-bool PrepareSaveAsFiles( SCHEMATIC& aSchematic, SCH_SCREENS& aScreens,
-                         const wxFileName& aOldRoot, const wxFileName& aNewRoot,
-                         bool aSaveCopy, bool aCopySubsheets, bool aIncludeExternSheets,
-                         std::unordered_map<SCH_SCREEN*, wxString>& aFilenameMap,
-                         wxString& aErrorMsg )
+// Resolve a subsheet's absolute source and its Save As destination, left empty when it stays put
+static bool saveAsSheetPaths( SCHEMATIC& aSchematic, SCH_SCREEN* aScreen, const wxFileName& aOldRoot,
+                              const wxFileName& aNewRoot, bool aCopySubsheets, bool aIncludeExternSheets,
+                              wxFileName& aSrc, wxFileName& aDest )
+{
+    if( aScreen == aSchematic.RootScreen() )
+        return false;
+
+    // The virtual root's screen only holds the top-level sheets and has no file of its own
+    // A destination here would be a nameless path that callers turn into a stray ".kicad_sch"
+    if( aScreen == aSchematic.Root().GetScreen() )
+        return false;
+
+    aSrc = aScreen->GetFileName();
+
+    if( !aSrc.IsAbsolute() )
+        aSrc.MakeAbsolute( aOldRoot.GetPath() );
+
+    bool internalSheet = aSrc.GetPath().StartsWith( aOldRoot.GetPath() );
+
+    aDest.Clear();
+
+    if( aCopySubsheets && ( internalSheet || aIncludeExternSheets ) )
+    {
+        aDest = aSrc;
+
+        if( internalSheet && aDest.MakeRelativeTo( aOldRoot.GetPath() ) )
+            aDest.MakeAbsolute( aNewRoot.GetPath() );
+        else
+            aDest.Assign( aNewRoot.GetPath(), aDest.GetFullName() );
+    }
+
+    return true;
+}
+
+
+wxArrayString GetSaveAsOverwrittenFiles( SCHEMATIC& aSchematic, SCH_SCREENS& aScreens, const wxFileName& aOldRoot,
+                                         const wxFileName& aNewRoot, bool aCopySubsheets, bool aIncludeExternSheets )
+{
+    wxArrayString files;
+
+    for( size_t i = 0; i < aScreens.GetCount(); i++ )
+    {
+        SCH_SCREEN* screen = aScreens.GetScreen( i );
+
+        wxCHECK2( screen, continue );
+
+        wxFileName src;
+        wxFileName dest;
+
+        if( !saveAsSheetPaths( aSchematic, screen, aOldRoot, aNewRoot, aCopySubsheets, aIncludeExternSheets, src,
+                               dest ) )
+        {
+            continue;
+        }
+
+        // Legacy sheets are written under a new extension, which the conversion warning checks
+        if( dest.GetExt() != FILEEXT::KiCadSchematicFileExtension || !dest.FileExists() )
+            continue;
+
+        // SameAs expands environment variables but the writer uses the literal path
+        std::error_code ec;
+
+        if( !std::filesystem::equivalent( ToFsPath( dest.GetFullPath() ), ToFsPath( src.GetFullPath() ), ec ) )
+            files.Add( dest.GetFullPath() );
+    }
+
+    return files;
+}
+
+
+bool PrepareSaveAsFiles( SCHEMATIC& aSchematic, SCH_SCREENS& aScreens, const wxFileName& aOldRoot,
+                         const wxFileName& aNewRoot, bool aSaveCopy, bool aCopySubsheets, bool aIncludeExternSheets,
+                         std::unordered_map<SCH_SCREEN*, wxString>& aFilenameMap, wxString& aErrorMsg )
 {
     SCH_SCREEN* screen;
 
@@ -1089,29 +1284,19 @@ bool PrepareSaveAsFiles( SCHEMATIC& aSchematic, SCH_SCREENS& aScreens,
 
         wxCHECK2( screen, continue );
 
-        if( screen == aSchematic.RootScreen() )
-            continue;
+        wxFileName src;
+        wxFileName dest;
 
-        wxFileName src = screen->GetFileName();
-
-        if( !src.IsAbsolute() )
-            src.MakeAbsolute( aOldRoot.GetPath() );
-
-        bool internalSheet = src.GetPath().StartsWith( aOldRoot.GetPath() );
-
-        if( aCopySubsheets && ( internalSheet || aIncludeExternSheets ) )
+        if( !saveAsSheetPaths( aSchematic, screen, aOldRoot, aNewRoot, aCopySubsheets, aIncludeExternSheets, src,
+                               dest ) )
         {
-            wxFileName dest = src;
+            continue;
+        }
 
-            if( internalSheet && dest.MakeRelativeTo( aOldRoot.GetPath() ) )
-                dest.MakeAbsolute( aNewRoot.GetPath() );
-            else
-                dest.Assign( aNewRoot.GetPath(), dest.GetFullName() );
-
-            wxLogTrace( tracePathsAndFiles,
-                        wxS( "Moving schematic from '%s' to '%s'." ),
-                        screen->GetFileName(),
-                        dest.GetFullPath() );
+        if( dest.IsOk() )
+        {
+            wxLogTrace( tracePathsAndFiles, wxS( "Moving schematic from '%s' to '%s'." ),
+                        screen->GetFileName(), dest.GetFullPath() );
 
             if( !dest.DirExists() && !dest.Mkdir() )
             {
@@ -1164,6 +1349,28 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
     // a Save As Copy operation.
     std::unordered_map<SCH_SCREEN*, wxString> filenameMap;
 
+    auto confirmOverwrite =
+            [this]( const wxArrayString& aFiles )
+            {
+                wxString fileList;
+
+                for( const wxString& file : aFiles )
+                {
+                    if( fileList.IsEmpty() )
+                        fileList = file;
+                    else
+                        fileList += "\n" + file;
+                }
+
+                wxRichMessageDialog dlg( this, _( "Saving will overwrite existing files." ), _( "Save Warning" ),
+                                         wxOK | wxCANCEL | wxCANCEL_DEFAULT | wxCENTER | wxICON_EXCLAMATION );
+                dlg.ShowDetailedText( _( "The following files will be overwritten:\n\n" ) + fileList );
+                dlg.SetOKCancelLabels( KICAD_MESSAGE_DIALOG::ButtonLabel( _( "Overwrite Files" ) ),
+                                       KICAD_MESSAGE_DIALOG::ButtonLabel( _( "Abort Project Save" ) ) );
+
+                return dlg.ShowModal() != wxID_CANCEL;
+            };
+
     // Handle "Save As" and saving a new project/schematic for the first time in standalone
     if( Prj().IsNullProject() || aSaveAs )
     {
@@ -1187,8 +1394,7 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
             savePath.SetName( wxEmptyString );
 
         wxFileDialog dlg( this, _( "Schematic Files" ), savePath.GetPath(), savePath.GetFullName(),
-                          FILEEXT::KiCadSchematicFileWildcard(),
-                          wxFD_SAVE | wxFD_OVERWRITE_PROMPT );
+                          FILEEXT::KiCadSchematicFileWildcard(), wxFD_SAVE | wxFD_OVERWRITE_PROMPT );
 
         FILEDLG_HOOK_SAVE_PROJECT newProjectHook;
 
@@ -1205,15 +1411,17 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
 
         newFileName = EnsureFileExtension( dlg.GetPath(), FILEEXT::KiCadSchematicFileExtension );
 
-        if( ( !newFileName.DirExists() && !newFileName.Mkdir() ) ||
-            !newFileName.IsDirWritable() )
+        if( !ConfirmAddedExtensionOverwrite( this, dlg.GetPath(), newFileName.GetFullPath() ) )
+            return false;
+
+        if( ( !newFileName.DirExists() && !newFileName.Mkdir() )
+            || !newFileName.IsDirWritable() )
         {
             msg.Printf( _( "Folder '%s' could not be created.\n\n"
                            "Make sure you have write permissions and try again." ),
                         newFileName.GetPath() );
 
-            KICAD_MESSAGE_DIALOG dlgBadPath( this, msg, _( "Error" ),
-                                             wxOK | wxICON_EXCLAMATION | wxCENTER );
+            KICAD_MESSAGE_DIALOG dlgBadPath( this, msg, _( "Error" ), wxOK | wxICON_EXCLAMATION | wxCENTER );
 
             dlgBadPath.ShowModal();
             return false;
@@ -1226,6 +1434,13 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
             includeExternSheets = newProjectHook.GetIncludeExternSheets();
         }
 
+        // Ask before renaming any screen so a refusal leaves the schematic pointing at its own files
+        wxArrayString replacedSheets = GetSaveAsOverwrittenFiles( Schematic(), screens, fn, newFileName,
+                                                                  copySubsheets, includeExternSheets );
+
+        if( !replacedSheets.IsEmpty() && !confirmOverwrite( replacedSheets ) )
+            return false;
+
         if( !saveCopy )
         {
             Schematic().Root().SetFileName( newFileName.GetFullName() );
@@ -1237,11 +1452,10 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
             filenameMap[Schematic().RootScreen()] = newFileName.GetFullPath();
         }
 
-        if( !PrepareSaveAsFiles( Schematic(), screens, fn, newFileName, saveCopy,
-                                 copySubsheets, includeExternSheets, filenameMap, msg ) )
+        if( !PrepareSaveAsFiles( Schematic(), screens, fn, newFileName, saveCopy, copySubsheets, includeExternSheets,
+                                 filenameMap, msg ) )
         {
-            KICAD_MESSAGE_DIALOG dlgBadFilePath( this, msg, _( "Error" ),
-                                                 wxOK | wxICON_EXCLAMATION | wxCENTER );
+            KICAD_MESSAGE_DIALOG dlgBadFilePath( this, msg, _( "Error" ), wxOK | wxICON_EXCLAMATION | wxCENTER );
 
             dlgBadFilePath.ShowModal();
             return false;
@@ -1305,36 +1519,29 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
                 msg += "\n" + lockedFile;
         }
 
-        wxRichMessageDialog dlg( this, wxString::Format( _( "Failed to save %s." ),
-                                                         Schematic().Root().GetFileName() ),
-                                 _( "Locked File Warning" ),
-                                 wxOK | wxICON_WARNING | wxCENTER );
+        wxRichMessageDialog dlg( this, wxString::Format( _( "Failed to save %s." ), Schematic().Root().GetFileName() ),
+                                 _( "Locked File Warning" ), wxOK | wxICON_WARNING | wxCENTER );
         dlg.SetExtendedMessage( _( "You do not have write permissions to:\n\n" ) + msg );
 
         dlg.ShowModal();
         return false;
     }
 
-    if( !overwrittenFiles.IsEmpty() )
+    if( !overwrittenFiles.IsEmpty() && !confirmOverwrite( overwrittenFiles ) )
+        return false;
+
+    // A workspace may refuse a sheet's state, so ask before the first write rather than leave a partial save
+    for( size_t i = 0; i < screens.GetCount(); i++ )
     {
-        for( const wxString& overwrittenFile : overwrittenFiles )
+        wxFileName sheetFn = filenameMap[screens.GetScreen( i )];
+
+        if( sheetFn.IsOk() )
         {
-            if( msg.IsEmpty() )
-                msg = overwrittenFile;
-            else
-                msg += "\n" + overwrittenFile;
+            sheetFn.SetExt( FILEEXT::KiCadSchematicFileExtension );
+
+            if( !MdwConfirmSave( this, GetInfoBar(), Prj(), Prj().AbsolutePath( sheetFn.GetFullPath() ) ) )
+                return false;
         }
-
-        wxRichMessageDialog dlg( this, _( "Saving will overwrite existing files." ),
-                                 _( "Save Warning" ),
-                                 wxOK | wxCANCEL | wxCANCEL_DEFAULT | wxCENTER |
-                                 wxICON_EXCLAMATION );
-        dlg.ShowDetailedText( _( "The following files will be overwritten:\n\n" ) + msg );
-        dlg.SetOKCancelLabels( KICAD_MESSAGE_DIALOG::ButtonLabel( _( "Overwrite Files" ) ),
-                               KICAD_MESSAGE_DIALOG::ButtonLabel( _( "Abort Project Save" ) ) );
-
-        if( dlg.ShowModal() == wxID_CANCEL )
-            return false;
     }
 
     screens.BuildClientSheetPathList();
@@ -1360,8 +1567,7 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
                 SCH_SHEET* sheet = static_cast<SCH_SHEET*>( item );
                 wxFileName sheetFileName = sheet->GetFileName();
 
-                if( !sheetFileName.IsOk()
-                    || sheetFileName.GetExt() == FILEEXT::KiCadSchematicFileExtension )
+                if( !sheetFileName.IsOk() || sheetFileName.GetExt() == FILEEXT::KiCadSchematicFileExtension )
                     continue;
 
                 sheetFileName.SetExt( FILEEXT::KiCadSchematicFileExtension );
@@ -1390,25 +1596,27 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
         if( !saveCopy && tmpFn.GetFullPath() != screen->GetFileName() )
             screen->AssignNewUuid();
 
-        bool savedThisSheet = saveSchematicFile( screens.GetSheet( i ), tmpFn.GetFullPath() );
+        bool savedThisSheet = saveSchematicFile( screens.GetSheet( i ), tmpFn.GetFullPath(), saveCopy );
 
         if( savedThisSheet )
+        {
             savedSheetPaths.push_back( tmpFn.GetFullPath() );
+            MDW_CLIENT::Get().NoteSaved( Prj(), Prj().AbsolutePath( tmpFn.GetFullPath() ) );
+        }
 
         success &= savedThisSheet;
     }
 
-    if( success )
+    if( success && !saveCopy )
     {
         if( m_autoSaveTimer )
             m_autoSaveTimer->Stop();
 
         m_autoSavePending = false;
         m_autoSaveRequired = false;
-    }
 
-    if( aSaveAs && success )
         LockFile( Schematic().RootScreen()->GetFileName() );
+    }
 
     if( updateFileHistory )
         UpdateFileHistory( Schematic().RootScreen()->GetFileName() );
@@ -1425,9 +1633,20 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
 
         // Do not save the virtual root sheet
         if( !sheet->IsVirtualRootSheet() )
-        {
             sheets.emplace_back( std::make_pair( sheet->m_Uuid, sheet->GetName() ) );
-        }
+    }
+
+    // The project records a team library source once its design uses one, and a first Save As creates the project
+    if( success && !saveCopy && ( !Prj().IsNullProject() || createNewProject )
+        && MDW_LIBRARY_SOURCES::TeamLibrariesEnabled() )
+    {
+        wxArrayString nicknames;
+        screens.GetLibNicknames( nicknames );
+
+        MDW_LIBRARY_SOURCES::Record( Prj().GetProjectFile().m_WorkspaceLibrarySources,
+                                     MDW_LIBRARY_SOURCES::RequirementsFor( { nicknames.begin(), nicknames.end() },
+                                                                           Pgm().GetLibraryManager(),
+                                                                           MDW_LIBRARY_TYPE::SYMBOL ) );
     }
 
     wxASSERT( filenameMap.count( Schematic().RootScreen() ) );
@@ -1452,7 +1671,7 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
     // Record a full project snapshot so related files (symbols, libs, sheets) are captured.
     // Skip when running standalone without a project loaded - the save path can land
     // anywhere on the filesystem and there is no project context for a snapshot.
-    if( success && !Prj().IsNullProject() )
+    if( success && !saveCopy && !Prj().IsNullProject() )
     {
         Kiway().LocalHistory().RunRegisteredSaversAndCommit( Prj().GetProjectPath(), wxS( "SCH Save" ), wxS( "sch" ) );
 
@@ -1465,18 +1684,39 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
         Kiway().LocalHistory().RemoveAutosaveFiles( Prj().GetProjectPath(), savedSheetPaths );
     }
 
-    if( !Kiface().IsSingle() )
-    {
-        WX_STRING_REPORTER backupReporter;
+    WX_STRING_REPORTER backupReporter;
 
-        if( !GetSettingsManager()->TriggerBackupIfNeeded( backupReporter ) )
-            SetStatusText( backupReporter.GetMessages(), 0 );
+    if( !Kiface().IsSingle() )
+        GetSettingsManager()->TriggerBackupIfNeeded( backupReporter );
+
+    // Restore the virtual page numbers that were modified during save. When saving, screens are
+    // assigned page number 1 (single use) or 0 (multiple uses) for serialization purposes.
+    // We restore all screens here, not just the current one, because other code paths (e.g.
+    // ERC tree model, temporary sheet switches) may read any screen's virtual page number.
+    for( const SCH_SHEET_PATH& sheet : Schematic().Hierarchy() )
+        sheet.LastScreen()->SetVirtualPageNumber( sheet.GetVirtualPageNumber() );
+
+    SetSheetNumberAndCount();
+
+    if( GetCanvas() && GetCanvas()->GetView() )
+    {
+        GetCanvas()->GetView()->RefreshDrawingSheetPageInfo();
+        GetCanvas()->Refresh();
     }
 
     updateTitle();
 
-    if( m_infoBar->GetMessageType() == WX_INFOBAR::MESSAGE_TYPE::OUTDATED_SAVE )
+    if( success && !saveCopy && m_infoBar->GetMessageType() == WX_INFOBAR::MESSAGE_TYPE::OUTDATED_SAVE )
         m_infoBar->Dismiss();
+
+    if( backupReporter.HasMessage() )
+    {
+        wxString backupMsg = backupReporter.GetMessages();
+        m_infoBar->ShowMessageFor( backupMsg.Trim(), 10000, wxICON_WARNING );
+    }
+
+    if( success )
+        RefreshGitCommitPane();
 
     return success;
 }
@@ -1485,6 +1725,7 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
 bool SCH_EDIT_FRAME::importFile( const wxString& aFileName, int aFileType,
                                  const std::map<std::string, UTF8>* aProperties )
 {
+    bool                   success = true;
     wxFileName             filename( aFileName );
     wxFileName             newfilename;
     SCH_IO_MGR::SCH_FILE_T fileType = (SCH_IO_MGR::SCH_FILE_T) aFileType;
@@ -1508,9 +1749,14 @@ bool SCH_EDIT_FRAME::importFile( const wxString& aFileName, int aFileType,
     case SCH_IO_MGR::SCH_LTSPICE:
     case SCH_IO_MGR::SCH_EASYEDA:
     case SCH_IO_MGR::SCH_EASYEDAPRO:
+    case SCH_IO_MGR::SCH_EASYEDAPRO_V3:
     case SCH_IO_MGR::SCH_PADS:
     case SCH_IO_MGR::SCH_GEDA:
     case SCH_IO_MGR::SCH_DIPTRACE:
+    case SCH_IO_MGR::SCH_PCAD:
+    case SCH_IO_MGR::SCH_ORCAD:
+    case SCH_IO_MGR::SCH_EASYPC:
+    case SCH_IO_MGR::SCH_TARGET3001:
     {
         // We insist on caller sending us an absolute path, if it does not, we say it's a bug.
         // Unless we are passing the files in aproperties, in which case aFileName can be empty.
@@ -1536,10 +1782,13 @@ bool SCH_EDIT_FRAME::importFile( const wxString& aFileName, int aFileType,
 
             pi->SetProgressReporter( &progressReporter );
 
-            SCH_SHEET* loadedSheet = pi->LoadSchematicFile( aFileName, newSchematic.get(), nullptr,
-                                                            aProperties );
+            SCH_SHEET* loadedSheet = pi->LoadSchematicFile( aFileName, newSchematic.get(), nullptr, aProperties );
 
             SetSchematic( newSchematic.release() );
+
+            LoadProjectSettings();
+
+            ProjectChanged();
 
             if( loadedSheet )
             {
@@ -1554,17 +1803,38 @@ bool SCH_EDIT_FRAME::importFile( const wxString& aFileName, int aFileType,
                 if( !loadedIsTopLevel && !loadedIsVirtualRoot )
                     Schematic().SetTopLevelSheets( { loadedSheet } );
 
+                // extract a project symbol library and re-link LIB_IDs so every symbol resolves
+                ReconcileImportedSymbols( *pi, Schematic(), Prj(), aFileName, aProperties, loadReporter );
+
+                // re-link footprint fields to the project lib so update-from-schematic works
+                {
+                    wxString              cacheNick;
+                    std::vector<wxString> sourceFpLibs;
+                    IMPORT_PROJ_PROPS::ReadFootprintProps( aProperties, cacheNick, sourceFpLibs );
+
+                    SCH_FOOTPRINT_FIELD_RECONCILER fpReconciler( cacheNick, sourceFpLibs, &loadReporter );
+                    fpReconciler.Reconcile( Schematic() );
+                }
+
                 if( errorReporter.m_Reporter->HasMessage() )
                 {
                     errorReporter.m_Reporter->Flush(); // Build HTML messages
                     errorReporter.ShowModal();
+
+                    // These are not catastrophic errors: leave success set to true so the caller
+                    // doesn't destroy the frame.
                 }
 
-                // Non-KiCad schematics do not use a drawing-sheet (or if they do, it works
-                // differently to KiCad), so set it to an empty one.
-                DS_DATA_MODEL& drawingSheet = DS_DATA_MODEL::GetTheInstance();
-                drawingSheet.SetEmptyLayout();
-                BASE_SCREEN::m_DrawingSheetFileName = "empty.kicad_wks";
+                if( !Schematic().GetEmbeddedDrawingSheet() )
+                {
+                    DS_DATA_MODEL::GetTheInstance().SetEmptyLayout();
+                    BASE_SCREEN::m_DrawingSheetFileName = DS_DATA_MODEL::EmptyLayoutName();
+                }
+                else
+                {
+                    BASE_SCREEN::m_DrawingSheetFileName = Schematic().Settings().m_SchDrawingSheetFileName;
+                    LoadDrawingSheet();
+                }
 
                 newfilename.SetPath( Prj().GetProjectPath() );
                 newfilename.SetName( Prj().GetProjectName() );
@@ -1581,7 +1851,7 @@ bool SCH_EDIT_FRAME::importFile( const wxString& aFileName, int aFileType,
                 progressReporter.Report( _( "Updating connections..." ) );
 
                 if( !progressReporter.KeepRefreshing() )
-                    THROW_IO_ERROR( _( "File import canceled by user." ) );
+                    THROW_IO_CANCELLED();
 
                 RecalculateConnections( nullptr, GLOBAL_CLEANUP, &progressReporter );
 
@@ -1605,18 +1875,21 @@ bool SCH_EDIT_FRAME::importFile( const wxString& aFileName, int aFileType,
 
             msg.Printf( _( "Failed to load '%s'." ), aFileName );
             SetMsgPanel( wxEmptyString, msg );
+
+            success = false;
         }
         catch( const std::exception& exc )
         {
             CreateDefaultScreens();
             m_toolManager->RunAction( ACTIONS::zoomFitScreen );
 
-            wxString msg = wxString::Format( _( "Unhandled exception occurred loading schematic "
-                                                "'%s'." ), aFileName );
+            wxString msg = wxString::Format( _( "Unhandled exception occurred loading schematic '%s'." ), aFileName );
             DisplayErrorMessage( this, msg, exc.what() );
 
             msg.Printf( _( "Failed to load '%s'." ), aFileName );
             SetMsgPanel( wxEmptyString, msg );
+
+            success = false;
         }
 
         ClearUndoRedoList();
@@ -1627,32 +1900,17 @@ bool SCH_EDIT_FRAME::importFile( const wxString& aFileName, int aFileType,
         SyncView();
 
         UpdateHierarchyNavigator( false, true );
+        SyncVariantUI();
+        SetCurrentVariant( m_schematic->GetCurrentVariant() );
+
         CallAfter(
                 [this]()
                 {
-                    if( m_netNavigator && m_netNavigator->IsEmpty() )
-                    {
+                    if( m_netNavigator && m_netNavigatorStale )
                         RefreshNetNavigator();
-                    }
                 } );
 
-        wxCommandEvent e( EDA_EVT_SCHEMATIC_CHANGED );
-        ProcessEventLocally( e );
-
-        for( wxEvtHandler* listener : m_schematicChangeListeners )
-        {
-            wxCHECK2( listener, continue );
-
-            // Use the windows variant when handling event messages in case there is any
-            // special event handler pre and/or post processing specific to windows.
-            wxWindow* win = dynamic_cast<wxWindow*>( listener );
-
-            if( win )
-                win->HandleWindowEvent( e );
-            else
-                listener->SafelyProcessEvent( e );
-        }
-
+        broadcastSchematicChanged();
         updateTitle();
 
         if( KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( GetStatusBar() ) )
@@ -1665,7 +1923,10 @@ bool SCH_EDIT_FRAME::importFile( const wxString& aFileName, int aFileType,
         break;
     }
 
-    return true;
+    if( success )
+        Prj().GetProjectFile().AcknowledgeTopLevelSheetChange();
+
+    return success;
 }
 
 
@@ -1685,8 +1946,7 @@ bool SCH_EDIT_FRAME::AskToSaveChanges()
 
         if( screen->IsContentModified() )
         {
-            if( !HandleUnsavedChanges( this, _( "The current schematic has been modified.  "
-                                                "Save changes?" ),
+            if( !HandleUnsavedChanges( this, _( "The current schematic has been modified.  Save changes?" ),
                                        [&]() -> bool
                                        {
                                            return SaveProject();

@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <pcb_edit_frame.h>
@@ -68,13 +64,15 @@ void FOOTPRINT_WIZARD_FRAME::RegenerateFootprint()
 
     if( result )
     {
+        m_builtFootprint = *result;
         m_buildMessageBox->SetValue( footprintWizard->Info().meta.description );
         //  Add the object to board
-        GetBoard()->Add( *result, ADD_MODE::APPEND );
-        ( *result )->SetPosition( VECTOR2I( 0, 0 ) );
+        GetBoard()->Add( m_builtFootprint, ADD_MODE::APPEND );
+        m_builtFootprint->SetPosition( VECTOR2I( 0, 0 ) );
     }
     else
     {
+        m_builtFootprint = nullptr;
         m_buildMessageBox->SetValue( result.error() );
     }
 
@@ -91,9 +89,10 @@ FOOTPRINT_WIZARD* FOOTPRINT_WIZARD_FRAME::GetMyWizard()
 
 FOOTPRINT* FOOTPRINT_WIZARD_FRAME::GetBuiltFootprint()
 {
-    // TODO(JE) should this be cached?
-    tl::expected<FOOTPRINT*, wxString> result = Manager()->Generate( m_currentWizard );
-    return result.value_or( nullptr );
+    if( !m_builtFootprint )
+        return nullptr;
+
+    return static_cast<FOOTPRINT*>( m_builtFootprint->Duplicate( IGNORE_PARENT_GROUP ) );
 }
 
 
@@ -105,6 +104,7 @@ void FOOTPRINT_WIZARD_FRAME::SelectFootprintWizard()
         return;
 
     m_currentWizard = nullptr;
+    m_builtFootprint = nullptr;
     wxString wizardIdentifier = wizardSelector.GetWizard();
 
     if( !wizardIdentifier.IsEmpty() )
@@ -154,3 +154,8 @@ void FOOTPRINT_WIZARD_FRAME::OnWizardParametersChanged()
     DisplayWizardInfos();
 }
 
+
+void FOOTPRINT_WIZARD_FRAME::SetBuildMessage( const wxString& aMessage )
+{
+    m_buildMessageBox->SetValue( aMessage );
+}

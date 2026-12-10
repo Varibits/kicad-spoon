@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <glib.h>
@@ -25,6 +25,7 @@
 #include <wx/uri.h>
 #include <wx/utils.h>
 #include <wx/sysopt.h>
+#include <cstdlib>
 
 
 void KIPLATFORM::ENV::Init()
@@ -58,10 +59,12 @@ void KIPLATFORM::ENV::Init()
     if( forceX11 )
         wxSetEnv( wxT( "GDK_BACKEND" ), wxT( "x11" ) );
 
-    // Set GTK2-style input instead of xinput2.  This disables touchscreen and smooth
-    // scrolling.  It's needed to ensure that we are not getting multiple mouse scroll
-    // events.
-    wxSetEnv( wxT( "GDK_CORE_DEVICE_EVENTS" ), wxT( "1" ) );
+    // Disable XInput 2 smooth scrolling to prevent duplicate scroll events on X11.
+    // On Wayland (including XWayland sessions), skip this: the Wayland compositor does
+    // not produce the duplicate events, and forcing XInput 1 breaks GtkComboBox popup
+    // grabs, causing dropdowns to close immediately on mouse-button release.
+    if( !wxGetEnv( wxT( "WAYLAND_DISPLAY" ), nullptr ) )
+        wxSetEnv( wxT( "GDK_CORE_DEVICE_EVENTS" ), wxT( "1" ) );
 }
 
 
@@ -87,6 +90,34 @@ bool KIPLATFORM::ENV::IsNetworkPath( const wxString& aPath )
 {
     // placeholder, we "nerf" behavior if its a network path so return false by default
     return false;
+}
+
+
+bool KIPLATFORM::ENV::IsRemovablePath( const wxString& aPath )
+{
+    char* resolved = realpath( aPath.fn_str(), nullptr );
+
+    if( !resolved )
+        return false;
+
+    GFile* file = g_file_new_for_path( resolved );
+    free( resolved );
+
+    GMount* mount = g_file_find_enclosing_mount( file, nullptr, nullptr );
+    g_object_unref( file );
+
+    if( !mount )
+        return false;
+
+    // A remote or virtual mount has no local hardware drive.
+    GDrive* drive = g_mount_get_drive( mount );
+    bool removable = drive && g_drive_is_removable( drive );
+
+    if( drive )
+        g_object_unref( drive );
+
+    g_object_unref( mount );
+    return removable;
 }
 
 

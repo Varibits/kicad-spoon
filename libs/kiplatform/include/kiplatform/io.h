@@ -13,8 +13,8 @@
 * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
 * General Public License for more details.
 *
-* You should have received a copy of the GNU General Public License along
-* with this program.  If not, see <http://www.gnu.org/licenses/>.
+* You should have received a copy of the GNU General Public License
+* along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #ifndef KIPLATFORM_IO_H_
@@ -23,6 +23,8 @@
 #include <stdio.h>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <string>
 #include <vector>
 
 class wxString;
@@ -67,6 +69,97 @@ namespace IO
     };
 
     /**
+     * An exclusive advisory lock on a file, held for the lifetime of this object.
+     *
+     * The operating system releases the lock when the holding process dies, however it dies,
+     * so a lock that can be taken proves that whoever wrote the file is gone.  That answer
+     * costs nothing to obtain and needs no cooperation from the other process, unlike a
+     * recorded process id, which is meaningless outside the pid namespace that recorded it.
+     *
+     * POSIX uses flock(2), which is held by the open file description; Windows locks a byte
+     * far past the end of the file so that readers can still see the contents.  The
+     * descriptor is opened close-on-exec: a child that inherited it would keep the lock alive
+     * past the death of its owner.
+     *
+     * Windows releases the locks of a process that died in its own time rather than at once,
+     * so shortly after a crash a lock can still read as held.  That errs towards leaving a
+     * lock alone, which is the safe direction to err in.
+     *
+     * Content is read and written through the locked descriptor rather than by path, so that
+     * a file replaced underneath us cannot be mistaken for the one we hold.
+     */
+    class FILE_LOCK
+    {
+    public:
+        enum class STATE
+        {
+            NONE,           ///< No file is open
+            HELD,           ///< We hold the lock
+            BUSY,           ///< Another process holds the lock
+            UNSUPPORTED     ///< The file is open but the filesystem cannot answer
+        };
+
+        FILE_LOCK() = default;
+        ~FILE_LOCK();
+
+        FILE_LOCK( FILE_LOCK&& aOther ) noexcept;
+        FILE_LOCK& operator=( FILE_LOCK&& aOther ) noexcept;
+
+        FILE_LOCK( const FILE_LOCK& ) = delete;
+        FILE_LOCK& operator=( const FILE_LOCK& ) = delete;
+
+        /**
+         * Open @p aPath, creating it if it does not exist, and try to take the lock without
+         * ever blocking on it.
+         *
+         * The file stays open whatever the outcome, so the caller can read the contents of a
+         * lock another process holds.
+         *
+         * @param aPath      file to open and lock.
+         * @param aCreated   set true if this call created the file, false if it existed.
+         * @return the resulting lock state.
+         */
+        STATE Acquire( const wxString& aPath, bool& aCreated );
+
+        /**
+         * Open an existing file and report whether another process holds its lock, creating
+         * nothing and keeping no lock of our own, so that a caller which only wants to know who
+         * holds a lock cannot disturb it.
+         *
+         * @param aPath          file to look at.
+         * @param aHeldByAnother set true only when another process provably holds the lock, so
+         *                       that an answer we cannot obtain never reads as in use.
+         * @return true if the file was opened, and its contents can therefore be read.
+         */
+        bool OpenForInspect( const wxString& aPath, bool& aHeldByAnother );
+
+        bool IsOpen() const;
+
+        /**
+         * Read the whole file through the descriptor we hold.
+         */
+        bool ReadAll( std::string& aContents ) const;
+
+        /**
+         * Replace the file contents through the descriptor we hold, keeping the same inode.
+         */
+        bool Rewrite( const std::string& aContents );
+
+        /**
+         * Release the lock and close the file.
+         */
+        void Release();
+
+    private:
+#ifdef _WIN32
+        void* m_handle = nullptr;
+#else
+        int   m_fd = -1;
+#endif
+        STATE m_state = STATE::NONE;
+    };
+
+    /**
      * Buffer size for file I/O operations on cloud-synced folders.
      *
      * Cloud sync services like Google Drive, OneDrive, and Dropbox can report stale file sizes
@@ -87,7 +180,7 @@ namespace IO
 
     /**
      * Duplicates the file security data from one file to another ensuring that they are
-     * the same between both.  This assumes that the user has permission to set #aDest
+     * the same between both.  This assumes that the user has permission to set @p aDest
      * @return true if the process was successful
      */
     bool DuplicatePermissions( const wxString& aSrc, const wxString& aDest );
@@ -169,6 +262,46 @@ namespace IO
     bool AtomicRename( const wxString& aSrc, const wxString& aDst, wxString* aError = nullptr );
 
     /**
+     * Moves @p aSrc to @p aDst only when nothing exists at @p aDst, in one step, so a file
+     * another process creates there meanwhile is never replaced. Both paths must live on the
+     * same filesystem.
+     *
+     * Linux uses renameat2 with RENAME_NOREPLACE, macOS renamex_np with RENAME_EXCL and Windows
+     * MoveFileExW without MOVEFILE_REPLACE_EXISTING. A POSIX filesystem that refuses those flags
+     * falls back to link(2) then unlink(2), which never replaces either. One without hard links,
+     * such as FAT or SSHFS, gets CopyToNewFile() and then unlink(2).
+     *
+     * On failure @p aSrc is left in place so the caller can clean up.
+     *
+     * @param aSrc     source path, typically a sibling temp file of aDst.
+     * @param aDst     destination path.
+     * @param aExists  optional, set true when nothing moved because @p aDst exists.
+     * @param aError   optional out-parameter populated with a human-readable message.
+     * @return true if @p aSrc now lives at @p aDst.
+     */
+    bool RenameNoReplace( const wxString& aSrc, const wxString& aDst, bool* aExists = nullptr,
+                          wxString* aError = nullptr );
+
+#ifndef _WIN32
+    /**
+     * Copies @p aSrc to a file created at @p aDst only when nothing exists there. The create is
+     * exclusive (O_CREAT|O_EXCL), so a file another process makes at @p aDst is never touched.
+     * @p aSrc is left as it was.
+     *
+     * The copy is flushed to disk before closing. A partial @p aDst is removed on failure while
+     * it is still the file this call created.
+     *
+     * @param aSrc     file to copy.
+     * @param aDst     path of the new file.
+     * @param aExists  optional, set true when nothing was copied because @p aDst exists.
+     * @param aError   optional out-parameter populated with a human-readable message.
+     * @return true if @p aDst now holds a full copy of @p aSrc.
+     */
+    bool CopyToNewFile( const wxString& aSrc, const wxString& aDst, bool* aExists = nullptr,
+                        wxString* aError = nullptr );
+#endif
+
+    /**
      * Returns a unique sibling path of @p aTargetPath suitable as an atomic-save temp
      * file. The sibling lives in the same directory so rename() stays atomic. Uniqueness
      * is provided by process pid plus a process-wide atomic counter.
@@ -191,10 +324,11 @@ namespace IO
                                      wxString* aTempPathOut, wxString* aError = nullptr );
 
     /**
-     * If @p aPath is a symlink on POSIX, returns the canonical path of its referent so
+     * If @p aPath is a symlink, returns the canonical path of its referent so
      * atomic-save operations replace the underlying file rather than the link itself.
-     * On Windows and when @p aPath is not a symlink (or does not yet exist) the input
-     * is returned unchanged.
+     * When @p aPath is not a symlink (or does not yet exist) the input is returned
+     * unchanged. On Windows other reparse points such as junctions and cloud
+     * placeholders are left alone.
      */
     wxString ResolveSymlinkTarget( const wxString& aPath );
 
@@ -235,7 +369,8 @@ namespace IO
      * and closed. Clears any read-only/hidden attributes on an existing @p aTargetPath,
      * duplicates its permissions onto the temp file, atomically renames @p aTempPath
      * onto @p aTargetPath, and fsyncs the containing directory so the rename itself is
-     * durable across power loss.
+     * durable across power loss. The permission copy is best effort since some volumes
+     * cannot store them; the save proceeds with the temp file's own permissions.
      *
      * On failure @p aTempPath is left in place for the caller to clean up.
      *
@@ -254,8 +389,8 @@ namespace IO
      * byte-identical to @p aData -- never truncated or partially written.
      *
      * If @p aTargetPath already exists its permissions are duplicated onto the
-     * replacement, and any read-only/hidden attributes are cleared first so cloud
-     * sync services don't block the rename.
+     * replacement where the volume supports that, and any read-only/hidden attributes
+     * are cleared first so cloud sync services don't block the rename.
      *
      * @param aTargetPath final destination path.
      * @param aData       pointer to bytes to write.
@@ -266,6 +401,15 @@ namespace IO
      */
     bool AtomicWriteFile( const wxString& aTargetPath, const void* aData, size_t aSize,
                           wxString* aError = nullptr );
+
+    /**
+     * AtomicWriteFile() that asks @p aCommit, once the temp file is durable and just before
+     * the rename, whether to go on. Checking the target there leaves only the rename between
+     * the check and the replacement. When @p aCommit returns false the temp file is removed,
+     * @p aTargetPath is left as it is, and the call returns false with @p aError unset.
+     */
+    bool AtomicWriteFile( const wxString& aTargetPath, const void* aData, size_t aSize, wxString* aError,
+                          const std::function<bool()>& aCommit );
 } // namespace IO
 } // namespace KIPLATFORM
 

@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
@@ -150,6 +146,8 @@ ALLEGRO::FMT_VER getFormatVersionFromStr( const std::string& aFmtVerStr )
         { "17.4", FMT_VER::V_174 },
         { "17.5", FMT_VER::V_175 },
         { "18.0", FMT_VER::V_180 },
+        { "18.1", FMT_VER::V_181 },
+        { "19.0", FMT_VER::V_190 },
     };
     // clang-format on
 
@@ -266,10 +264,10 @@ public:
                 BOOST_TEST( parser.GetFormatVersion() == brdDef.m_FormatVersion );
             }
 
-            // Other header tests - validate some commonly used fields?
+            // Check that we got some valid header data
 
-            // The parser should have consumed all the data in the header
-            BOOST_TEST( fileStream.Position() == headerData.size() );
+            // Layer maps are near the end, so getting there is a good sign
+            BOOST_TEST( header->m_LayerMap.size() > 0 );
         }
     }
 

@@ -14,18 +14,18 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "tool/point_editor_behavior.h"
 
+#include <algorithm>
+
 #include <advanced_config.h>
 #include <commit.h>
 #include <geometry/shape_poly_set.h>
+#include <math/util.h>
+#include <reference_image.h>
 
 
 void POLYGON_POINT_EDIT_BEHAVIOR::BuildForPolyOutline( EDIT_POINTS&          aPoints,
@@ -52,7 +52,8 @@ void POLYGON_POINT_EDIT_BEHAVIOR::BuildForPolyOutline( EDIT_POINTS&          aPo
         else
             aPoints.AddLine( aPoints.Point( i ), aPoints.Point( i + 1 ) );
 
-        aPoints.Line( i ).SetConstraint( new EC_CONVERGING( aPoints.Line( i ), aPoints ) );
+        aPoints.Line( i ).SetDragPolicy(
+                std::make_unique<POLYGON_EDGE_DRAG_POLICY>( aPoints.Line( i ), aPoints ) );
     }
 
     // The last missing line, connecting the last and the first polygon point
@@ -60,7 +61,8 @@ void POLYGON_POINT_EDIT_BEHAVIOR::BuildForPolyOutline( EDIT_POINTS&          aPo
                      aPoints.Point( aPoints.GetContourStartIdx( cornersCount - 1 ) ) );
 
     aPoints.Line( aPoints.LinesSize() - 1 )
-            .SetConstraint( new EC_CONVERGING( aPoints.Line( aPoints.LinesSize() - 1 ), aPoints ) );
+            .SetDragPolicy( std::make_unique<POLYGON_EDGE_DRAG_POLICY>(
+                    aPoints.Line( aPoints.LinesSize() - 1 ), aPoints ) );
 }
 
 
@@ -94,14 +96,26 @@ void POLYGON_POINT_EDIT_BEHAVIOR::UpdateOutlineFromPoints( SHAPE_POLY_SET&   aOu
     for( unsigned i = 0; i < aPoints.LinesSize(); ++i )
     {
         if( !isModified( aEditedPoint, aPoints.Line( i ) ) )
-            aPoints.Line( i ).SetConstraint( new EC_CONVERGING( aPoints.Line( i ), aPoints ) );
+            aPoints.Line( i ).SetDragPolicy(
+                    std::make_unique<POLYGON_EDGE_DRAG_POLICY>( aPoints.Line( i ), aPoints ) );
     }
+}
+
+
+void POLYGON_POINT_EDIT_BEHAVIOR::RemoveNullSegmentsIfPolygonSurvives( SHAPE_POLY_SET& aOutline )
+{
+    SHAPE_POLY_SET cleaned = aOutline;
+
+    cleaned.RemoveNullSegments();
+
+    if( cleaned.TotalVertices() >= 3 )
+        aOutline = cleaned;
 }
 
 
 void POLYGON_POINT_EDIT_BEHAVIOR::FinalizeItem( EDIT_POINTS& aPoints, COMMIT& aCommit )
 {
-    m_polygon.RemoveNullSegments();
+    RemoveNullSegmentsIfPolygonSurvives( m_polygon );
 }
 
 
@@ -138,60 +152,37 @@ void EDA_SEGMENT_POINT_EDIT_BEHAVIOR::UpdateItem( const EDIT_POINT& aEditedPoint
 
 VECTOR2I EDA_ELLIPSE_POINT_EDIT_BEHAVIOR::evaluateAt( const EDA_ANGLE& aTheta ) const
 {
-    const VECTOR2I  center = m_ellipse.GetEllipseCenter();
-    const double    a = m_ellipse.GetEllipseMajorRadius();
-    const double    b = m_ellipse.GetEllipseMinorRadius();
-    const EDA_ANGLE rotation = m_ellipse.GetEllipseRotation();
-
-    const double cosTheta = aTheta.Cos();
-    const double sinTheta = aTheta.Sin();
-    const double cosRot = rotation.Cos();
-    const double sinRot = rotation.Sin();
-
-    const double lx = a * cosTheta;
-    const double ly = b * sinTheta;
-
-    return center + VECTOR2I( KiROUND( lx * cosRot - ly * sinRot ), KiROUND( lx * sinRot + ly * cosRot ) );
+    const ELLIPSE<int>& ellipse = m_ellipse.GetEllipse();
+    return ellipse.GetPointAtAngle( aTheta );
 }
 
 
 EDA_ANGLE EDA_ELLIPSE_POINT_EDIT_BEHAVIOR::parametricAngleOf( const VECTOR2I& aWorldPt ) const
 {
-    const VECTOR2I  center = m_ellipse.GetEllipseCenter();
-    const double    a = std::max( 1, m_ellipse.GetEllipseMajorRadius() );
-    const double    b = std::max( 1, m_ellipse.GetEllipseMinorRadius() );
-    const EDA_ANGLE rotation = m_ellipse.GetEllipseRotation();
-
-    const double dx = aWorldPt.x - center.x;
-    const double dy = aWorldPt.y - center.y;
-
-    const double cosRot = rotation.Cos();
-    const double sinRot = rotation.Sin();
-    const double lx = dx * cosRot + dy * sinRot;
-    const double ly = -dx * sinRot + dy * cosRot;
-
-    return EDA_ANGLE( atan2( ly / b, lx / a ), RADIANS_T );
+    const ELLIPSE<int>& ellipse = m_ellipse.GetEllipse();
+    return ellipse.GetAngleAtPoint( aWorldPt );
 }
 
 
 void EDA_ELLIPSE_POINT_EDIT_BEHAVIOR::MakePoints( EDIT_POINTS& aPoints )
 {
-    const VECTOR2I  center = m_ellipse.GetEllipseCenter();
-    const int       a = m_ellipse.GetEllipseMajorRadius();
-    const int       b = m_ellipse.GetEllipseMinorRadius();
-    const EDA_ANGLE rotation = m_ellipse.GetEllipseRotation();
+    const ELLIPSE<int>& ellipse = m_ellipse.GetEllipse();
 
-    const double cosRot = rotation.Cos();
-    const double sinRot = rotation.Sin();
+    aPoints.AddPoint( ellipse.Center );
+    aPoints.AddPoint( ellipse.GetPointAtAngle( ANGLE_0 ) );
+    aPoints.AddPoint( ellipse.GetPointAtAngle( ANGLE_90 ) );
 
-    aPoints.AddPoint( center );
-    aPoints.AddPoint( center + VECTOR2I( KiROUND( a * cosRot ), KiROUND( a * sinRot ) ) );
-    aPoints.AddPoint( center + VECTOR2I( KiROUND( -b * sinRot ), KiROUND( b * cosRot ) ) );
+    // The centre is not a point on the ellipse. Dragging it moves the whole shape, and the
+    // radius handles read the centre back, so the two compound if both are placed at once
+    aPoints.Point( ELLIPSE_CENTER ).SetDrivesWholeShape();
 
     if( m_ellipse.GetShape() == SHAPE_T::ELLIPSE_ARC )
     {
         aPoints.AddPoint( evaluateAt( m_ellipse.GetEllipseStartAngle() ) );
         aPoints.AddPoint( evaluateAt( m_ellipse.GetEllipseEndAngle() ) );
+
+        aPoints.AddIndicatorLine( aPoints.Point( ELLIPSE_CENTER ), aPoints.Point( ELLIPSE_ARC_START ) );
+        aPoints.AddIndicatorLine( aPoints.Point( ELLIPSE_CENTER ), aPoints.Point( ELLIPSE_ARC_END ) );
     }
 }
 
@@ -203,18 +194,11 @@ bool EDA_ELLIPSE_POINT_EDIT_BEHAVIOR::UpdatePoints( EDIT_POINTS& aPoints )
 
     wxCHECK( aPoints.PointsSize() == expected, false );
 
-    const VECTOR2I  center = m_ellipse.GetEllipseCenter();
-    const int       a = m_ellipse.GetEllipseMajorRadius();
-    const int       b = m_ellipse.GetEllipseMinorRadius();
-    const EDA_ANGLE rotation = m_ellipse.GetEllipseRotation();
+    const ELLIPSE<int>& ellipse = m_ellipse.GetEllipse();
 
-    const double cosRot = rotation.Cos();
-    const double sinRot = rotation.Sin();
-
-    aPoints.Point( ELLIPSE_CENTER ).SetPosition( center );
-    aPoints.Point( ELLIPSE_MAJOR_END ).SetPosition( center + VECTOR2I( KiROUND( a * cosRot ), KiROUND( a * sinRot ) ) );
-    aPoints.Point( ELLIPSE_MINOR_END )
-            .SetPosition( center + VECTOR2I( KiROUND( -b * sinRot ), KiROUND( b * cosRot ) ) );
+    aPoints.Point( ELLIPSE_CENTER ).SetPosition( ellipse.Center );
+    aPoints.Point( ELLIPSE_MAJOR_END ).SetPosition( ellipse.GetPointAtAngle( ANGLE_0 ) );
+    aPoints.Point( ELLIPSE_MINOR_END ).SetPosition( ellipse.GetPointAtAngle( ANGLE_90 ) );
 
     if( isArc )
     {
@@ -589,10 +573,14 @@ static void editArcCenterKeepEndpoints( EDA_SHAPE& aArc, const VECTOR2I& aCenter
 /**
  * Move an end point of the arc around the circumference.
  */
-static void editArcEndpointKeepCenter( EDA_SHAPE& aArc, const VECTOR2I& aCenter, const VECTOR2I& aStart,
-                                       const VECTOR2I& aMid, const VECTOR2I& aEnd, const VECTOR2I& aCursor )
+void KI_ARC_EDIT::EditArcEndpointKeepCenter( EDA_SHAPE& aArc, const VECTOR2I& aCenter,
+                                             const VECTOR2I& aStart, const VECTOR2I& aMid,
+                                             const VECTOR2I& aEnd, const VECTOR2I& aCursor,
+                                             const EDA_IU_SCALE& aIuScale )
 {
-    int  minRadius = EDA_UNIT_UTILS::Mils2IU( pcbIUScale, 1 );
+    // 1 mil floor in the caller's units keeps the arc non-degenerate without
+    // snapping small eeschema arcs that are legitimately under 100 mils.
+    int  minRadius = EDA_UNIT_UTILS::Mils2IU( aIuScale, 1 );
     bool movingStart;
 
     VECTOR2I p1, p2, prev_p1;
@@ -684,10 +672,13 @@ static void editArcEndpointKeepCenterAndRadius( EDA_SHAPE& aArc, const VECTOR2I&
 /**
  * Move the mid point of the arc, while keeping the two endpoints.
  */
-static void editArcMidKeepCenter( EDA_SHAPE& aArc, const VECTOR2I& aCenter, const VECTOR2I& aStart,
-                                  const VECTOR2I& aMid, const VECTOR2I& aEnd, const VECTOR2I& aCursor )
+void KI_ARC_EDIT::EditArcMidKeepCenter( EDA_SHAPE& aArc, const VECTOR2I& aCenter,
+                                        const VECTOR2I& aStart, const VECTOR2I& aMid,
+                                        const VECTOR2I& aEnd, const VECTOR2I& aCursor,
+                                        const EDA_IU_SCALE& aIuScale )
 {
-    int minRadius = EDA_UNIT_UTILS::Mils2IU( pcbIUScale, 1 );
+    // See EditArcEndpointKeepCenter for why we use the caller's IU scale.
+    int minRadius = EDA_UNIT_UTILS::Mils2IU( aIuScale, 1 );
 
     // Now, update the edit point position
     // Express the point in a circle-centered coordinate system.
@@ -726,15 +717,18 @@ static void editArcMidKeepEndpoints( EDA_SHAPE& aArc, const VECTOR2I& aStart, co
     SEG       legal( m + v.Resize( JUST_OFF ), m + v.Resize( INT_MAX / 2 ) );
     VECTOR2I  mid = legal.NearestPoint( aCursor );
 
-    aArc.SetArcGeometry( aStart, mid, aEnd );
+    if( !IsStraightArc( aStart, mid, aEnd ) )
+        aArc.SetArcGeometry( aStart, mid, aEnd );
 }
 
 
 EDA_ARC_POINT_EDIT_BEHAVIOR::EDA_ARC_POINT_EDIT_BEHAVIOR( EDA_SHAPE& aArc, const ARC_EDIT_MODE& aArcEditMode,
-                                                          KIGFX::VIEW_CONTROLS& aViewContols ) :
+                                                          KIGFX::VIEW_CONTROLS& aViewContols,
+                                                          const EDA_IU_SCALE&   aIuScale ) :
         m_arc( aArc ),
         m_arcEditMode( aArcEditMode ),
-        m_viewControls( aViewContols )
+        m_viewControls( aViewContols ),
+        m_iuScale( aIuScale )
 {
     wxASSERT( m_arc.GetShape() == SHAPE_T::ARC );
 }
@@ -805,7 +799,7 @@ void EDA_ARC_POINT_EDIT_BEHAVIOR::UpdateItem( const EDIT_POINT& aEditedPoint, ED
             break;
         case ARC_EDIT_MODE::KEEP_CENTER_ENDS_ADJUST_ANGLE:
         case ARC_EDIT_MODE::KEEP_CENTER_ADJUST_ANGLE_RADIUS:
-            editArcMidKeepCenter( m_arc, center, start, mid, end, cursorPos );
+            KI_ARC_EDIT::EditArcMidKeepCenter( m_arc, center, start, mid, end, cursorPos, m_iuScale );
             break;
         }
     }
@@ -817,7 +811,7 @@ void EDA_ARC_POINT_EDIT_BEHAVIOR::UpdateItem( const EDIT_POINT& aEditedPoint, ED
         switch( m_arcEditMode )
         {
         case ARC_EDIT_MODE::KEEP_CENTER_ADJUST_ANGLE_RADIUS:
-            editArcEndpointKeepCenter( m_arc, center, start, mid, end, cursorPos );
+            KI_ARC_EDIT::EditArcEndpointKeepCenter( m_arc, center, start, mid, end, cursorPos, m_iuScale );
             break;
         case ARC_EDIT_MODE::KEEP_CENTER_ENDS_ADJUST_ANGLE:
             editArcEndpointKeepCenterAndRadius( m_arc, center, start, mid, end );
@@ -849,6 +843,144 @@ bool EDA_TABLECELL_POINT_EDIT_BEHAVIOR::UpdatePoints( EDIT_POINTS& aPoints )
     aPoints.Point( COL_WIDTH ).SetPosition( m_cell.GetEnd() - VECTOR2I( 0, m_cell.GetRectangleHeight() / 2 ) );
     aPoints.Point( ROW_HEIGHT ).SetPosition( m_cell.GetEnd() - VECTOR2I( m_cell.GetRectangleWidth() / 2, 0 ) );
     return true;
+}
+
+
+void REFERENCE_IMAGE_POINT_EDIT_BEHAVIOR::MakePoints( EDIT_POINTS& aPoints )
+{
+    for( int i = 0; i < REFIMG_MAX_POINTS; ++i )
+        aPoints.AddPoint( {} );
+
+    // Four lines to mark the corners of the bounding box.
+    aPoints.AddIndicatorLine( aPoints.Point( REFIMG_TOP_LEFT ), aPoints.Point( REFIMG_TOP_RIGHT ) );
+    aPoints.AddIndicatorLine( aPoints.Point( REFIMG_TOP_RIGHT ), aPoints.Point( REFIMG_BOT_RIGHT ) );
+    aPoints.AddIndicatorLine( aPoints.Point( REFIMG_BOT_RIGHT ), aPoints.Point( REFIMG_BOT_LEFT ) );
+    aPoints.AddIndicatorLine( aPoints.Point( REFIMG_BOT_LEFT ), aPoints.Point( REFIMG_TOP_LEFT ) );
+
+    aPoints.AddIndicatorLine( aPoints.Point( REFIMG_ORIGIN ), aPoints.Point( REFIMG_ROTATION ) );
+
+    UpdatePoints( aPoints );
+}
+
+
+bool REFERENCE_IMAGE_POINT_EDIT_BEHAVIOR::UpdatePoints( EDIT_POINTS& aPoints )
+{
+    wxCHECK( aPoints.PointsSize() == REFIMG_MAX_POINTS, false );
+
+    const VECTOR2I size = m_image.GetBoundingBox().GetSize();
+
+    const VECTOR2I topLeft = m_image.GetPosition() - size / 2;
+    const VECTOR2I botRight = m_image.GetPosition() + size / 2;
+
+    aPoints.Point( REFIMG_TOP_LEFT ).SetPosition( topLeft );
+    aPoints.Point( REFIMG_TOP_RIGHT ).SetPosition( VECTOR2I( botRight.x, topLeft.y ) );
+    aPoints.Point( REFIMG_BOT_RIGHT ).SetPosition( botRight );
+    aPoints.Point( REFIMG_BOT_LEFT ).SetPosition( VECTOR2I( topLeft.x, botRight.y ) );
+
+    const VECTOR2I origin = m_image.GetPosition() + m_image.GetTransformOriginOffset();
+    aPoints.Point( REFIMG_ORIGIN ).SetPosition( origin );
+
+    // The rotation handle extends above the image by a short distance (20%), anchored at the
+    // transform origin.
+    const EDA_ANGLE angle = m_image.GetOrientation();
+    const VECTOR2I  localOffset = GetRotated( m_image.GetTransformOriginOffset(), -angle );
+    const int       handleLength = localOffset.y + KiROUND( m_image.GetSize().y * 0.7 );
+
+    // Now we have the length of the handle, construct the vector
+    const VECTOR2I originToRot = GetRotated( VECTOR2I( 0, -handleLength ), angle );
+
+    aPoints.Point( REFIMG_ROTATION ).SetPosition( origin + originToRot );
+
+    return true;
+}
+
+
+void REFERENCE_IMAGE_POINT_EDIT_BEHAVIOR::UpdateItem( const EDIT_POINT& aEditedPoint, EDIT_POINTS& aPoints,
+                                                      COMMIT& aCommit, std::vector<EDA_ITEM*>& aUpdatedItems )
+{
+    CHECK_POINT_COUNT( aPoints, REFIMG_MAX_POINTS );
+
+    const VECTOR2I topLeft = aPoints.Point( REFIMG_TOP_LEFT ).GetPosition();
+    const VECTOR2I topRight = aPoints.Point( REFIMG_TOP_RIGHT ).GetPosition();
+    const VECTOR2I botRight = aPoints.Point( REFIMG_BOT_RIGHT ).GetPosition();
+    const VECTOR2I botLeft = aPoints.Point( REFIMG_BOT_LEFT ).GetPosition();
+    const VECTOR2I xfrmOrigin = aPoints.Point( REFIMG_ORIGIN ).GetPosition();
+
+    if( isModified( aEditedPoint, aPoints.Point( REFIMG_ORIGIN ) ) )
+    {
+        // Moving the transform origin
+        // As the other points didn't move, we can get the image extent from them
+        m_image.SetTransformOriginOffset( xfrmOrigin - ( topLeft + botRight ) / 2 );
+        return;
+    }
+
+    if( isModified( aEditedPoint, aPoints.Point( REFIMG_ROTATION ) ) )
+    {
+        // Rotating the image around the transform origin
+        const VECTOR2I origin = m_image.GetPosition() + m_image.GetTransformOriginOffset();
+        const VECTOR2I cursorVec = aEditedPoint.GetPosition() - origin;
+        const double   angle = std::atan2( -cursorVec.y, cursorVec.x );
+
+        // The angle handle is vertical, offset by 90 degrees from the horizontal.
+        const EDA_ANGLE target = EDA_ANGLE( angle, RADIANS_T ) - ANGLE_90;
+
+        // Rotate the image around the transform origin so that the handle
+        // aligns with the target angle.
+        m_image.Rotate( origin, target - m_image.GetOrientation() );
+        return;
+    }
+
+    const VECTOR2I oldOrigin = m_image.GetPosition() + m_image.GetTransformOriginOffset();
+    const VECTOR2I oldSize = m_image.GetBoundingBox().GetSize();
+
+    OPT_VECTOR2I newCorner;
+    VECTOR2I     oldCorner = m_image.GetPosition();
+
+    if( isModified( aEditedPoint, aPoints.Point( REFIMG_TOP_LEFT ) ) )
+    {
+        newCorner = topLeft;
+        oldCorner -= oldSize / 2;
+    }
+    else if( isModified( aEditedPoint, aPoints.Point( REFIMG_TOP_RIGHT ) ) )
+    {
+        newCorner = topRight;
+        oldCorner -= VECTOR2I( -oldSize.x, oldSize.y ) / 2;
+    }
+    else if( isModified( aEditedPoint, aPoints.Point( REFIMG_BOT_LEFT ) ) )
+    {
+        newCorner = botLeft;
+        oldCorner -= VECTOR2I( oldSize.x, -oldSize.y ) / 2;
+    }
+    else if( isModified( aEditedPoint, aPoints.Point( REFIMG_BOT_RIGHT ) ) )
+    {
+        newCorner = botRight;
+        oldCorner += oldSize / 2;
+    }
+
+    if( !newCorner )
+        return;
+
+    // Turn in the respective vectors from the origin
+    *newCorner -= xfrmOrigin;
+    oldCorner -= oldOrigin;
+
+    // If we tried to cross the origin, clamp it to stop it
+    if( sign( newCorner->x ) != sign( oldCorner.x ) || sign( newCorner->y ) != sign( oldCorner.y ) )
+        *newCorner = VECTOR2I( 0, 0 );
+
+    const double newLength = newCorner->EuclideanNorm();
+    const double oldLength = oldCorner.EuclideanNorm();
+
+    double ratio = oldLength > 0 ? ( newLength / oldLength ) : 1.0;
+
+    // Clamp the scaling to the minimum image size the editor allows
+    const VECTOR2I newSize = oldSize * ratio;
+    const double   newWidth = std::max( newSize.x, m_minSize );
+    const double   newHeight = std::max( newSize.y, m_minSize );
+    ratio = std::min( newWidth / oldSize.x, newHeight / oldSize.y );
+
+    // SetImageScale keeps the transform origin in place, which is what the origin handle pins.
+    m_image.SetImageScale( m_image.GetImageScale() * ratio );
 }
 
 

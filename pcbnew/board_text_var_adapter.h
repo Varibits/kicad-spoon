@@ -14,8 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef BOARD_TEXT_VAR_ADAPTER_H_
@@ -72,11 +71,13 @@ public:
 
     /**
      * Return the keys @p aItem could source as a cross-reference target. For
-     * a FOOTPRINT, these are `${REFDES:FIELD}` keys — one per named field.
+     * a FOOTPRINT, this is the single `${REFDES:*}` key.
      */
     std::vector<TEXT_VAR_REF_KEY> ExtractSourceKeys( EDA_ITEM* aItem ) const;
 
 private:
+    std::vector<TEXT_VAR_REF_KEY> collectKeys( BOARD_ITEM* aItem );
+
     void registerItem( BOARD_ITEM* aItem );
     void unregisterItem( BOARD_ITEM* aItem );
 

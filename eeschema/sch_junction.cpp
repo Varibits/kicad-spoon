@@ -15,13 +15,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <bitmaps/bitmaps_list.h>
+#include <connectivity/conn_presentation.h>
+#include <netclass.h>
 #include <sch_draw_panel.h>
 #include <trigo.h>
 #include <common.h>
@@ -79,7 +78,10 @@ void SCH_JUNCTION::Serialize( google::protobuf::Any& aContainer ) const
     junction.set_locked( IsLocked() ? types::LockedState::LS_LOCKED
                                     : types::LockedState::LS_UNLOCKED );
 
-    aContainer.PackFrom( junction );
+    kiapi::common::PackCustomProperties( junction.mutable_custom_properties(), *this );
+
+    if( !aContainer.PackFrom( junction ) )
+        wxFAIL_MSG( wxT( "Failed to pack SCH_JUNCTION" ) );
 }
 
 
@@ -102,6 +104,7 @@ bool SCH_JUNCTION::Deserialize( const google::protobuf::Any& aContainer )
         m_color = COLOR4D::UNSPECIFIED;
 
     SetLocked( junction.locked() == types::LockedState::LS_LOCKED );
+    kiapi::common::UnpackCustomProperties( junction.custom_properties(), *this );
     return true;
 }
 
@@ -348,21 +351,8 @@ void SCH_JUNCTION::GetMsgPanelInfo( EDA_DRAW_FRAME* aFrame, std::vector<MSG_PANE
 
     aList.emplace_back( _( "Size" ), aFrame->MessageTextFromValue( GetEffectiveDiameter() ) );
 
-    SCH_CONNECTION* conn = nullptr;
-
     if( !IsConnectivityDirty() && dynamic_cast<SCH_EDIT_FRAME*>( aFrame ) )
-        conn = Connection();
-
-    if( conn )
-    {
-        conn->AppendInfoToMsgPanel( aList );
-
-        if( !conn->IsBus() )
-        {
-            aList.emplace_back( _( "Resolved Netclass" ),
-                                UnescapeString( GetEffectiveNetClass()->GetHumanReadableName() ) );
-        }
-    }
+        SCH_CONNECTIVITY::AppendConnectionInfo( *this, aList );
 }
 
 
@@ -420,11 +410,11 @@ static struct SCH_JUNCTION_DESC
         propMgr.InheritsAfter( TYPE_HASH( SCH_JUNCTION ), TYPE_HASH( SCH_ITEM ) );
 
         propMgr.AddProperty( new PROPERTY<SCH_JUNCTION, int>( _HKI( "Diameter" ),
-                &SCH_JUNCTION::SetDiameter, &SCH_JUNCTION::GetDiameter,
-                PROPERTY_DISPLAY::PT_SIZE ) );
+                    &SCH_JUNCTION::SetDiameter, &SCH_JUNCTION::GetDiameter,
+                    PROPERTY_DISPLAY::PT_SIZE ) );
 
         propMgr.AddProperty( new PROPERTY<SCH_JUNCTION, COLOR4D>( _HKI( "Color" ),
-                &SCH_JUNCTION::SetColor, &SCH_JUNCTION::GetColor ) );
+                    &SCH_JUNCTION::SetColor, &SCH_JUNCTION::GetColor ) );
 
     }
 } _SCH_JUNCTION_DESC;

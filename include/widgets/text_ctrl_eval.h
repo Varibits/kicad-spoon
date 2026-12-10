@@ -16,15 +16,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
 
+#include <kicommon.h>
 #include <optional>
 #include <functional>
 #include <wx/window.h>
@@ -38,7 +35,7 @@
  * the expression, he will get the original expression to modify.
  */
 
-class TEXT_CTRL_EVAL : public wxTextCtrl
+class KICOMMON_API TEXT_CTRL_EVAL : public wxTextCtrl
 {
 public:
     TEXT_CTRL_EVAL( wxWindow* aParent, wxWindowID aId, const wxString& aValue = wxEmptyString,
@@ -63,6 +60,24 @@ public:
      */
     void SetValue( const wxString& aValue ) override;
 
+    /**
+     * Return the expression behind the displayed value, or the displayed text if there is none.
+     */
+    wxString GetFormula() const;
+
+    /**
+     * Show the result of an expression returned by GetFormula() and retain the expression so
+     * that it reappears for editing when the control gains focus.
+     *
+     * @return false if the expression cannot be evaluated, leaving the control untouched.
+     */
+    bool RestoreFormula( const wxString& aFormula );
+
+    /**
+     * Leave evaluation to a UNIT_BINDER bound to this control.
+     */
+    void DeferToBinder() { m_deferToBinder = true; }
+
 protected:
     /// Numeric expression evaluator.
     NUMERIC_EVALUATOR m_eval;
@@ -75,5 +90,6 @@ protected:
 
 private:
     std::optional<std::function<void( TEXT_CTRL_EVAL* aCtrl )>> m_customEval;
+    bool                                                        m_deferToBinder;
 };
 

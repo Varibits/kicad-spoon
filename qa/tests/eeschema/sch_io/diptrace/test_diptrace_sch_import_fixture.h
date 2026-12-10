@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef TEST_DIPTRACE_SCH_IMPORT_FIXTURE_H
@@ -198,7 +194,7 @@ struct DIPTRACE_SCH_IMPORT_FIXTURE
                 SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
 
                 if( symbol->GetRef( &sheetPath, false ) == aRefdes )
-                    maxPins = std::max( maxPins, static_cast<int>( symbol->GetPins().size() ) );
+                    maxPins = std::max( maxPins, static_cast<int>( symbol->GetPins( &sheetPath ).size() ) );
             }
         }
 
@@ -271,15 +267,15 @@ struct DIPTRACE_SCH_IMPORT_FIXTURE
                 if( symbol->GetRef( &sheetPath, false ) != aRefdes || !symbol->GetLibSymbolRef() )
                     continue;
 
-                for( SCH_PIN* pin : symbol->GetLibSymbolRef()->GetPins() )
+                for( SCH_PIN* pin : symbol->GetLibSymbolRef()->GetGraphicalPins( ALL_UNITS, ALL_BODY_STYLES ) )
                 {
                     switch( pin->GetOrientation() )
                     {
-                    case PIN_ORIENTATION::PIN_LEFT: aLeft++; break;
+                    case PIN_ORIENTATION::PIN_LEFT:  aLeft++;  break;
                     case PIN_ORIENTATION::PIN_RIGHT: aRight++; break;
-                    case PIN_ORIENTATION::PIN_UP: aUp++; break;
-                    case PIN_ORIENTATION::PIN_DOWN: aDown++; break;
-                    default: break;
+                    case PIN_ORIENTATION::PIN_UP:    aUp++;    break;
+                    case PIN_ORIENTATION::PIN_DOWN:  aDown++;  break;
+                    default:                                   break;
                     }
                 }
 

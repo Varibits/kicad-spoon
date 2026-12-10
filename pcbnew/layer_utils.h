@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
@@ -66,8 +62,26 @@ inline wxString AccumulateNames( const LSET& aLayers, const BOARD* aBoard )
 LSET GetAllFootprintLayers( const FOOTPRINT& aFootprint );
 
 /**
+ * Return the layers the footprint's items actually occupy.
+ *
+ * Unlike GetAllFootprintLayers(), a through-hole pad stored as the "*.Cu" wildcard
+ * contributes only the copper layers its padstack explicitly defines, because it adapts
+ * to whatever copper stackup it is placed on.
+ */
+LSET GetUsedFootprintLayers( const FOOTPRINT& aFootprint );
+
+/**
+ * Return the smallest even copper layer count whose stackup contains every copper layer in
+ * aLayers.
+ */
+int MinimalCopperLayerCount( const LSET& aLayers );
+
+/**
  * Compute the set of footprint-used layers that would be orphaned if the footprint's
  * allowed layer set is restricted to aCustomUserLayers (plus the tech and user masks).
+ *
+ * A through-hole pad is stored as the "*.Cu" wildcard, naming no individual copper layer,
+ * so it can never be orphaned by a copper layer being removed.
  *
  * The Rescue pseudo-layer is intentionally excluded. It is an internal fallback for
  * items referencing unknown layer names at load time and is not surfaced in any

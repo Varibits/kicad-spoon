@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "bitmap_base.h"
@@ -30,6 +26,7 @@
 #include <math/util.h>    // for KiROUND
 #include <memory>         // for make_unique, unique_ptr
 #include <plotters/plotter.h>
+#include <render_utils.h>
 #include <richio.h>
 #include <wx/bitmap.h>    // for wxBitmap
 #include <wx/mstream.h>
@@ -129,6 +126,27 @@ void BITMAP_BASE::updatePPI()
         else
             m_ppi = KiROUND( dpiX );
     }
+}
+
+
+int BITMAP_BASE::GetLegacyPPI() const
+{
+    if( !m_originalImage )
+        return m_ppi;
+
+    // Mirror the pre-fix path, which read pixels/cm via GetOptionInt() and so truncated
+    // "37.8" to 37 before the * 2.54 multiply.
+    int dpiX = m_originalImage->GetOptionInt( wxIMAGE_OPTION_RESOLUTIONX );
+
+    if( dpiX > 1 )
+    {
+        if( m_originalImage->GetOptionInt( wxIMAGE_OPTION_RESOLUTIONUNIT ) == wxIMAGE_RESOLUTION_CM )
+            return KiROUND( dpiX * 2.54 );
+        else
+            return dpiX;
+    }
+
+    return m_ppi;
 }
 
 
@@ -442,6 +460,10 @@ void BITMAP_BASE::mirrorImageInPlace( wxImage& aImage, FLIP_DIRECTION aFlipDirec
     if( w == 0 || h == 0 )
         return;
 
+    // wxImage is reference-counted, so detach the data from other users
+    // before modifying it in place.
+    aImage.UnShare();
+
     unsigned char* rgb = aImage.GetData();
     unsigned char* alpha = aImage.HasAlpha() ? aImage.GetAlpha() : nullptr;
     const int      bpp = 3;
@@ -501,6 +523,23 @@ void BITMAP_BASE::mirrorImageInPlace( wxImage& aImage, FLIP_DIRECTION aFlipDirec
 }
 
 
+void BITMAP_BASE::invertImageInPlace( wxImage& aImage )
+{
+    const int w = aImage.GetWidth();
+    const int h = aImage.GetHeight();
+
+    if( w == 0 || h == 0 )
+        return;
+
+    aImage.UnShare();
+
+    unsigned char* rgb = aImage.GetData();
+
+    for( int i = 0; i < w * h * 3; ++i )
+        rgb[i] = 255 - rgb[i];
+}
+
+
 void BITMAP_BASE::Mirror( FLIP_DIRECTION aFlipDirection )
 {
     if( m_image )
@@ -542,12 +581,83 @@ void BITMAP_BASE::Rotate( bool aRotateCCW )
 }
 
 
+void BITMAP_BASE::BeginPreviewImage( const wxImage& aImage )
+{
+    if( !m_image || !m_originalImage || !aImage.IsOk() )
+        return;
+
+    // Only the first call has the real image to save.
+    if( !m_previewSave )
+        m_previewSave = PREVIEW_SAVE{ *m_image, *m_originalImage, m_imageId, m_rotation, m_isMirroredX, m_isMirroredY };
+
+    // The renderers do not agree on which of the two they draw, so both have to change.
+    *m_image = aImage;
+    *m_originalImage = aImage;
+
+    // The caller hands over finished pixels, so a stored turn would be applied twice.
+    m_rotation = ANGLE_0;
+    m_isMirroredX = false;
+    m_isMirroredY = false;
+
+    m_bitmapDirty = true;
+
+    // The encoded data is left alone, unlike a real change to the pixels: it still holds the
+    // picture, so anything that writes the document while a preview is up, such as an autosave,
+    // saves the image and not the stand-in.  A renderer caching by id does have to be told that
+    // what it draws has changed.
+    m_imageId = KIID();
+}
+
+
+void BITMAP_BASE::EndPreviewImage()
+{
+    if( !m_previewSave )
+        return;
+
+    *m_image = m_previewSave->m_image;
+    *m_originalImage = m_previewSave->m_originalImage;
+    m_imageId = m_previewSave->m_imageId;
+    m_rotation = m_previewSave->m_rotation;
+    m_isMirroredX = m_previewSave->m_isMirroredX;
+    m_isMirroredY = m_previewSave->m_isMirroredY;
+
+    m_bitmapDirty = true;
+    m_previewSave.reset();
+}
+
+
 void BITMAP_BASE::ConvertToGreyscale()
 {
     if( m_image )
     {
         *m_image  = m_image->ConvertToGreyscale();
         *m_originalImage = m_originalImage->ConvertToGreyscale();
+        m_bitmapDirty = true;
+        m_imageData.Clear();
+        m_imageId = KIID();
+    }
+}
+
+
+void BITMAP_BASE::InvertColors()
+{
+    if( m_image )
+    {
+        invertImageInPlace( *m_image );
+        invertImageInPlace( *m_originalImage );
+        m_bitmapDirty = true;
+        m_imageData.Clear();
+        m_imageId = KIID();
+    }
+}
+
+
+void BITMAP_BASE::ConvertColourToAlpha( const wxColour& aColour )
+{
+    if( m_image )
+    {
+        ConvertColourToAlphaInPlace( *m_image, aColour );
+        ConvertColourToAlphaInPlace( *m_originalImage, aColour );
         m_bitmapDirty = true;
         m_imageData.Clear();
         m_imageId = KIID();
@@ -566,7 +676,7 @@ void BITMAP_BASE::PlotImage( PLOTTER*       aPlotter, const VECTOR2I& aPos,
     // and plot a rectangle instead of.
     aPlotter->SetColor( aDefaultColor );
     aPlotter->SetCurrentLineWidth( aDefaultPensize );
-    aPlotter->PlotImage( *m_image, aPos, GetScalingFactor() );
+    aPlotter->PlotImage( *m_image, aPos, GetScalingFactor(), 1.0 );
 }
 
 

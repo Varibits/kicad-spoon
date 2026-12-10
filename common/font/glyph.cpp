@@ -14,12 +14,13 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <vector>
 #include <font/glyph.h>
+#include <font/glyph_types.h>
 #include <trigo.h>
 
 using namespace KIFONT;
@@ -150,13 +151,13 @@ void OUTLINE_GLYPH::Triangulate( std::function<void( const VECTOR2I& aPt1,
 }
 
 
-void OUTLINE_GLYPH::CacheTriangulation( bool aSimplify, const TASK_SUBMITTER& aSubmitter )
+void OUTLINE_GLYPH::CacheTriangulation( bool aSimplify, const TASK_SUBMITTER& aSubmitter, bool aBuildIndexes )
 {
     // Only call CacheTriangulation if it has never been done before.  Otherwise we'll hash
     // the triangulation to see if it has been edited, and glyphs are invariant after creation.
 
     if( TriangulatedPolyCount() == 0 )
-        SHAPE_POLY_SET::CacheTriangulation( aSimplify );
+        SHAPE_POLY_SET::CacheTriangulation( aSimplify, {}, aBuildIndexes );
 }
 
 

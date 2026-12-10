@@ -18,11 +18,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <functional>
@@ -49,6 +45,9 @@ using namespace std::placeholders;
 #include <drawing_sheet/ds_proxy_undo_item.h>
 #include <wx/msgdlg.h>
 #include <pcb_board_outline.h>
+#include <pcb_drill_map.h>
+#include <undo_group_state.h>
+#include <embedded_files_undo_item.h>
 
 /* Functions to undo and redo edit commands.
  *  commands to undo are stored in CurrentScreen->m_UndoList
@@ -136,6 +135,7 @@ void PCB_BASE_EDIT_FRAME::saveCopyInUndoList( PICKED_ITEMS_LIST* commandToUndo,
         case UNDO_REDO::NEWITEM:
         case UNDO_REDO::DELETED:
         case UNDO_REDO::PAGESETTINGS:
+        case UNDO_REDO::EMBEDDED_FILES:
             break;
 
         default:
@@ -222,6 +222,21 @@ static bool undoListContainsShapesOrFootprints( const PICKED_ITEMS_LIST* aList )
 }
 
 
+static bool undoListContainsDrillMap( const PICKED_ITEMS_LIST* aList )
+{
+    for( unsigned ii = 0; ii < aList->GetCount(); ++ii )
+    {
+        if( EDA_ITEM* item = aList->GetPickedItem( ii ) )
+        {
+            if( item->Type() == PCB_DRILL_MAP_T )
+                return true;
+        }
+    }
+
+    return false;
+}
+
+
 void PCB_BASE_EDIT_FRAME::RestoreCopyFromUndoList( wxCommandEvent& aEvent )
 {
     if( UndoRedoBlocked() )
@@ -237,9 +252,16 @@ void PCB_BASE_EDIT_FRAME::RestoreCopyFromUndoList( wxCommandEvent& aEvent )
     PICKED_ITEMS_LIST* list = PopCommandFromUndoList();
 
     bool shapesChanged = undoListContainsShapesOrFootprints( list );
+    bool drillMapChanged = undoListContainsDrillMap( list );
 
     // Undo the command
     PutDataInPreviousState( list, shapesChanged );
+
+    if( drillMapChanged )
+    {
+        if( PCB_EDIT_FRAME* editFrame = dynamic_cast<PCB_EDIT_FRAME*>( this ) )
+            editFrame->RefreshDrillSymbols( KIGFX::LAYERS | KIGFX::GEOMETRY | KIGFX::REPAINT );
+    }
 
     // Put the old list in RedoList
     list->ReversePickersListOrder();
@@ -254,6 +276,7 @@ void PCB_BASE_EDIT_FRAME::RestoreCopyFromUndoList( wxCommandEvent& aEvent )
     {
         m_pcb->UpdateBoardOutline();
         GetCanvas()->GetView()->Update( m_pcb->BoardOutline() );
+        RefreshDrillMapOutlines( *m_pcb, GetCanvas()->GetView() );
     }
 
     GetCanvas()->Refresh();
@@ -275,9 +298,16 @@ void PCB_BASE_EDIT_FRAME::RestoreCopyFromRedoList( wxCommandEvent& aEvent )
     PICKED_ITEMS_LIST* list = PopCommandFromRedoList();
 
     bool shapesChanged = undoListContainsShapesOrFootprints( list );
+    bool drillMapChanged = undoListContainsDrillMap( list );
 
     // Redo the command
     PutDataInPreviousState( list, shapesChanged );
+
+    if( drillMapChanged )
+    {
+        if( PCB_EDIT_FRAME* editFrame = dynamic_cast<PCB_EDIT_FRAME*>( this ) )
+            editFrame->RefreshDrillSymbols( KIGFX::LAYERS | KIGFX::GEOMETRY | KIGFX::REPAINT );
+    }
 
     // Put the old list in UndoList
     list->ReversePickersListOrder();
@@ -292,6 +322,7 @@ void PCB_BASE_EDIT_FRAME::RestoreCopyFromRedoList( wxCommandEvent& aEvent )
     {
         m_pcb->UpdateBoardOutline();
         GetCanvas()->GetView()->Update( m_pcb->BoardOutline() );
+        RefreshDrillMapOutlines( *m_pcb, GetCanvas()->GetView() );
     }
 
     GetCanvas()->Refresh();
@@ -403,6 +434,8 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
                 }
             };
 
+    UNDO_GROUP_STATE groupState( *GetBoard(), *aList );
+
     // Undo in the reverse order of list creation: (this can allow stacked changes
     // like the same item can be changes and deleted in the same complex command
 
@@ -423,7 +456,8 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
         if( status != UNDO_REDO::DELETED
                 && status != UNDO_REDO::DRILLORIGIN     // origin markers never on board
                 && status != UNDO_REDO::GRIDORIGIN      // origin markers never on board
-                && status != UNDO_REDO::PAGESETTINGS )  // nor are page settings proxy items
+                && status != UNDO_REDO::PAGESETTINGS     // nor are page settings proxy items
+                && status != UNDO_REDO::EMBEDDED_FILES )
         {
             if( !GetBoard()->ResolveItem( eda_item->m_Uuid, true ) )
             {
@@ -544,6 +578,9 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
                 else
                     GetModel()->Remove( boardItem, REMOVE_MODE::BULK );
 
+                if( PCB_GROUP* group = dynamic_cast<PCB_GROUP*>( boardItem ) )
+                    group->RemoveAll();
+
                 update_item_change_state( eda_item, ITEM_CHANGE_TYPE::DELETED );
 
                 if( eda_item->Type() != PCB_NETINFO_T )
@@ -612,6 +649,10 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
 
             break;
 
+        case UNDO_REDO::EMBEDDED_FILES:
+            static_cast<EMBEDDED_FILES_UNDO_ITEM*>( eda_item )->Toggle( GetBoard() );
+            break;
+
         default:
             wxFAIL_MSG( wxString::Format( wxT( "PutDataInPreviousState() error (unknown code %X)" ),
                                           aList->GetPickedItemStatus( ii ) ) );
@@ -629,39 +670,13 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
     if( not_found )
         wxMessageBox( _( "Incomplete undo/redo operation: some items not found" ) );
 
-    // We have now swapped all the group parent and group member pointers.  But it is a
-    // risky proposition to bet on the pointers being invariant, so validate them all.
-    for( int ii = 0; ii < (int) aList->GetCount(); ++ii )
-    {
-        ITEM_PICKER& wrapper = aList->GetItemWrapper( ii );
-
-        if( wrapper.GetStatus() == UNDO_REDO::DELETED )
-            continue;
-
-        BOARD_ITEM* parentGroup = GetBoard()->ResolveItem( wrapper.GetGroupId(), true );
-        wrapper.GetItem()->SetParentGroup( dynamic_cast<PCB_GROUP*>( parentGroup ) );
-
-        if( EDA_GROUP* group = dynamic_cast<PCB_GROUP*>( wrapper.GetItem() ) )
-        {
-            // Items list may contain dodgy pointers, so don't use RemoveAll()
-            group->GetItems().clear();
-
-            for( const KIID& member : wrapper.GetGroupMembers() )
-            {
-                if( BOARD_ITEM* memberItem = GetBoard()->ResolveItem( member, true ) )
-                    group->AddItem( memberItem );
-            }
-        }
-
-        // And prepare for a redo by updating group info based on current image
-        if( EDA_ITEM* item = wrapper.GetLink() )
-            wrapper.SetLink( item );
-    }
+    groupState.Restore( *aList );
 
     if( IsType( FRAME_PCB_EDITOR ) )
     {
-        if( !dirty_rule_areas.empty() && (   GetPcbNewSettings()->m_Display.m_TrackClearance == SHOW_WITH_VIA_ALWAYS
-                                          || GetPcbNewSettings()->m_Display.m_PadClearance ) )
+        if( !dirty_rule_areas.empty()
+            && ( GetPcbNewSettings()->m_Display.m_TrackClearance == SHOW_WITH_VIA_ALWAYS
+                 || GetPcbNewSettings()->m_ViewersDisplay.m_PadClearance ) )
         {
             view->UpdateCollidingItems( dirty_rule_areas, { PCB_TRACE_T, PCB_ARC_T, PCB_VIA_T, PCB_PAD_T } );
         }
@@ -670,7 +685,7 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
         {
             // Connectivity may have changed; rebuild internal caches to remove stale items
             GetBoard()->BuildConnectivity();
-            Compile_Ratsnest( false );
+            GetBoard()->CompileRatsnest();
         }
 
         if( solder_mask_dirty )
@@ -722,7 +737,13 @@ void PCB_BASE_EDIT_FRAME::ClearUndoORRedoList( UNDO_REDO_LIST whichList, int aIt
 
     if( aItemCount < 0 )
     {
-        list.ClearCommandList();
+        for( PICKED_ITEMS_LIST* cmd : list.m_CommandsList )
+        {
+            ClearListAndDeleteItems( cmd );
+            delete cmd;
+        }
+
+        list.m_CommandsList.clear();
     }
     else
     {
@@ -762,5 +783,6 @@ void PCB_BASE_EDIT_FRAME::RollbackFromUndo()
 
     m_pcb->UpdateBoardOutline();
     GetCanvas()->GetView()->Update( m_pcb->BoardOutline() );
+    RefreshDrillMapOutlines( *m_pcb, GetCanvas()->GetView() );
     GetCanvas()->Refresh();
 }

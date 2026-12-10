@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <atomic>
@@ -39,7 +35,7 @@
 #include <drc/drc_rtree.h>
 #include <thread_pool.h>
 #include <mutex>
-#include <set>
+#include <map>
 #include <tuple>
 
 /*
@@ -48,6 +44,7 @@
     Errors generated:
     - DRCE_EDGE_CLEARANCE
     - DRCE_SILK_EDGE_CLEARANCE
+    - DRCE_COPPER_OUTSIDE_BOARD
 */
 
 enum SILK_DISPOSITION {
@@ -75,10 +72,40 @@ public:
     virtual const wxString GetName() const override { return wxT( "edge_clearance" ); }
 
 private:
+    struct WORK_UNIT
+    {
+        BOARD_ITEM*            item;
+        PCB_LAYER_ID           shapeLayer;
+        std::shared_ptr<SHAPE> shape;
+    };
+
+    // Half-open range of an item's per-layer entries in the work unit list
+    struct COPPER_ITEM_UNITS
+    {
+        BOARD_ITEM* item;
+        size_t      first;
+        size_t      last;
+    };
+
     void resolveSilkDisposition( BOARD_ITEM* aItem, const SHAPE* aItemShape, const SHAPE_POLY_SET& aBoardOutline );
 
     bool testAgainstEdge( BOARD_ITEM* item, SHAPE* itemShape, PCB_LAYER_ID shapeLayer, BOARD_ITEM* other,
                           DRC_CONSTRAINT_T aConstraintType, PCB_DRC_CODE aErrorCode );
+
+    void testCopperOutsideBoard( const std::vector<WORK_UNIT>& aWorkUnits,
+                                 const std::vector<COPPER_ITEM_UNITS>& aCopperItems );
+
+    void reportEdgeViolations();
+
+    struct EDGE_REPORT
+    {
+        BOARD_ITEM*    item;
+        BOARD_ITEM*    edge;
+        PCB_LAYER_ID   layer;
+        int            actual;
+        DRC_CONSTRAINT constraint;
+        PCB_DRC_CODE   errorCode;
+    };
 
 private:
     std::vector<PAD*> m_castellatedPads;
@@ -93,8 +120,8 @@ private:
     // copper layer. For edge clearance, EvalRules is layer-agnostic
     // (UNDEFINED_LAYER), so per-layer reports for the same (item, edge, pos)
     // are redundant. Dedup at emission time.
-    std::set<std::tuple<KIID, KIID, VECTOR2I>> m_emittedEdgeReports;
-    std::mutex                                 m_emittedMutex;
+    std::map<std::tuple<KIID, KIID, VECTOR2I>, EDGE_REPORT> m_edgeReports;
+    std::mutex                                              m_edgeReportsMutex;
 };
 
 
@@ -146,13 +173,11 @@ void DRC_TEST_PROVIDER_EDGE_CLEARANCE::resolveSilkDisposition( BOARD_ITEM* aItem
                 nearestEdgePt = otherEdgePt;
         }
 
+        // At a corner both edges hit, and the tree returns them in pointer order
         for( BOARD_ITEM* edge : m_edgesTree.GetObjectsAt( nearestEdgePt, Edge_Cuts, m_epsilon ) )
         {
-            if( edge->HitTest( nearestEdgePt, m_epsilon ) )
-            {
+            if( edge->HitTest( nearestEdgePt, m_epsilon ) && ( !nearestEdge || CompareByUuid()( edge, nearestEdge ) ) )
                 nearestEdge = edge;
-                break;
-            }
         }
 
         if( !nearestEdge )
@@ -198,12 +223,7 @@ bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::testAgainstEdge( BOARD_ITEM* item, SHAPE*
                                                         BOARD_ITEM* edge, DRC_CONSTRAINT_T aConstraintType,
                                                         PCB_DRC_CODE aErrorCode )
 {
-    std::shared_ptr<SHAPE> shape;
-
-    if( edge->Type() == PCB_PAD_T )
-        shape = edge->GetEffectiveHoleShape();
-    else
-        shape = edge->GetEffectiveShape( Edge_Cuts );
+    std::shared_ptr<SHAPE> shape = edge->GetEffectiveShape( Edge_Cuts );
 
     auto     constraint = m_drcEngine->EvalRules( aConstraintType, edge, item, UNDEFINED_LAYER );
     int      minClearance = constraint.GetValue().Min();
@@ -225,32 +245,15 @@ bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::testAgainstEdge( BOARD_ITEM* item, SHAPE*
             }
 
             {
-                std::lock_guard<std::mutex> lock( m_emittedMutex );
+                std::lock_guard<std::mutex> lock( m_edgeReportsMutex );
 
-                if( !m_emittedEdgeReports.insert( { item->m_Uuid, edge->m_Uuid, pos } ).second )
-                {
-                    // Same (item, edge, pos) already reported from another work unit.
-                    if( item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T )
-                        return m_drcEngine->GetReportAllTrackErrors();
-                    else
-                        return false;
-                }
+                EDGE_REPORT report = { item, edge, shapeLayer, actual, constraint, aErrorCode };
+                auto [it, inserted] = m_edgeReports.try_emplace( { item->m_Uuid, edge->m_Uuid, pos }, report );
+
+                // Work units of one item race here, so keep the lowest layer rather than the first to arrive
+                if( !inserted && std::tie( shapeLayer, actual ) < std::tie( it->second.layer, it->second.actual ) )
+                    it->second = report;
             }
-
-            std::shared_ptr<DRC_ITEM> drcItem = DRC_ITEM::Create( aErrorCode );
-
-            // Only report clearance info if there is any; otherwise it's just a straight collision
-            if( minClearance > 0 )
-            {
-                drcItem->SetErrorDetail( formatMsg( _( "(%s clearance %s; actual %s)" ),
-                                                    constraint.GetName(),
-                                                    minClearance,
-                                                    actual ) );
-            }
-
-            drcItem->SetItems( edge->m_Uuid, item->m_Uuid );
-            drcItem->SetViolatingRule( constraint.GetParentRule() );
-            reportTwoItemGeometry( drcItem, pos, edge, item, shapeLayer, actual );
 
             if( aErrorCode == DRCE_SILK_EDGE_CLEARANCE )
             {
@@ -269,9 +272,84 @@ bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::testAgainstEdge( BOARD_ITEM* item, SHAPE*
 }
 
 
+void DRC_TEST_PROVIDER_EDGE_CLEARANCE::reportEdgeViolations()
+{
+    for( auto& [key, report] : m_edgeReports )
+    {
+        const VECTOR2I&           pos = std::get<2>( key );
+        int                       minClearance = report.constraint.GetValue().Min();
+        std::shared_ptr<DRC_ITEM> drcItem = DRC_ITEM::Create( report.errorCode );
+
+        // Only report clearance info if there is any; otherwise it's just a straight collision
+        if( minClearance > 0 )
+        {
+            drcItem->SetErrorDetail( formatMsg( _( "(%s clearance %s; actual %s)" ),
+                                                report.constraint.GetName(),
+                                                minClearance,
+                                                report.actual ) );
+        }
+
+        drcItem->SetItems( report.edge->m_Uuid, report.item->m_Uuid );
+        drcItem->SetViolatingRule( report.constraint.GetParentRule() );
+        reportTwoItemGeometry( drcItem, pos, report.edge, report.item, report.layer, report.actual );
+    }
+
+    m_edgeReports.clear();
+}
+
+
+void DRC_TEST_PROVIDER_EDGE_CLEARANCE::testCopperOutsideBoard( const std::vector<WORK_UNIT>& aWorkUnits,
+                                                               const std::vector<COPPER_ITEM_UNITS>& aCopperItems )
+{
+    // Rebuilt rather than read from BoardOutline(), which keeps partial contours of a malformed outline
+    SHAPE_POLY_SET outline;
+
+    if( !m_board->GetBoardPolygonOutlines( outline, false ) || outline.OutlineCount() == 0 )
+        return;
+
+    outline.Fracture();
+    outline.BuildBBoxCaches();
+
+    // Collide() triangulates lazily, which would stall every worker behind the first one
+    outline.CacheTriangulation( false, {}, true );
+
+    auto testItem =
+            [&]( const int idx ) -> size_t
+            {
+                if( m_drcEngine->IsCancelled() || m_drcEngine->IsErrorLimitExceeded( DRCE_COPPER_OUTSIDE_BOARD ) )
+                    return 0;
+
+                const COPPER_ITEM_UNITS& copperItem = aCopperItems[idx];
+
+                for( size_t ii = copperItem.first; ii < copperItem.last; ++ii )
+                {
+                    if( outline.Collide( aWorkUnits[ii].shape.get() ) )
+                        return 0;
+                }
+
+                BOARD_ITEM*  item = copperItem.item;
+                PCB_LAYER_ID layer = aWorkUnits[copperItem.first].shapeLayer;
+
+                if( layer == UNDEFINED_LAYER )
+                    layer = item->GetLayer();
+
+                std::shared_ptr<DRC_ITEM> drcItem = DRC_ITEM::Create( DRCE_COPPER_OUTSIDE_BOARD );
+                drcItem->SetItems( item );
+                reportViolation( drcItem, item->GetPosition(), layer );
+                return 1;
+            };
+
+    thread_pool& tp = GetKiCadThreadPool();
+    auto         futures = tp.submit_loop( 0, aCopperItems.size(), testItem );
+
+    futures.wait();
+}
+
+
 bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::Run()
 {
-    if( !m_drcEngine->IsErrorLimitExceeded( DRCE_EDGE_CLEARANCE ) )
+    if( !m_drcEngine->IsErrorLimitExceeded( DRCE_EDGE_CLEARANCE )
+        || !m_drcEngine->IsErrorLimitExceeded( DRCE_COPPER_OUTSIDE_BOARD ) )
     {
         if( !reportPhase( _( "Checking copper to board edge clearances..." ) ) )
             return false;    // DRC cancelled
@@ -292,7 +370,7 @@ bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::Run()
     m_epsilon = m_board->GetDesignSettings().GetDRCEpsilon();
     m_edgesTree.clear();
     m_silkDisposition.clear();
-    m_emittedEdgeReports.clear();
+    m_edgeReports.clear();
 
     DRC_CONSTRAINT worstClearanceConstraint;
 
@@ -300,7 +378,7 @@ bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::Run()
         m_largestEdgeClearance = worstClearanceConstraint.GetValue().Min();
 
     /*
-     * Build an RTree of the various edges (including NPTH holes) and margins found on the board.
+     * Build an RTree of the various edges and margins found on the board.
      */
     std::vector<std::unique_ptr<PCB_SHAPE>> edges;
 
@@ -364,12 +442,14 @@ bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::Run()
                         edges.back()->SetStroke( stroke );
                     }
                 }
-                else if( shape->GetShape() == SHAPE_T::POLY && !shape->IsSolidFill() )
+                else if( shape->GetShape() == SHAPE_T::POLY
+                            && !shape->IsSolidFill()
+                            && !shape->GetPolyShape().IsEmpty() )
                 {
                     // A single polygon for the board would defeat the RTree, so convert to edges.
                     SHAPE_LINE_CHAIN poly = shape->GetPolyShape().Outline( 0 );
 
-                    for( size_t ii = 0; ii < poly.GetSegmentCount(); ++ii )
+                    for( int ii = 0; ii < (int) poly.GetSegmentCount(); ++ii )
                     {
                         SEG seg = poly.CSegment( ii );
                         edges.emplace_back( static_cast<PCB_SHAPE*>( shape->Clone() ) );
@@ -393,7 +473,7 @@ bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::Run()
         for( PCB_LAYER_ID layer : { Edge_Cuts, Margin } )
         {
             if( edge->IsOnLayer( layer ) )
-                m_edgesTree.Insert( edge.get(), layer, m_largestEdgeClearance );
+                m_edgesTree.Insert( edge.get(), layer, EDGE_CLEARANCE_CONSTRAINT, m_largestEdgeClearance );
         }
     }
 
@@ -401,14 +481,6 @@ bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::Run()
     {
         for( PAD* pad : footprint->Pads() )
         {
-            if( pad->GetAttribute() == PAD_ATTRIB::NPTH && pad->HasHole() )
-            {
-                // edge-clearances are for milling tolerances (drilling tolerances are handled
-                // by hole-clearances)
-                if( pad->GetDrillSizeX() != pad->GetDrillSizeY() )
-                    m_edgesTree.Insert( pad, Edge_Cuts, m_largestEdgeClearance );
-            }
-
             if( pad->GetProperty() == PAD_PROP::CASTELLATED )
                 m_castellatedPads.push_back( pad );
         }
@@ -422,19 +494,18 @@ bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::Run()
      * zones with many layers become many separate work units rather than one heavy item.
      * Pre-fetching shapes avoids per-zone mutex contention during parallel testing.
      */
-    struct WORK_UNIT
-    {
-        BOARD_ITEM*            item;
-        PCB_LAYER_ID           shapeLayer;
-        std::shared_ptr<SHAPE> shape;
-    };
-
-    std::vector<WORK_UNIT> workUnits;
+    std::vector<WORK_UNIT>         workUnits;
+    std::vector<COPPER_ITEM_UNITS> copperItems;
 
     forEachGeometryItem( s_allBasicItems, LSET::AllLayersMask(),
             [&]( BOARD_ITEM *item ) -> bool
             {
                 if( isInvisibleText( item ) )
+                    return true;
+
+                // processWorkUnit() tests only copper and silkscreen items; don't build shapes for
+                // the rest
+                if( !item->IsOnCopperLayer() && !item->IsOnLayer( F_SilkS ) && !item->IsOnLayer( B_SilkS ) )
                     return true;
 
                 if( item->Type() == PCB_ZONE_T )
@@ -477,11 +548,17 @@ bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::Run()
                     layersToTest = { UNDEFINED_LAYER };
                 }
 
+                size_t firstUnit = workUnits.size();
+
                 for( PCB_LAYER_ID layer : layersToTest )
                 {
                     workUnits.push_back(
                             { item, layer, item->GetEffectiveShape( layer ) } );
                 }
+
+                // Zone fills are already clipped to the board outline
+                if( item->Type() != PCB_ZONE_T && item->IsOnCopperLayer() )
+                    copperItems.push_back( { item, firstUnit, workUnits.size() } );
 
                 return true;
             } );
@@ -586,6 +663,11 @@ bool DRC_TEST_PROVIDER_EDGE_CLEARANCE::Run()
 
         futures.wait_for( std::chrono::milliseconds( 250 ) );
     }
+
+    reportEdgeViolations();
+
+    if( !m_drcEngine->IsCancelled() && !m_drcEngine->IsErrorLimitExceeded( DRCE_COPPER_OUTSIDE_BOARD ) )
+        testCopperOutsideBoard( workUnits, copperItems );
 
     return !m_drcEngine->IsCancelled();
 }

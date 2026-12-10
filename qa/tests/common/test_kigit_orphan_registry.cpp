@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
@@ -54,7 +50,7 @@ BOOST_AUTO_TEST_CASE( JoinAllCompletesFastWork )
 
     BOOST_CHECK_EQUAL( stuck, 0u );
     BOOST_CHECK_EQUAL( counter.load(), 4 );
-    BOOST_CHECK_EQUAL( registry.TrackedCount(), 0u );
+    BOOST_CHECK_EQUAL( registry.JoinAll( std::chrono::milliseconds( 0 ) ), 0u );
 }
 
 
@@ -93,9 +89,8 @@ BOOST_AUTO_TEST_CASE( JoinAllTimesOutOnStuckWork )
     BOOST_CHECK_EQUAL( stuck, 1u );
     BOOST_CHECK( elapsed < std::chrono::seconds( 2 ) );
 
-    // After JoinAll the registry is empty even though the thread kept
-    // running.  Release the worker now so it can exit cleanly; it was
-    // detached when JoinAll gave up on it.
+    // The detached worker no longer participates in joins.
+    BOOST_CHECK_EQUAL( registry.JoinAll( std::chrono::milliseconds( 0 ) ), 0u );
 
     {
         std::lock_guard<std::mutex> lock( releaseMutex );
@@ -113,7 +108,6 @@ BOOST_AUTO_TEST_CASE( JoinAllTimesOutOnStuckWork )
         std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
 
     BOOST_CHECK( workerFinished.load() );
-    BOOST_CHECK_EQUAL( registry.TrackedCount(), 0u );
 }
 
 

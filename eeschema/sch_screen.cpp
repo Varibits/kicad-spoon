@@ -17,13 +17,11 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <atomic>
+#include <map>
 #include <stack>
 #include <vector>
 #include <wx/filefn.h>
@@ -52,6 +50,7 @@
 #include <sch_junction.h>
 #include <sch_line.h>
 #include <sch_marker.h>
+#include <sch_rule_area.h>
 #include <sch_sheet.h>
 #include <sch_sheet_pin.h>
 #include <sch_text.h>
@@ -80,8 +79,17 @@
 static const wxChar DanglingProfileMask[] = wxT( "DANGLING_PROFILE" );
 
 
+static uint64_t nextConnectivityId()
+{
+    static std::atomic<uint64_t> lastId{ 0 };
+    return ++lastId;
+}
+
+
 SCH_SCREEN::SCH_SCREEN( EDA_ITEM* aParent ) :
     BASE_SCREEN( aParent, SCH_SCREEN_T ),
+    m_connectivityId( nextConnectivityId() ),
+    m_connectivitySource( std::make_shared<CONNECTIVITY_SOURCE>( CONNECTIVITY_SOURCE{ this } ) ),
     m_fileFormatVersionAtLoad( 0 ),
     m_paper( PAGE_SIZE_TYPE::A4 ),
     m_isReadOnly( false ),
@@ -101,6 +109,7 @@ SCH_SCREEN::SCH_SCREEN( EDA_ITEM* aParent ) :
 
 SCH_SCREEN::~SCH_SCREEN()
 {
+    m_connectivitySource->screen = nullptr;
     clearLibSymbols();
     FreeDrawList();
 }
@@ -263,11 +272,24 @@ void SCH_SCREEN::Append( SCH_ITEM* aItem, bool aUpdateLibSymbol )
                             m_libSymbols[newName] = newLibSymbol;
                         }
                     }
+                    else
+                    {
+                        // LIB_SYMBOL::Compare ignores embedded files, so an embedded-file-only
+                        // edit leaves the cached symbol equal but stale.  Refresh the cache from
+                        // the instance so the change survives serialization.
+                        *foundSymbol->GetEmbeddedFiles() = *symbol->GetLibSymbolRef()->GetEmbeddedFiles();
+                    }
                 }
             }
         }
 
         m_rtree.insert( aItem );
+
+        if( IsConnectivitySource( aItem ) )
+            BumpConnectivityRevision( aItem->Type() );
+        else
+            m_connectivityItems.reset();
+
         --m_modification_sync;
     }
 }
@@ -296,6 +318,7 @@ void SCH_SCREEN::Clear( bool aFree )
     else
     {
         m_rtree.clear();
+        BumpConnectivityRevision();
     }
 
     // Clear the project settings
@@ -307,6 +330,8 @@ void SCH_SCREEN::Clear( bool aFree )
 
 void SCH_SCREEN::FreeDrawList()
 {
+    BumpConnectivityRevision();
+
     // We don't know which order we will encounter dependent items (e.g. pins or fields), so
     // we store the items to be deleted until we've fully cleared the tree before deleting
     std::vector<SCH_ITEM*> delete_list;
@@ -331,41 +356,58 @@ void SCH_SCREEN::Update( SCH_ITEM* aItem, bool aUpdateLibSymbol )
 }
 
 
+void SCH_SCREEN::UpdateDisplayBounds( SCH_ITEM* aItem )
+{
+    if( m_rtree.remove( aItem ) )
+        m_rtree.insert( aItem );
+}
+
+
 bool SCH_SCREEN::Remove( SCH_ITEM* aItem, bool aUpdateLibSymbol )
 {
     bool retv = m_rtree.remove( aItem );
+
+    if( retv && IsConnectivitySource( aItem ) )
+        BumpConnectivityRevision( aItem->Type() );
+    else if( retv )
+        m_connectivityItems.reset();
 
     // Check if the library symbol for the removed schematic symbol is still required.
     if( retv && aItem->Type() == SCH_SYMBOL_T && aUpdateLibSymbol )
     {
         SCH_SYMBOL* removedSymbol = static_cast<SCH_SYMBOL*>( aItem );
 
-        bool removeUnusedLibSymbol = true;
-
-        for( SCH_ITEM* item : Items().OfType( SCH_SYMBOL_T ) )
-        {
-            SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
-
-            if( removedSymbol->GetSchSymbolLibraryName() == symbol->GetSchSymbolLibraryName() )
-            {
-                removeUnusedLibSymbol = false;
-                break;
-            }
-        }
-
-        if( removeUnusedLibSymbol )
-        {
-            auto it = m_libSymbols.find( removedSymbol->GetSchSymbolLibraryName() );
-
-            if( it != m_libSymbols.end() )
-            {
-                delete it->second;
-                m_libSymbols.erase( it );
-            }
-        }
+        PruneUnusedLibSymbol( removedSymbol->GetSchSymbolLibraryName() );
     }
 
     return retv;
+}
+
+
+bool SCH_SCREEN::PruneUnusedLibSymbol( const wxString& aName )
+{
+    for( SCH_ITEM* item : Items().OfType( SCH_SYMBOL_T ) )
+    {
+        SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
+
+        if( symbol->GetSchSymbolLibraryName() == aName )
+            return false;
+
+        for( const LIB_ID& alternate : symbol->GetVariantSymbolOverrides() )
+        {
+            if( alternate.Format().wx_str() == aName )
+                return false;
+        }
+    }
+
+    if( auto it = m_libSymbols.find( aName ); it != m_libSymbols.end() )
+    {
+        delete it->second;
+        m_libSymbols.erase( it );
+        return true;
+    }
+
+    return false;
 }
 
 
@@ -531,7 +573,7 @@ bool SCH_SCREEN::IsExplicitJunction( const VECTOR2I& aPosition ) const
     const JUNCTION_HELPERS::POINT_INFO info =
             JUNCTION_HELPERS::AnalyzePoint( Items(), aPosition, false );
 
-    return info.isJunction && ( !info.hasBusEntry || info.hasBusEntryToMultipleWires );
+    return info.AllowsExplicitJunction();
 }
 
 
@@ -540,8 +582,7 @@ bool SCH_SCREEN::IsExplicitJunctionNeeded( const VECTOR2I& aPosition ) const
     const JUNCTION_HELPERS::POINT_INFO info =
             JUNCTION_HELPERS::AnalyzePoint( Items(), aPosition, false );
 
-    return info.isJunction && ( !info.hasBusEntry || info.hasBusEntryToMultipleWires )
-           && !info.hasExplicitJunctionDot;
+    return info.AllowsExplicitJunction() && !info.hasExplicitJunctionDot;
 }
 
 
@@ -550,7 +591,7 @@ bool SCH_SCREEN::IsExplicitJunctionAllowed( const VECTOR2I& aPosition ) const
     const JUNCTION_HELPERS::POINT_INFO info =
             JUNCTION_HELPERS::AnalyzePoint( Items(), aPosition, true );
 
-    return info.isJunction && (!info.hasBusEntry || info.hasBusEntryToMultipleWires );
+    return info.AllowsExplicitJunction();
 }
 
 
@@ -708,16 +749,21 @@ bool SCH_SCREEN::IsTerminalPoint( const VECTOR2I& aPosition, int aLayer ) const
 }
 
 
-void SCH_SCREEN::UpdateSymbolLinks( REPORTER* aReporter )
+void SCH_SCREEN::UpdateSymbolLinks( REPORTER* aReporter, LEGACY_SYMBOL_LIBS* aLegacyLibs,
+                                   SYMBOL_LIBRARY_ADAPTER* aLibraries )
 {
     wxCHECK_RET( Schematic(), "Cannot call SCH_SCREEN::UpdateSymbolLinks with no SCHEMATIC" );
 
     wxString msg;
     std::vector<SCH_SYMBOL*> symbols;
-    SYMBOL_LIBRARY_ADAPTER* libs = PROJECT_SCH::SymbolLibAdapter( &Schematic()->Project() );
+    SYMBOL_LIBRARY_ADAPTER* libs = aLibraries ? aLibraries
+                                            : PROJECT_SCH::SymbolLibAdapter( &Schematic()->Project() );
 
-    // This will be a nullptr if an s-expression schematic is loaded.
-    LEGACY_SYMBOL_LIBS* legacyLibs = PROJECT_SCH::LegacySchLibs( &Schematic()->Project() );
+    // Headless GUI callers can share an adapter with the editor's preload worker.
+    if( aLegacyLibs )
+        libs->AbortAsyncLoad();
+
+    LEGACY_SYMBOL_LIBS* legacyLibs = aLegacyLibs ? aLegacyLibs : PROJECT_SCH::LegacySchLibs( &Schematic()->Project() );
 
     for( SCH_ITEM* item : Items().OfType( SCH_SYMBOL_T ) )
         symbols.push_back( static_cast<SCH_SYMBOL*>( item ) );
@@ -752,7 +798,7 @@ void SCH_SCREEN::UpdateSymbolLinks( REPORTER* aReporter )
             continue;
         }
 
-        if( !symbol->GetLibId().IsValid() )
+        if( !symbol->GetLibId().IsValid() && !( aLegacyLibs && symbol->GetLibId().IsLegacy() ) )
         {
             if( aReporter )
             {
@@ -872,6 +918,8 @@ void SCH_SCREEN::UpdateSymbolLinks( REPORTER* aReporter )
 
 void SCH_SCREEN::UpdateLocalLibSymbolLinks()
 {
+    BumpConnectivityRevision();
+
     std::vector<SCH_SYMBOL*> symbols;
 
     for( SCH_ITEM* item : Items().OfType( SCH_SYMBOL_T ) )
@@ -894,10 +942,74 @@ void SCH_SCREEN::UpdateLocalLibSymbolLinks()
 }
 
 
-void SCH_SCREEN::SetConnectivityDirty()
+void SCH_SCREEN::BumpConnectivityRevision( KICAD_T aChangedType )
 {
-    for( SCH_ITEM* item : Items() )
-        item->SetConnectivityDirty( true );
+    ++m_connectivityRevision;
+
+    if( aChangedType != SCH_LINE_T )
+        ++m_connectivitySymbolRevision;
+
+    // Packages spanning sheets are found from the symbols on every screen
+    if( aChangedType == SCH_SYMBOL_T || aChangedType == TYPE_NOT_INIT )
+        SCH_SYMBOL::BumpRefGeneration();
+
+    m_connectivityItems.reset();
+}
+
+
+bool SCH_SCREEN::IsConnectivitySource( const SCH_ITEM* aItem )
+{
+    switch( aItem->Type() )
+    {
+    case SCH_MARKER_T:
+    case SCH_BITMAP_T:
+    case SCH_SHAPE_T:
+    case SCH_GROUP_T:
+        return false;
+
+    case SCH_LINE_T:
+        return aItem->IsConnectable();
+
+    default:
+        return true;
+    }
+}
+
+
+SCH_ITEM* SCH_SCREEN::GetConnectivityItem( const KIID& aId ) const
+{
+    if( !m_connectivityItems )
+    {
+        auto& index = m_connectivityItems.emplace();
+
+        const auto add =
+                [&]( SCH_ITEM* aItem )
+                {
+                    auto [it, inserted] = index.emplace( aItem->m_Uuid, aItem );
+
+                    if( !inserted && it->second != aItem )
+                        it->second = nullptr;
+                };
+
+        for( SCH_ITEM* item : Items() )
+        {
+            add( item );
+
+            if( item->Type() == SCH_SYMBOL_T || item->Type() == SCH_SHEET_T )
+            {
+                item->RunOnChildren(
+                        [&]( SCH_ITEM* aChild )
+                        {
+                            if( aChild->IsConnectable() )
+                                add( aChild );
+                        },
+                        RECURSE_MODE::NO_RECURSE );
+            }
+        }
+    }
+
+    const auto it = m_connectivityItems->find( aId );
+    return it == m_connectivityItems->end() ? nullptr : it->second;
 }
 
 
@@ -970,17 +1082,15 @@ void SCH_SCREEN::Plot( PLOTTER* aPlotter, const SCH_PLOT_OPTS& aPlotOpts, const 
     auto* renderSettings = static_cast<SCH_RENDER_SETTINGS*>( aPlotter->RenderSettings() );
     constexpr bool background = true;
 
-    // Bitmaps are drawn first to ensure they are in the background
-    // This is particularly important for the wxPostscriptDC (used in *nix printers) as
-    // the bitmap PS command clears the screen
-    for( SCH_ITEM* item : bitmaps )
+    // Plot the background items
+    for( SCH_ITEM* item : other )
     {
         aPlotter->SetCurrentLineWidth( item->GetEffectivePenWidth( renderSettings ) );
         item->Plot( aPlotter, background, aPlotOpts, 0, 0, { 0, 0 }, false );
     }
 
-    // Plot the background items
-    for( SCH_ITEM* item : other )
+    // Images sit above every background fill, the same as on screen
+    for( SCH_ITEM* item : bitmaps )
     {
         aPlotter->SetCurrentLineWidth( item->GetEffectivePenWidth( renderSettings ) );
         item->Plot( aPlotter, background, aPlotOpts, 0, 0, { 0, 0 }, false );
@@ -1009,6 +1119,12 @@ void SCH_SCREEN::Plot( PLOTTER* aPlotter, const SCH_PLOT_OPTS& aPlotOpts, const 
                 double arcRadius = defaultLineWidth * hopOverScale;
                 std::vector<VECTOR3I> curr_wire_shape = aLine->BuildWireWithHopShape( this, arcRadius );
 
+                // The hop pieces are standalone copies/shapes without the connection map, so
+                // resolve the net-class width, color and style from the original wire and reuse them.
+                int        penWidth = aLine->GetPenWidth();
+                COLOR4D    lineColor = aLine->GetLineColor();
+                LINE_STYLE lineStyle = aLine->GetEffectiveLineStyle();
+
                 for( size_t ii = 1; ii < curr_wire_shape.size(); ii++ )
                 {
                     VECTOR2I start( curr_wire_shape[ii-1].x, curr_wire_shape[ii-1].y );
@@ -1021,6 +1137,9 @@ void SCH_SCREEN::Plot( PLOTTER* aPlotter, const SCH_PLOT_OPTS& aPlotOpts, const 
                         SCH_LINE curr_line( *aLine );
                         curr_line.SetStartPoint( start );
                         curr_line.SetEndPoint( end );
+                        curr_line.SetLineWidth( penWidth );
+                        curr_line.SetLineColor( lineColor );
+                        curr_line.SetLineStyle( lineStyle );
                         curr_line.Plot( aPlotter, !background, aPlotOpts, 0, 0, { 0, 0 }, false );
                     }
                     else   // This is the start point of a arc. there are always 3 points in list for an arc
@@ -1035,6 +1154,7 @@ void SCH_SCREEN::Plot( PLOTTER* aPlotter, const SCH_PLOT_OPTS& aPlotOpts, const 
                         arc.SetArcGeometry( start, arc_middle, arc_end );
                         // Hop are a small arc, so use a solid line style gives best results
                         arc.SetLineStyle( LINE_STYLE::SOLID );
+                        arc.SetLineColor( lineColor );
                         arc.Plot( aPlotter, !background, aPlotOpts, 0, 0, { 0, 0 }, false );
                     }
                 }
@@ -1061,8 +1181,9 @@ void SCH_SCREEN::Plot( PLOTTER* aPlotter, const SCH_PLOT_OPTS& aPlotOpts, const 
             field.ClearRenderCache();
             field.Plot( aPlotter, false, aPlotOpts, sym->GetUnit(), sym->GetBodyStyle(), { 0, 0 }, dnp );
 
-            if( sym->IsSymbolLikePowerLocalLabel() && field.GetId() == FIELD_T::VALUE
-                && ( field.IsVisible() || field.IsForceVisible() ) )
+            if( sym->IsSymbolLikePowerLocalLabel()
+                    && field.GetId() == FIELD_T::VALUE
+                    && ( field.IsVisible() || field.IsForceVisible() ) )
             {
                 sym->PlotLocalPowerIconShape( aPlotter );
             }
@@ -1070,7 +1191,7 @@ void SCH_SCREEN::Plot( PLOTTER* aPlotter, const SCH_PLOT_OPTS& aPlotOpts, const 
 
         sym->PlotPins( aPlotter, dnp );
 
-        if( dnp )
+        if( dnp && Schematic()->Settings().m_ShowDNPMarkers )
             sym->PlotDNP( aPlotter );
     }
 
@@ -1447,19 +1568,61 @@ SCH_LABEL_BASE* SCH_SCREEN::GetLabel( const VECTOR2I& aPosition, int aAccuracy )
 
 void SCH_SCREEN::AddLibSymbol( LIB_SYMBOL* aLibSymbol )
 {
+    std::unique_ptr<LIB_SYMBOL> symbol( aLibSymbol );
+    wxCHECK( symbol, /* void */ );
+
+    wxString key = symbol->GetLibId().Format().wx_str();
+    AddLibSymbol( key, std::move( symbol ) );
+}
+
+
+void SCH_SCREEN::AddLibSymbol( const wxString& aKey, std::unique_ptr<LIB_SYMBOL> aLibSymbol )
+{
     wxCHECK( aLibSymbol, /* void */ );
 
-    wxString libSymbolName = aLibSymbol->GetLibId().Format().wx_str();
+    auto        insertion = m_libSymbols.try_emplace( aKey, nullptr );
+    auto        it = insertion.first;
+    LIB_SYMBOL* previous = std::exchange( it->second, aLibSymbol.release() );
 
-    auto it = m_libSymbols.find( libSymbolName );
+    delete previous;
+}
 
-    if( it != m_libSymbols.end() )
+
+void SCH_SCREEN::IncludeVariantSymbols( const SCH_SYMBOL& aSymbol, bool aRefresh )
+{
+    for( const LIB_ID& alternate : aSymbol.GetVariantSymbolOverrides() )
     {
-        delete it->second;
-        m_libSymbols.erase( it );
-    }
+        // Overriding to the symbol's own link changes nothing
+        if( alternate == aSymbol.GetLibId() )
+            continue;
 
-    m_libSymbols[libSymbolName] = aLibSymbol;
+        wxString key = alternate.Format().wx_str();
+
+        if( m_libSymbols.contains( key ) )
+        {
+            if( !aRefresh )
+                continue;
+
+            // A base symbol sharing the key keeps its own copy
+            bool usedAsBase = false;
+
+            for( SCH_ITEM* item : Items().OfType( SCH_SYMBOL_T ) )
+                usedAsBase |= static_cast<SCH_SYMBOL*>( item )->GetSchSymbolLibraryName() == key;
+
+            if( usedAsBase )
+                continue;
+        }
+
+        if( std::unique_ptr<LIB_SYMBOL> libSymbol = aSymbol.LoadAlternateFromLibrary( alternate ) )
+        {
+            libSymbol->SetParent();
+            AddLibSymbol( key, std::move( libSymbol ) );
+
+            // Other instances may hold the replaced definition in their resolved cache
+            for( SCH_ITEM* item : Items().OfType( SCH_SYMBOL_T ) )
+                item->ClearCaches();
+        }
+    }
 }
 
 
@@ -1740,6 +1903,19 @@ bool SCH_SCREEN::HasInstanceDataFromOtherProjects() const
         }
     }
 
+    for( const SCH_ITEM* item : Items().OfType( SCH_SHEET_T ) )
+    {
+        const SCH_SHEET* sheet = static_cast<const SCH_SHEET*>( item );
+
+        const std::vector<SCH_SHEET_INSTANCE> sheetInstances = sheet->GetInstances();
+
+        for( const SCH_SHEET_INSTANCE& instance : sheetInstances )
+        {
+            if( !hierarchy.HasPath( instance.m_Path ) )
+                return true;
+        }
+    }
+
     return false;
 }
 
@@ -1877,6 +2053,17 @@ std::set<wxString> SCH_SCREEN::GetVariantNames() const
         }
     }
 
+    for( const SCH_ITEM* item : Items().OfType( SCH_RULE_AREA_T ) )
+    {
+        const SCH_RULE_AREA* ruleArea = static_cast<const SCH_RULE_AREA*>( item );
+
+        for( const SCH_RULE_AREA_INSTANCE& instance : ruleArea->GetInstances() )
+        {
+            for( const auto& [name, variant] : instance.m_Variants )
+                variantNames.emplace( name );
+        }
+    }
+
     return variantNames;
 }
 
@@ -1922,6 +2109,19 @@ void SCH_SCREEN::DeleteVariant( const wxString& aVariantName, SCH_COMMIT* aCommi
 
                 sheet->DeleteVariant( instance.m_Path, aVariantName );
             }
+        }
+    }
+
+    for( SCH_ITEM* item : Items().OfType( SCH_RULE_AREA_T ) )
+    {
+        SCH_RULE_AREA* ruleArea = static_cast<SCH_RULE_AREA*>( item );
+
+        if( ruleArea->HasVariant( aVariantName ) )
+        {
+            if( aCommit )
+                aCommit->Modify( item, this );
+
+            ruleArea->DeleteVariant( aVariantName );
         }
     }
 }
@@ -1971,6 +2171,19 @@ void SCH_SCREEN::RenameVariant( const wxString& aOldName, const wxString& aNewNa
             }
         }
     }
+
+    for( SCH_ITEM* item : Items().OfType( SCH_RULE_AREA_T ) )
+    {
+        SCH_RULE_AREA* ruleArea = static_cast<SCH_RULE_AREA*>( item );
+
+        if( ruleArea->HasVariant( aOldName ) )
+        {
+            if( aCommit )
+                aCommit->Modify( item, this );
+
+            ruleArea->RenameVariant( aOldName, aNewName );
+        }
+    }
 }
 
 
@@ -2016,6 +2229,19 @@ void SCH_SCREEN::CopyVariant( const wxString& aSourceVariant, const wxString& aN
 
                 sheet->CopyVariant( instance.m_Path, aSourceVariant, aNewVariant );
             }
+        }
+    }
+
+    for( SCH_ITEM* item : Items().OfType( SCH_RULE_AREA_T ) )
+    {
+        SCH_RULE_AREA* ruleArea = static_cast<SCH_RULE_AREA*>( item );
+
+        if( ruleArea->HasVariant( aSourceVariant ) )
+        {
+            if( aCommit )
+                aCommit->Modify( item, this );
+
+            ruleArea->CopyVariant( aSourceVariant, aNewVariant );
         }
     }
 }
@@ -2189,7 +2415,7 @@ int SCH_SCREENS::ReplaceDuplicateTimeStamps()
     if( items.size() < 2 )
         return 0;
 
-    for( EDA_ITEM* item : items )
+    for( SCH_ITEM* item : items )
     {
         if( !unique_stamps.insert( item ).second )
         {
@@ -2197,6 +2423,10 @@ int SCH_SCREENS::ReplaceDuplicateTimeStamps()
             // deterministic about it rather than to have duplicate UUIDs with random
             // side-effects.
             const_cast<KIID&>( item->m_Uuid ) = KIID();
+
+            if( SCH_SCREEN* screen = item->GetParentScreen() )
+                screen->BumpConnectivityRevision();
+
             count++;
 
             // @todo If the item is a sheet, we need to descend the hierarchy from the sheet
@@ -2282,12 +2512,8 @@ void SCH_SCREENS::UpdateSymbolLinks( REPORTER* aReporter )
 
     wxCHECK_RET( sch, "Null schematic in SCH_SCREENS::UpdateSymbolLinks" );
 
-    SCH_SHEET_LIST sheets = sch->Hierarchy();
-
-    // All of the library symbols have been replaced with copies so the connection graph
-    // pointers are stale.
-    if( sch->ConnectionGraph() )
-        sch->ConnectionGraph()->Recalculate( sheets, true );
+    // Replacing library symbols invalidates pointers retained by connectivity.
+    sch->RebuildConnectivity();
 }
 
 
@@ -2352,6 +2578,38 @@ int SCH_SCREENS::ChangeSymbolLibNickname( const wxString& aFrom, const wxString&
     }
 
     return cnt;
+}
+
+
+std::vector<SCH_SYMBOL*> SCH_SCREENS::OutdatedSymbols( SYMBOL_LIBRARY_ADAPTER& aLibraries, int aCompareFlags )
+{
+    std::vector<SCH_SYMBOL*>                      outdated;
+    std::map<LIB_ID, std::unique_ptr<LIB_SYMBOL>> flattened;
+
+    for( SCH_SCREEN* screen = GetFirst(); screen; screen = GetNext() )
+    {
+        for( SCH_ITEM* item : screen->Items().OfType( SCH_SYMBOL_T ) )
+        {
+            SCH_SYMBOL*       symbol = static_cast<SCH_SYMBOL*>( item );
+            const LIB_SYMBOL* embedded = symbol->GetLibSymbolRef().get();
+
+            if( !embedded )
+                continue;
+
+            auto it = flattened.find( symbol->GetLibId() );
+
+            if( it == flattened.end() )
+            {
+                LIB_SYMBOL* libSymbol = aLibraries.LoadSymbol( symbol->GetLibId() );
+                it = flattened.emplace( symbol->GetLibId(), libSymbol ? libSymbol->Flatten() : nullptr ).first;
+            }
+
+            if( it->second && it->second->Compare( *embedded, aCompareFlags ) != 0 )
+                outdated.push_back( symbol );
+        }
+    }
+
+    return outdated;
 }
 
 

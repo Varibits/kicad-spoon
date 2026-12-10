@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General
  * Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "embedded_files.h"
@@ -27,6 +27,8 @@
 #include <wx/mstream.h>
 #include <wx/wfstream.h>
 
+#include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -68,13 +70,8 @@ wxString EMBEDDED_FILES::EMBEDDED_FILE::GetLink() const
 
 EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( const wxFileName& aName, bool aOverwrite )
 {
-    if( HasFile( aName.GetFullName() ) )
-    {
-        if( !aOverwrite )
-            return m_files[aName.GetFullName()];
-
-        m_files.erase( aName.GetFullName() );
-    }
+    if( HasFile( aName.GetFullName() ) && !aOverwrite )
+        return m_files[aName.GetFullName()].get();
 
     wxFFileInputStream file( aName.GetFullPath() );
     wxMemoryBuffer     buffer;
@@ -84,7 +81,10 @@ EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( const wxFileName& aName,
 
     wxFileOffset length = file.GetLength();
 
-    std::unique_ptr<EMBEDDED_FILE> efile = std::make_unique<EMBEDDED_FILE>();
+    if( length < 0 )
+        return nullptr;
+
+    std::shared_ptr<EMBEDDED_FILE> efile = std::make_shared<EMBEDDED_FILE>();
     efile->name = aName.GetFullName();
     efile->decompressedData.resize( length );
 
@@ -119,46 +119,108 @@ EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( const wxFileName& aName,
         file.Read( data, length - total_read );
 
         size_t read = file.LastRead();
+
+        if( read == 0 )
+            break;
+
         data += read;
         total_read += read;
     }
+
+    if( total_read != length )
+        return nullptr;
 
     if( CompressAndEncode( *efile ) != RETURN_CODE::OK )
         return nullptr;
 
     efile->is_valid = true;
 
-    EMBEDDED_FILE* result = efile.release();
-    m_files[aName.GetFullName()] = result;
+    // Swap in only after the new file is complete so a failed read keeps the old one
+    EMBEDDED_FILE* result = efile.get();
+    m_files[aName.GetFullName()] = std::move( efile );
 
     if( m_fileAddedCallback )
         m_fileAddedCallback( result );
 
-    return m_files[aName.GetFullName()];
+    return result;
 }
 
 
-void EMBEDDED_FILES::AddFile( EMBEDDED_FILE* aFile )
+EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFont( const wxFileName& aName )
 {
-    m_files.insert( { aFile->name, aFile } );
+    std::string hash;
 
-    if( m_fileAddedCallback )
-        m_fileAddedCallback( aFile );
+    if( !HasFile( aName.GetFullName() ) && ComputeFileHash( aName, hash ) == RETURN_CODE::OK )
+    {
+        for( const auto& [name, file] : m_files )
+        {
+            if( file->type == EMBEDDED_FILE::FILE_TYPE::FONT && file->data_hash == hash )
+                return file.get();
+        }
+    }
+
+    EMBEDDED_FILE* file = AddFile( aName, false );
+
+    if( file )
+        file->type = EMBEDDED_FILE::FILE_TYPE::FONT;
+
+    return file;
+}
+
+
+EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( EMBEDDED_FILE* aFile )
+{
+    return AddFile( std::shared_ptr<EMBEDDED_FILE>( aFile ) );
+}
+
+
+EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( std::shared_ptr<EMBEDDED_FILE> aFile )
+{
+    if( !aFile )
+        return nullptr;
+
+    wxString name = aFile->name;
+    auto [it, inserted] = m_files.emplace( std::move( name ), std::move( aFile ) );
+
+    // Fire the callback only when the file was actually inserted; std::map::emplace silently
+    // drops duplicates and we must not announce a stored pointer that no longer matches what
+    // the collection holds.
+    if( inserted && m_fileAddedCallback )
+        m_fileAddedCallback( it->second.get() );
+
+    return it->second.get();
 }
 
 
 // Remove a file from the collection
 void EMBEDDED_FILES::RemoveFile( const wxString& name, bool aErase )
 {
+    // aErase is retained for API compatibility; with shared_ptr ownership the map entry
+    // release will free the underlying file when no other collection still references it.
+    (void) aErase;
+
     auto it = m_files.find( name );
 
     if( it != m_files.end() )
-    {
-        if( aErase )
-            delete it->second;
-
         m_files.erase( it );
+}
+
+
+void EMBEDDED_FILES::AssignSharedFrom( const EMBEDDED_FILES& aSource,
+                                       const std::set<wxString>& aExcludedNames )
+{
+    // Build the filtered set before touching m_files so self-assignment stays safe.
+    std::map<wxString, std::shared_ptr<EMBEDDED_FILE>> filtered;
+
+    for( const auto& [name, file] : aSource.m_files )
+    {
+        if( aExcludedNames.count( file->name ) )
+            continue;
+
+        filtered[name] = file;
     }
+
+    m_files = std::move( filtered );
 }
 
 
@@ -167,14 +229,9 @@ void EMBEDDED_FILES::ClearEmbeddedFonts()
     for( auto it = m_files.begin(); it != m_files.end(); )
     {
         if( it->second->type == EMBEDDED_FILE::FILE_TYPE::FONT )
-        {
-            delete it->second;
             it = m_files.erase( it );
-        }
         else
-        {
             ++it;
-        }
     }
 }
 
@@ -183,6 +240,17 @@ void EMBEDDED_FILES::ClearEmbeddedFonts()
 void EMBEDDED_FILES::WriteEmbeddedFiles( OUTPUTFORMATTER& aOut, bool aWriteData ) const
 {
     ssize_t MIME_BASE64_LENGTH = 76;
+
+    // Files without data are skipped, and an empty block would vanish on the next save
+    if( std::all_of( m_files.begin(), m_files.end(),
+                     []( const auto& aEntry )
+                     {
+                         return aEntry.second->compressedEncodedData.empty();
+                     } ) )
+    {
+        return;
+    }
+
     aOut.Print( "(embedded_files " );
 
     for( const auto& [name, entry] : m_files )
@@ -276,7 +344,7 @@ EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::CompressAndEncode( EMBEDDED_FILE& aF
 
 
 // Decompress and Base64 decode data
-EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::DecompressAndDecode( EMBEDDED_FILE& aFile )
+EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::DecompressAndDecode( EMBEDDED_FILE& aFile, bool aAllowEmptyHash )
 {
     std::vector<char> compressedData;
     size_t            compressedSize = wxBase64DecodedSize( aFile.compressedEncodedData.size() );
@@ -296,6 +364,11 @@ EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::DecompressAndDecode( EMBEDDED_FILE& 
     // The return value from wxBase64Decode is the actual size of the decoded data avoiding
     // the modulo 4 padding of the base64 encoding
     compressedSize = wxBase64Decode( compressed, compressedSize, aFile.compressedEncodedData );
+
+    if( compressedSize == wxCONV_FAILED )
+    {
+        return RETURN_CODE::OUT_OF_MEMORY;
+    }
 
     unsigned long long estDecompressedSize = ZSTD_getFrameContentSize( compressed, compressedSize );
 
@@ -329,7 +402,11 @@ EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::DecompressAndDecode( EMBEDDED_FILE& 
     hash.add( aFile.decompressedData );
     std::string new_hash = hash.digest().ToString();
 
-    if( aFile.data_hash.length() == 64 )
+    if( aAllowEmptyHash && aFile.data_hash.empty() )
+    {
+        wxLogTrace( wxT( "KICAD_EMBED" ), wxT( "Generated new hash for '%s'"), aFile.name );
+    }
+    else if( aFile.data_hash.length() == 64 )
     {
         // SHA-256 hash from older file formats
         std::string sha_hash;
@@ -372,30 +449,43 @@ EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::DecompressAndDecode( EMBEDDED_FILE& 
 EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::ComputeFileHash( const wxFileName& aFileName,
                                                              std::string& aHash )
 {
+    if( !aFileName.FileExists() )
+        return RETURN_CODE::FILE_NOT_FOUND;
+
     wxFFileInputStream file( aFileName.GetFullPath() );
 
     if( !file.IsOk() )
         return RETURN_CODE::FILE_NOT_FOUND;
 
-    wxFileOffset length = file.GetLength();
-    std::vector<char> data( length );
+    const wxFileOffset length = file.GetLength();
 
-    if( !data.data() )
-        return RETURN_CODE::OUT_OF_MEMORY;
+    if( length == wxInvalidOffset )
+        return RETURN_CODE::PERMISSIONS_ERROR;
 
-    char* dataPtr = data.data();
-    wxFileOffset totalRead = 0;
+    // Hashed in pieces, since extraction hashes files on disk that may be far larger than any model
+    std::array<uint8_t, 65536> buffer;
+    MMH3_HASH                  hash( EMBEDDED_FILES::Seed() );
+    wxFileOffset               totalRead = 0;
 
-    while( !file.Eof() && totalRead < length )
+    while( !file.Eof() )
     {
-        file.Read( dataPtr, length - totalRead );
-        size_t bytesRead = file.LastRead();
-        dataPtr += bytesRead;
+        file.Read( buffer.data(), buffer.size() );
+        const size_t bytesRead = file.LastRead();
+
+        // A read error, or a file that changed size since GetLength(), leaves a hash of other bytes
+        if( file.GetFile()->Error() || totalRead + (wxFileOffset) bytesRead > length )
+            return RETURN_CODE::PERMISSIONS_ERROR;
+
+        if( bytesRead == 0 )
+            break;
+
+        hash.addData( buffer.data(), bytesRead );
         totalRead += bytesRead;
     }
 
-    MMH3_HASH hash( EMBEDDED_FILES::Seed() );
-    hash.add( data );
+    if( totalRead != length )
+        return RETURN_CODE::PERMISSIONS_ERROR;
+
     aHash = hash.digest().ToString();
 
     return RETURN_CODE::OK;
@@ -584,11 +674,21 @@ wxFileName EMBEDDED_FILES::GetTemporaryFileName( const wxString& aName ) const
     }
 
     wxFileName inputName( aName );
+    wxString   ext = inputName.GetExt();
+
+    // 3D plugins pick the format of a .gz model from the inner extension
+    if( ext.IsSameAs( wxS( "gz" ), false ) )
+    {
+        wxString innerExt = wxFileName( inputName.GetName() ).GetExt();
+
+        if( innerExt.IsSameAs( wxS( "step" ), false ) || innerExt.IsSameAs( wxS( "stp" ), false ) )
+            ext = innerExt + wxS( "." ) + ext;
+    }
 
     // Store the cache file name using the data hash to allow for shared data between
     // multiple projects using the same files as well as deconflicting files with the same name
     cacheFile.SetName( "kicad_embedded_" + it->second->data_hash );
-    cacheFile.SetExt( inputName.GetExt() );
+    cacheFile.SetExt( ext );
 
     if( cacheFile.FileExists() && cacheFile.IsFileReadable() )
         return cacheFile;
@@ -656,41 +756,54 @@ EMBEDDED_FILES& EMBEDDED_FILES::operator=(EMBEDDED_FILES&& other) noexcept
 
 
 // Copy constructor
+//
+// Shares ownership of the underlying EMBEDDED_FILE payloads via shared_ptr so that cloning a
+// container that transitively holds embedded files (e.g. a FOOTPRINT being snapshotted into the
+// undo stack) does not duplicate large blobs such as embedded 3D models.  Mutations applied
+// through raw EMBEDDED_FILE* pointers obtained from one collection will be visible to other
+// collections that share the same shared_ptr; callers that require an isolated mutable copy
+// should construct a new EMBEDDED_FILE explicitly.
 EMBEDDED_FILES::EMBEDDED_FILES( const EMBEDDED_FILES& other ) :
+        m_files( other.m_files ),
+        m_fontFiles( other.m_fontFiles ),
+        m_fileAddedCallback( other.m_fileAddedCallback ),
         m_embedFonts( other.m_embedFonts )
 {
-    for( const auto& [name, file] : other.m_files )
-        m_files[name] = new EMBEDDED_FILE( *file );
-
-    m_fontFiles = other.m_fontFiles;
-    m_fileAddedCallback = other.m_fileAddedCallback;
 }
 
 
 EMBEDDED_FILES::EMBEDDED_FILES( const EMBEDDED_FILES& other, bool aDeepCopy ) :
+        m_fileAddedCallback( other.m_fileAddedCallback ),
         m_embedFonts( other.m_embedFonts )
 {
     if( aDeepCopy )
     {
+        // True deep copy is requested.  Allocate a fresh EMBEDDED_FILE for each entry so that
+        // subsequent mutations through this collection cannot affect the source collection.
         for( const auto& [name, file] : other.m_files )
-            m_files[name] = new EMBEDDED_FILE( *file );
+            m_files[name] = std::make_shared<EMBEDDED_FILE>( *file );
 
         m_fontFiles = other.m_fontFiles;
     }
-
-    m_fileAddedCallback = other.m_fileAddedCallback;
 }
 
 
 // Copy assignment operator
+//
+// Assignment performs a deep copy (in contrast to the copy constructor, which shares ownership
+// of payloads).  Assignment is used by callers such as FOOTPRINT::operator= and
+// LIB_SYMBOL::operator= where the destination is a live, separately editable object that may
+// later mutate EMBEDDED_FILE fields through raw pointers; aliasing would let those mutations
+// silently bleed into the source.  The cheap-clone path for FOOTPRINT::Clone() goes through the
+// copy constructor instead.
 EMBEDDED_FILES& EMBEDDED_FILES::operator=( const EMBEDDED_FILES& other )
 {
     if( this != &other )
     {
-        ClearEmbeddedFiles();
+        m_files.clear();
 
         for( const auto& [name, file] : other.m_files )
-            m_files[name] = new EMBEDDED_FILE( *file );
+            m_files[name] = std::make_shared<EMBEDDED_FILE>( *file );
 
         m_fontFiles = other.m_fontFiles;
         m_fileAddedCallback = other.m_fileAddedCallback;

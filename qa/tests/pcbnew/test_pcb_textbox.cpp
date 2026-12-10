@@ -14,16 +14,36 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
+#include <qa_utils/pdf_test_utils.h>
 #include <board.h>
 #include <pcb_textbox.h>
+#include <pcbplot.h>
+#include <pcb_plot_params.h>
+#include <plotters/plotter_gerber.h>
+#include <lset.h>
+
+#include <wx/filename.h>
+
+#include <vector>
+
+
+class RECORDING_GERBER_PLOTTER : public GERBER_PLOTTER
+{
+public:
+    using GERBER_PLOTTER::PlotPoly;
+
+    void PlotPoly( const SHAPE_LINE_CHAIN& aPoly, FILL_T aFill, int aWidth, void* aData ) override
+    {
+        m_plottedPolys.push_back( aPoly );
+        GERBER_PLOTTER::PlotPoly( aPoly, aFill, aWidth, aData );
+    }
+
+    std::vector<SHAPE_LINE_CHAIN> m_plottedPolys;
+};
 
 
 struct PCB_TEXTBOX_FIXTURE
@@ -46,10 +66,7 @@ struct PCB_TEXTBOX_FIXTURE
 BOOST_FIXTURE_TEST_SUITE( PcbTextbox, PCB_TEXTBOX_FIXTURE )
 
 
-/**
- * Verify that GetMinSize() returns height-only constraint for non-empty text.
- * Width should be 0 (unconstrained) so text can rewrap freely.
- */
+// Width is unconstrained so text can rewrap, height is bounded by the wrapped content.
 BOOST_AUTO_TEST_CASE( GetMinSizeReturnsHeightOnly )
 {
     VECTOR2I minSize = m_textbox.GetMinSize();
@@ -59,9 +76,6 @@ BOOST_AUTO_TEST_CASE( GetMinSizeReturnsHeightOnly )
 }
 
 
-/**
- * Verify that GetMinSize() height grows when more text is added.
- */
 BOOST_AUTO_TEST_CASE( GetMinSizeGrowsWithMoreText )
 {
     VECTOR2I minSizeShort = m_textbox.GetMinSize();
@@ -75,9 +89,6 @@ BOOST_AUTO_TEST_CASE( GetMinSizeGrowsWithMoreText )
 }
 
 
-/**
- * Verify that GetMinSize() height grows when vertical margins are increased.
- */
 BOOST_AUTO_TEST_CASE( GetMinSizeIncludesMargins )
 {
     m_textbox.SetText( wxT( "A" ) );
@@ -104,9 +115,6 @@ BOOST_AUTO_TEST_CASE( GetMinSizeIncludesMargins )
 }
 
 
-/**
- * Verify that GetMinSize() height is at least the text height for a single line of text.
- */
 BOOST_AUTO_TEST_CASE( GetMinSizeHeightAtLeastTextHeight )
 {
     m_textbox.SetText( wxT( "A" ) );
@@ -118,9 +126,6 @@ BOOST_AUTO_TEST_CASE( GetMinSizeHeightAtLeastTextHeight )
 }
 
 
-/**
- * Verify that GetMinSize() returns zero for both axes with empty text.
- */
 BOOST_AUTO_TEST_CASE( GetMinSizeEmptyText )
 {
     m_textbox.SetText( wxT( "" ) );
@@ -134,10 +139,7 @@ BOOST_AUTO_TEST_CASE( GetMinSizeEmptyText )
 }
 
 
-/**
- * Verify that GetMinSize() swaps the constrained axis for 90-degree rotation.
- * At 0 degrees the height constraint is on y. At 90 degrees it moves to x.
- */
+// At 0 degrees the bound is on y, at 90 degrees it moves to x.
 BOOST_AUTO_TEST_CASE( GetMinSizeRotated90 )
 {
     m_textbox.SetText( wxT( "Wide Text" ) );
@@ -159,9 +161,6 @@ BOOST_AUTO_TEST_CASE( GetMinSizeRotated90 )
 }
 
 
-/**
- * Verify that width is always unconstrained regardless of text content.
- */
 BOOST_AUTO_TEST_CASE( GetMinSizeAllowsWidthReduction )
 {
     m_textbox.SetText( wxT( "This is a very long line of text that should exceed the box width" ) );
@@ -172,6 +171,124 @@ BOOST_AUTO_TEST_CASE( GetMinSizeAllowsWidthReduction )
 
     BOOST_CHECK_EQUAL( minSize.x, 0 );
     BOOST_CHECK_GT( minSize.y, 0 );
+}
+
+
+// Guards a past snap-back where 3x30 degrees landed on cardinal and
+// GetCornersInSequence returned an un-rotated AABB.
+BOOST_AUTO_TEST_CASE( ThirtyDegreeIncrementsToCardinalKeepsVisualRotated )
+{
+    for( int i = 0; i < 3; ++i )
+        m_textbox.Rotate( VECTOR2I( 0, 0 ), EDA_ANGLE( 30.0, DEGREES_T ) );
+
+    BOOST_REQUIRE_CLOSE( m_textbox.GetTextAngle().AsDegrees(), 90.0, 1e-6 );
+
+    std::vector<VECTOR2I> corners = m_textbox.GetCorners();
+    BOOST_REQUIRE_EQUAL( corners.size(), 4u );
+
+    BOX2I visual;
+    for( const VECTOR2I& p : corners )
+        visual.Merge( p );
+
+    const int origW = pcbIUScale.mmToIU( 20.0 );
+    const int origH = pcbIUScale.mmToIU( 5.0 );
+    BOOST_CHECK_MESSAGE( std::abs( visual.GetWidth() - origH ) <= 1,
+                         "visual width " << visual.GetWidth() << " expected " << origH );
+    BOOST_CHECK_MESSAGE( std::abs( visual.GetHeight() - origW ) <= 1,
+                         "visual height " << visual.GetHeight() << " expected " << origW );
+}
+
+
+// Guards a past crash where rendering a RECTANGLE textbox at a non-cardinal
+// angle walked an empty polygon vector.
+BOOST_AUTO_TEST_CASE( NonCardinalRotationDoesNotCrash )
+{
+    m_textbox.Rotate( VECTOR2I( 0, 0 ), EDA_ANGLE( 30.0, DEGREES_T ) );
+
+    std::vector<VECTOR2I> corners = m_textbox.GetCorners();
+    BOOST_REQUIRE_EQUAL( corners.size(), 4u );
+
+    BOX2I bbox;
+    for( const VECTOR2I& p : corners )
+        bbox.Merge( p );
+
+    BOOST_CHECK_GT( bbox.GetWidth(), 0 );
+    BOOST_CHECK_GT( bbox.GetHeight(), 0 );
+
+    BOOST_CHECK_NO_THROW( m_textbox.GetDrawPos() );
+}
+
+
+BOOST_AUTO_TEST_CASE( CardinalRotationsRoundTrip )
+{
+    VECTOR2I origStart = m_textbox.GetStart();
+    VECTOR2I origEnd = m_textbox.GetEnd();
+
+    VECTOR2I pivot( pcbIUScale.mmToIU( 7.0 ), pcbIUScale.mmToIU( 11.0 ) );
+
+    for( int i = 0; i < 4; ++i )
+        m_textbox.Rotate( pivot, EDA_ANGLE( 90.0, DEGREES_T ) );
+
+    BOOST_CHECK_EQUAL( m_textbox.GetStart().x, origStart.x );
+    BOOST_CHECK_EQUAL( m_textbox.GetStart().y, origStart.y );
+    BOOST_CHECK_EQUAL( m_textbox.GetEnd().x, origEnd.x );
+    BOOST_CHECK_EQUAL( m_textbox.GetEnd().y, origEnd.y );
+}
+
+
+// The on-disk form must stay a rectangle even after a tilted rotation.
+BOOST_AUTO_TEST_CASE( NonCardinalRotationKeepsLibShapeRectangle )
+{
+    m_textbox.Rotate( VECTOR2I( 0, 0 ), EDA_ANGLE( 30.0, DEGREES_T ) );
+
+    BOOST_CHECK( m_textbox.GetLibraryShape() == SHAPE_T::RECTANGLE );
+}
+
+
+BOOST_AUTO_TEST_CASE( EmptyKnockoutPlotsTheBox )
+{
+    const int left = pcbIUScale.mmToIU( 10.0 );
+    const int top = pcbIUScale.mmToIU( 10.0 );
+    const int right = pcbIUScale.mmToIU( 30.0 );
+    const int bottom = pcbIUScale.mmToIU( 15.0 );
+
+    PCB_TEXTBOX* box = new PCB_TEXTBOX( &m_board );
+    box->SetText( wxEmptyString );
+    box->SetLayer( F_SilkS );
+    box->SetIsKnockout( true );
+    box->SetBorderEnabled( false );
+    box->SetTextSize( VECTOR2I( pcbIUScale.mmToIU( 1.0 ), pcbIUScale.mmToIU( 1.0 ) ) );
+    box->SetStart( VECTOR2I( left, top ) );
+    box->SetEnd( VECTOR2I( right, bottom ) );
+    m_board.Add( box );
+
+    RECORDING_GERBER_PLOTTER plotter;
+    SIMPLE_RENDER_SETTINGS   renderSettings;
+    plotter.SetRenderSettings( &renderSettings );
+
+    wxString gbrPath = wxFileName::CreateTempFileName( wxT( "kicad_gbr_knockout" ) );
+    BOOST_REQUIRE( !gbrPath.IsEmpty() );
+    BOOST_REQUIRE( plotter.OpenFile( gbrPath ) );
+    plotter.SetViewport( VECTOR2I( 0, 0 ), pcbIUScale.IU_PER_MILS / 10, 1.0, false );
+    BOOST_REQUIRE( plotter.StartPlot( wxT( "1" ) ) );
+
+    PCB_PLOT_PARAMS plotOpts;
+    plotOpts.SetFormat( PLOT_FORMAT::GERBER );
+
+    PlotStandardLayer( &m_board, &plotter, LSET( { F_SilkS } ), plotOpts );
+
+    BOOST_REQUIRE( plotter.EndPlot() );
+    wxRemoveFile( gbrPath );
+
+    BOOST_REQUIRE_MESSAGE( plotter.m_plottedPolys.size() == 1,
+                           "expected one plotted polygon, got " << plotter.m_plottedPolys.size() );
+
+    BOX2I plotted = plotter.m_plottedPolys[0].BBox();
+
+    BOOST_CHECK_EQUAL( plotted.GetLeft(), left );
+    BOOST_CHECK_EQUAL( plotted.GetTop(), top );
+    BOOST_CHECK_EQUAL( plotted.GetRight(), right );
+    BOOST_CHECK_EQUAL( plotted.GetBottom(), bottom );
 }
 
 

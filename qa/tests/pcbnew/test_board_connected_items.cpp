@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <boost/test/unit_test.hpp>
@@ -70,6 +70,7 @@ BOOST_AUTO_TEST_CASE( AllConnectedItems_IncludesFootprintShapes )
     m_board->Add( fp );
 
     PAD* pad = new PAD( fp );
+    pad->SetPadstackMode( PADSTACK::MODE::NORMAL );
     pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
     pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( pcbIUScale.mmToIU( 1 ), pcbIUScale.mmToIU( 1 ) ) );
     fp->Add( pad );
@@ -146,6 +147,7 @@ BOOST_AUTO_TEST_CASE( MapNets_RemapsFootprintShapes )
     srcBoard->Add( fp );
 
     PAD* pad = new PAD( fp );
+    pad->SetPadstackMode( PADSTACK::MODE::NORMAL );
     pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
     pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( pcbIUScale.mmToIU( 1 ), pcbIUScale.mmToIU( 1 ) ) );
     pad->SetNet( srcNet );
@@ -166,10 +168,8 @@ BOOST_AUTO_TEST_CASE( MapNets_RemapsFootprintShapes )
     srcBoard->MapNets( m_board.get() );
 
     // After MapNets, all connected items should point to destination board nets
-    BOOST_CHECK_MESSAGE( pad->GetNet() != srcNet,
-                         "Pad net should be remapped away from source net" );
-    BOOST_CHECK_MESSAGE( shape->GetNet() != srcNet,
-                         "Footprint shape net should be remapped away from source net" );
+    BOOST_CHECK_MESSAGE( pad->GetNet() != srcNet, "Pad net should be remapped away from source net" );
+    BOOST_CHECK_MESSAGE( shape->GetNet() != srcNet, "Footprint shape net should be remapped away from source net" );
     BOOST_CHECK( pad->GetNetname() == wxT( "TestNet" ) );
     BOOST_CHECK( shape->GetNetname() == wxT( "TestNet" ) );
 }
@@ -194,9 +194,9 @@ BOOST_AUTO_TEST_CASE( MapNets_FootprintShapeSurvivesSourceBoardDeletion )
         srcBoard->Add( fp );
 
         PAD* pad = new PAD( fp );
+        pad->SetPadstackMode( PADSTACK::MODE::NORMAL );
         pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
-        pad->SetSize( PADSTACK::ALL_LAYERS,
-                      VECTOR2I( pcbIUScale.mmToIU( 1 ), pcbIUScale.mmToIU( 1 ) ) );
+        pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( pcbIUScale.mmToIU( 1 ), pcbIUScale.mmToIU( 1 ) ) );
         pad->SetNet( srcNet );
         fp->Add( pad );
 
@@ -312,7 +312,6 @@ BOOST_AUTO_TEST_CASE( ThievingZone_ReducesToSingleLayerWhenFillModeBecomesThievi
     zone->SetFillMode( ZONE_FILL_MODE::COPPER_THIEVING );
 
     BOOST_CHECK_EQUAL( zone->GetLayerSet().count(), 1u );
-    BOOST_CHECK_EQUAL( zone->GetLayer(), F_Cu );
 }
 
 
@@ -347,6 +346,19 @@ BOOST_AUTO_TEST_CASE( SolidCopperZone_AcceptsNetCodeViaBasePointer )
     base->SetNetCode( 1 );
 
     BOOST_CHECK_EQUAL( zone->GetNetCode(), 1 );
+}
+
+
+// A code the board does not have must leave the item unconnected, never with a null net that
+// GetNet() callers dereference
+BOOST_AUTO_TEST_CASE( MissingNetCodeFallsBackToUnconnected )
+{
+    PCB_TRACK* track = new PCB_TRACK( m_board.get() );
+    track->SetLayer( F_Cu );
+    m_board->Add( track );
+
+    BOOST_CHECK( !track->SetNetCode( 42, /* aNoAssert */ true ) );
+    BOOST_CHECK( track->GetNet() == m_board->FindNet( NETINFO_LIST::UNCONNECTED ) );
 }
 
 

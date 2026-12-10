@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * https://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef SIM_MODEL_SERIALIZER_H
@@ -57,7 +53,10 @@ namespace SIM_MODEL_SERIALIZER_GRAMMAR
     struct param : identifier {};
 
     struct unquotedString : plus<not_at<sep>, any> {};
-    struct quotedStringContent : star<not_at<one<'"'>>, any> {}; // TODO: Allow escaping '"'.
+    // Allow \" and \\ inside quoted values so nested quotes (e.g. model="… infile=\"file\"") work.
+    struct escapedChar : seq<one<'\\'>, one<'"', '\\'>> {};
+    struct quotedChar : sor<escapedChar, not_one<'"'>> {};
+    struct quotedStringContent : star<quotedChar> {};
     struct quotedString : seq<one<'"'>,
                               quotedStringContent,
                               one<'"'>> {};

@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <jobs/job_export_pcb_pos.h>
@@ -95,6 +95,26 @@ JOB_EXPORT_PCB_POS::JOB_EXPORT_PCB_POS() :
     m_params.emplace_back( new JOB_PARAM<UNITS>( "units", &m_units, m_units ) );
     m_params.emplace_back( new JOB_PARAM<FORMAT>( "format", &m_format, m_format ) );
     m_params.emplace_back( new JOB_PARAM<wxString>( "variant", &m_variant, m_variant ) );
+}
+
+
+bool JOB_EXPORT_PCB_POS::FormatSupportsFilter( FORMAT aFormat, FILTER aFilter )
+{
+    if( aFormat != FORMAT::GERBER )
+        return true;
+
+    // Gerber X3 records each footprint's mount type, so the pad technology filters are left to
+    // the consumer of the file
+    switch( aFilter )
+    {
+    case FILTER::SMD_ONLY:
+    case FILTER::EXCLUDE_TH:  return false;
+    case FILTER::EXCLUDE_DNP:
+    case FILTER::EXCLUDE_BOM: return true;
+    }
+
+    // Left unhandled so that a new filter trips -Wswitch rather than silently defaulting
+    return true;
 }
 
 

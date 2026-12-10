@@ -14,15 +14,17 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
- 
+
 
 #ifndef SYMBOL_LIBRARY_MANAGER_ADAPTER_H
 #define SYMBOL_LIBRARY_MANAGER_ADAPTER_H
 
 #include <future>
+#include <memory>
+#include <optional>
 #include <lib_id.h>
 #include <core/leak_at_exit.h>
 #include <libraries/library_manager.h>
@@ -56,12 +58,16 @@ public:
 public:
     SYMBOL_LIBRARY_ADAPTER( LIBRARY_MANAGER& aManager );
 
+    ~SYMBOL_LIBRARY_ADAPTER() override;
+
     LIBRARY_TABLE_TYPE Type() const override { return LIBRARY_TABLE_TYPE::SYMBOL; }
 
     static wxString GlobalPathEnvVariableName();
 
     /// Loads or reloads the given library, if it exists
     std::optional<LIB_STATUS> LoadOne( LIB_DATA* aLib ) override;
+
+    std::optional<LIB_STATUS> CheckLibrary( LIB_DATA* aLib ) override;
 
     /// Loads or reloads the given library, if it exists
     std::optional<LIB_STATUS> LoadOne( const wxString& aNickname );
@@ -73,9 +79,10 @@ public:
 
     std::vector<SUB_LIBRARY> GetSubLibraries( const wxString& aNickname ) const;
 
-    bool SupportsConfigurationDialog( const wxString& aNickname ) const override;
+    bool SupportsConfigurationDialog( const LIBRARY_TABLE_ROW& aRow ) const override;
 
-    void ShowConfigurationDialog( const wxString& aNickname, wxWindow* aParent ) const override;
+    int ShowConfigurationDialog( const LIBRARY_TABLE_ROW& aRow, LIBRARY_TABLE_SCOPE aScope,
+                                 wxWindow* aParent ) override;
 
     enum class SYMBOL_TYPE
     {
@@ -88,12 +95,16 @@ public:
 
     std::vector<wxString> GetSymbolNames( const wxString& aNickname,
                                           SYMBOL_TYPE aType = SYMBOL_TYPE::ALL_SYMBOLS );
+
     /**
      * Load a #LIB_SYMBOL having @a aName from the library given by @a aNickname.
      *
-     * @param aNickname is a locator for the "library", it is a "name" in #LIB_TABLE_ROW
+     * @param aNickname is a locator for the "library", it is a "name" in #LIBRARY_TABLE_ROW
      * @param aName is the name of the #LIB_SYMBOL to load.
-     * @return the symbol alias if found or NULL if not found.
+     *
+     * @return the symbol alias if found or NULL if not found. If not null, the pointer
+     *         is borrowed from the library and should not be deleted by the caller.
+     *
      * @throw IO_ERROR if the library cannot be found or read.  No exception
      *                 is thrown in the case where \a aNickname cannot be found.
      */
@@ -103,6 +114,10 @@ public:
     {
         return LoadSymbol( aLibId.GetLibNickname(), aLibId.GetLibItemName() );
     }
+
+    /// True when the loaded library @a aNickname holds @a aName, read from the library itself rather than from an
+    /// editor's buffer. A library that cannot be read holds nothing.
+    bool SymbolExists( const wxString& aNickname, const wxString& aName );
 
     /**
      * The set of return values from SaveSymbol() below.
@@ -129,7 +144,7 @@ public:
      * @return SAVE_T - SAVE_OK or SAVE_SKIPPED.  If error saving, then IO_ERROR is thrown.
      * @throw IO_ERROR if there is a problem saving the symbol.
      */
-    SAVE_T SaveSymbol( const wxString& aNickname, const LIB_SYMBOL* aSymbol,
+    SAVE_T SaveSymbol( const wxString& aNickname, std::unique_ptr<LIB_SYMBOL> aSymbol,
                        bool aOverwrite = true );
 
     /**
@@ -154,11 +169,38 @@ public:
 
     int GetModifyHash() const;
 
+    /**
+     * Return the modify hash of a single library if it is currently loaded.
+     *
+     * Unlike GetModifyHash(), which sums the hashes of every loaded library, this reports just the
+     * named library so callers can react to changes in a specific dependency without being disturbed
+     * by unrelated (for example asynchronously loading) libraries.
+     *
+     * @param aNickname is the library nickname in the symbol library table.
+     * @return the library's modify hash, or std::nullopt if it is not loaded.
+     */
+    std::optional<int> GetLibraryModifyHash( const wxString& aNickname ) const;
+
 protected:
-    std::map<wxString, LIB_DATA>& globalLibs() override { return GlobalLibraries.Get(); }
-    std::map<wxString, LIB_DATA>& globalLibs() const override { return GlobalLibraries.Get(); }
-    std::shared_mutex& globalLibsMutex() override { return GlobalLibraryMutex; }
-    std::shared_mutex& globalLibsMutex() const override { return GlobalLibraryMutex; }
+    std::map<wxString, LIB_DATA>& globalLibs() override
+    {
+        return m_manager.IsProjectScoped() ? m_scopedGlobalLibraries : GlobalLibraries.Get();
+    }
+
+    std::map<wxString, LIB_DATA>& globalLibs() const override
+    {
+        return m_manager.IsProjectScoped() ? m_scopedGlobalLibraries : GlobalLibraries.Get();
+    }
+
+    std::shared_mutex& globalLibsMutex() override
+    {
+        return m_manager.IsProjectScoped() ? m_scopedGlobalLibraryMutex : GlobalLibraryMutex.Get();
+    }
+
+    std::shared_mutex& globalLibsMutex() const override
+    {
+        return m_manager.IsProjectScoped() ? m_scopedGlobalLibraryMutex : GlobalLibraryMutex.Get();
+    }
 
     void enumerateLibrary( LIB_DATA* aLib, const wxString& aUri ) override;
 
@@ -169,8 +211,15 @@ protected:
 private:
     static SCH_IO* schplugin( const LIB_DATA* aRow );
 
+    // Global rows can contain project variables, so passive loads cannot share their plugins.
+    mutable std::map<wxString, LIB_DATA> m_scopedGlobalLibraries;
+    mutable std::shared_mutex m_scopedGlobalLibraryMutex;
+
     static LEAK_AT_EXIT<std::map<wxString, LIB_DATA>> GlobalLibraries;
-    static std::shared_mutex GlobalLibraryMutex;
+
+    // Leaked like GlobalLibraries so adapter destructors can still lock it to evict their entries
+    // even when they run during static teardown.
+    static LEAK_AT_EXIT<std::shared_mutex> GlobalLibraryMutex;
 };
 
 #endif //SYMBOL_LIBRARY_MANAGER_ADAPTER_H

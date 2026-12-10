@@ -13,18 +13,17 @@
 # GNU General Public License for more details.
 #
 # You should have received a copy of the GNU General Public License
-# along with this program; if not, you may find one here:
-# http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
-# or you may search the http://www.gnu.org website for the version 2 license,
-# or you may write to the Free Software Foundation, Inc.,
-# 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 ## Unit tests
 add_subdirectory( api )
 add_subdirectory( common )
+add_subdirectory( diff_merge )
 add_subdirectory( gerbview )
 add_subdirectory( eeschema )
 add_subdirectory( libs )
+add_subdirectory( mdw/git )
+add_subdirectory( mdw/runtime )
 add_subdirectory( pcbnew )
 
 if( KICAD_SPICE_QA )
@@ -45,7 +44,7 @@ if( APPLE )
     set( EXTRA_PYTEST_ENVIRONMENT "DYLD_FALLBACK_LIBRARY_PATH=${CAIRO_LIB_BASE}" )
 
 elseif ( MSVC )
-    set( EXTRA_PYTEST_ENVIRONMENT "FONTCONFIG_PATH=${CMAKE_SOURCE_DIR}/qa/resources/windows/fonts/" )
+    set( EXTRA_PYTEST_ENVIRONMENT "FONTCONFIG_PATH=${CMAKE_SOURCE_DIR}/qa/resources/windows/fonts/;PYTHONUTF8=1;PYTHONIOENCODING=utf-8" )
 endif()
 
 # Use pytest-xdist for parallel CLI test execution when available
@@ -76,3 +75,8 @@ set_tests_properties( qa_cli
 )
 
 setup_qa_env( qa_cli )
+
+# Target to install python dependencies for QA via pip
+add_custom_target( qa_python_deps
+        COMMAND ${PYTHON_EXECUTABLE} -m ensurepip
+        COMMAND ${PYTHON_EXECUTABLE} -m pip install -r ${CMAKE_CURRENT_SOURCE_DIR}/requirements.txt )

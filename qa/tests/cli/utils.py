@@ -15,15 +15,14 @@
 #  GNU General Public License for more details.
 #
 #  You should have received a copy of the GNU General Public License
-#  along with this program; if not, write to the Free Software
-#  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
-#  MA 02110-1301, USA.
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
 import difflib
 import os
 import pathlib
 import json
+import re
 
 import cairosvg
 import logging
@@ -70,7 +69,8 @@ def _get_cached_kicad_major_version() -> int:
     return _kicad_major_version
 
 
-def run_and_capture( command: list[str], cwd: Optional[Path] = None ) -> Tuple[ str, str, int ]:
+def run_and_capture( command: list[str], cwd: Optional[Path] = None,
+                     timeout: Optional[float] = None ) -> Tuple[ str, str, int ]:
     command = [str( c ) for c in command]
     logger.info("Executing command \"%s\"", " ".join( command ))
 
@@ -111,7 +111,12 @@ def run_and_capture( command: list[str], cwd: Optional[Path] = None ) -> Tuple[ 
         cwd = str( cwd ) if cwd is not None else None
     )
 
-    out,err = proc.communicate()
+    try:
+        out,err = proc.communicate( timeout=timeout )
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
 
     if proc.returncode != 0 or len(err) != 0:
         logger.info(f"command returned {proc.returncode}")
@@ -120,13 +125,20 @@ def run_and_capture( command: list[str], cwd: Optional[Path] = None ) -> Tuple[ 
 
     return out, err, proc.returncode
 
-
-def textdiff_files( golden_filepath: Path, new_filepath: Path, skip: int = 0 ) -> bool:
+def textdiff_files( golden_filepath: Path, new_filepath: Path, skip: int = 0,
+                    skip_line_regexes: Optional[list[str]] = None ) -> bool:
     with open( golden_filepath, 'r' ) as f:
         golden_lines = f.readlines()[skip:]
 
     with open( new_filepath, 'r' ) as f:
         new_lines = f.readlines()[skip:]
+
+    if skip_line_regexes:
+        patterns = [ re.compile( pattern ) for pattern in skip_line_regexes ]
+        golden_lines = [ line for line in golden_lines
+                         if not any( pattern.search( line ) for pattern in patterns ) ]
+        new_lines = [ line for line in new_lines
+                      if not any( pattern.search( line ) for pattern in patterns ) ]
 
     diff = difflib.unified_diff(
         golden_lines, new_lines, fromfile=str(golden_filepath), tofile=str(new_filepath)

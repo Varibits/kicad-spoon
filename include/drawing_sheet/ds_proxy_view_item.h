@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef DS_PROXY_VIEW_ITEM_H
@@ -29,6 +25,7 @@
 #include <eda_item.h>
 #include <eda_units.h>
 #include <functional>
+#include <memory>
 #include <vector>
 
 class BOARD;
@@ -47,6 +44,7 @@ namespace KIGFX
 {
 class VIEW;
 class GAL;
+class DS_PAINTER;
 }
 
 class DS_PROXY_VIEW_ITEM : public EDA_ITEM
@@ -111,17 +109,13 @@ public:
     const PAGE_INFO& GetPageInfo() { return *m_pageInfo; }
     const TITLE_BLOCK& GetTitleBlock() { return *m_titleBlock; }
 
-    /// @copydoc VIEW_ITEM::ViewBBox()
     const BOX2I ViewBBox() const override;
 
-    /// @copydoc VIEW_ITEM::ViewDraw()
     void ViewDraw( int aLayer, KIGFX::VIEW* aView ) const override;
 
-    /// @copydoc VIEW_ITEM::ViewGetLayers()
     std::vector<int> ViewGetLayers() const override;
 
 #if defined(DEBUG)
-    /// @copydoc EDA_ITEM::Show()
     void Show( int x, std::ostream& st ) const override { }
 #endif
 
@@ -193,6 +187,10 @@ protected:
 
     /// Layer that is used for page border color
     int                 m_pageBorderColorLayer;
+
+    /// Painter kept between draws because building its settings is costly, rebuilt if the GAL changes
+    mutable std::unique_ptr<KIGFX::DS_PAINTER> m_painter;
+    mutable KIGFX::GAL*                        m_painterGal = nullptr;
 
     /// Tracker this proxy is currently registered with (null if detached).
     /// Used by the destructor to unregister cleanly.

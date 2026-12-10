@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "pcb_draw_panel_gal.h"
@@ -40,6 +36,7 @@
 #include <pcb_generator.h>
 #include <pcb_marker.h>
 #include <pcb_point.h>
+#include <pcb_grid_item.h>
 #include <pcb_base_frame.h>
 #include <pcbnew_settings.h>
 #include <ratsnest/ratsnest_data.h>
@@ -67,10 +64,13 @@ const int GAL_LAYER_ORDER[] = {
     LAYER_UI_START + 9, LAYER_UI_START + 8, LAYER_UI_START + 7, LAYER_UI_START + 6, LAYER_UI_START + 5,
     LAYER_UI_START + 4, LAYER_UI_START + 3, LAYER_UI_START + 2, LAYER_UI_START + 1, LAYER_UI_START,
 
-    LAYER_GP_OVERLAY, LAYER_SELECT_OVERLAY, LAYER_CONFLICTS_SHADOW,
+    LAYER_GP_OVERLAY, LAYER_ROUTER_PREVIEW_COLLISION, LAYER_SELECT_OVERLAY, LAYER_CONFLICTS_SHADOW,
 
     LAYER_DRC_HIGHLIGHTED, LAYER_DRC_ERROR, LAYER_DRC_WARNING, LAYER_DRC_EXCLUSION, LAYER_MARKER_SHADOWS,
-    LAYER_DRC_SHAPES, LAYER_PAD_NETNAMES, LAYER_VIA_NETNAMES, Dwgs_User, ZONE_LAYER_FOR( Dwgs_User ),
+
+    LAYER_PAD_NETNAMES, LAYER_VIA_NETNAMES,
+
+    Dwgs_User, ZONE_LAYER_FOR( Dwgs_User ),
     POINT_LAYER_FOR( Dwgs_User ), Cmts_User, ZONE_LAYER_FOR( Cmts_User ), POINT_LAYER_FOR( Cmts_User ), Eco1_User,
     ZONE_LAYER_FOR( Eco1_User ), POINT_LAYER_FOR( Eco1_User ), Eco2_User, ZONE_LAYER_FOR( Eco2_User ),
     POINT_LAYER_FOR( Eco2_User ), Edge_Cuts, ZONE_LAYER_FOR( Edge_Cuts ), POINT_LAYER_FOR( Edge_Cuts ), Margin,
@@ -111,7 +111,10 @@ const int GAL_LAYER_ORDER[] = {
 
     LAYER_FP_TEXT, LAYER_FP_REFERENCES, LAYER_FP_VALUES,
 
-    LAYER_RATSNEST, LAYER_ANCHOR, LAYER_POINTS, LAYER_LOCKED_ITEM_SHADOW, LAYER_VIA_HOLES, LAYER_VIA_HOLEWALLS,
+    LAYER_SUBGRIDS,
+
+    LAYER_RATSNEST, LAYER_ANCHOR, LAYER_POINTS, LAYER_VIA_STITCHING, LAYER_LOCKED_ITEM_SHADOW, LAYER_CONSTRAINT_SHADOW,
+    LAYER_VIA_HOLES, LAYER_VIA_HOLEWALLS,
     LAYER_PAD_PLATEDHOLES, LAYER_PAD_HOLEWALLS, LAYER_NON_PLATEDHOLES, LAYER_VIA_THROUGH, LAYER_VIA_BLIND,
     LAYER_VIA_BURIED, LAYER_VIA_MICROVIA,
 
@@ -187,6 +190,8 @@ const int GAL_LAYER_ORDER[] = {
     CLEARANCE_LAYER_FOR( B_Cu ), POINT_LAYER_FOR( B_Cu ), B_Cu, ZONE_LAYER_FOR( B_Cu ), B_Mask,
     ZONE_LAYER_FOR( B_Mask ), B_SilkS, ZONE_LAYER_FOR( B_SilkS ), B_Paste, ZONE_LAYER_FOR( B_Paste ), B_Adhes,
     ZONE_LAYER_FOR( B_Adhes ), B_CrtYd, ZONE_LAYER_FOR( B_CrtYd ), B_Fab, ZONE_LAYER_FOR( B_Fab ),
+
+    LAYER_ROUTER_PREVIEW_SHADOW,
 
     BITMAP_LAYER_FOR( Dwgs_User ), BITMAP_LAYER_FOR( Cmts_User ), BITMAP_LAYER_FOR( Eco1_User ),
     BITMAP_LAYER_FOR( Eco2_User ), BITMAP_LAYER_FOR( Edge_Cuts ), BITMAP_LAYER_FOR( Margin ),
@@ -286,6 +291,11 @@ void PCB_DRAW_PANEL_GAL::DisplayBoard( BOARD* aBoard, PROGRESS_REPORTER* aReport
 
     for( BOARD_ITEM* item : aBoard->GetItemSet() )
     {
+        // Geometry-free items (constraints) are never rendered; VIEW::Add would stamp their
+        // view data on an empty layer set and risk a later "already in a different view" assert.
+        if( item->Type() == PCB_CONSTRAINT_T )
+            continue;
+
         viewItems.push_back( item );
 
         if( item->Type() == PCB_FOOTPRINT_T )
@@ -293,7 +303,8 @@ void PCB_DRAW_PANEL_GAL::DisplayBoard( BOARD* aBoard, PROGRESS_REPORTER* aReport
             static_cast<FOOTPRINT*>( item )->RunOnChildren(
                     [&viewItems]( BOARD_ITEM* child )
                     {
-                        viewItems.push_back( child );
+                        if( child->Type() != PCB_CONSTRAINT_T )
+                            viewItems.push_back( child );
                     },
                     RECURSE_MODE::NO_RECURSE );
         }
@@ -306,10 +317,36 @@ void PCB_DRAW_PANEL_GAL::DisplayBoard( BOARD* aBoard, PROGRESS_REPORTER* aReport
 
     // Ratsnest
     if( !aBoard->IsFootprintHolder() )
+        addRatsnest( aBoard->GetConnectivity() );
+}
+
+
+void PCB_DRAW_PANEL_GAL::addRatsnest( std::shared_ptr<CONNECTIVITY_DATA> aConnectivity )
+{
+    // A retained scene caches the board's lines, so the lines of moving items, which change every
+    // frame, get their own overlay item
+    if( m_gal->HasRetainedScene() )
     {
-        m_ratsnest = std::make_unique<RATSNEST_VIEW_ITEM>( aBoard->GetConnectivity() );
-        m_view->Add( m_ratsnest.get() );
+        m_ratsnest = std::make_unique<RATSNEST_VIEW_ITEM>( aConnectivity, RATSNEST_VIEW_ITEM::PART::BOARD );
+        m_localRatsnest = std::make_unique<RATSNEST_VIEW_ITEM>( aConnectivity, RATSNEST_VIEW_ITEM::PART::LOCAL );
+        m_view->Add( m_localRatsnest.get() );
     }
+    else
+    {
+        m_ratsnest = std::make_unique<RATSNEST_VIEW_ITEM>( aConnectivity );
+        m_localRatsnest.reset();
+    }
+
+    m_view->Add( m_ratsnest.get() );
+}
+
+
+void PCB_DRAW_PANEL_GAL::beforeRedraw()
+{
+    // Nothing else updates the cached board lines when a move starts or ends, a highlight changes
+    // or a display option changes
+    if( m_localRatsnest && m_ratsnest->BoardInputsChanged( m_view ) )
+        m_view->Update( m_ratsnest.get() );
 }
 
 
@@ -341,7 +378,76 @@ void PCB_DRAW_PANEL_GAL::UpdateColors()
 }
 
 
+void PCB_DRAW_PANEL_GAL::prepareGridSources()
+{
+    std::vector<KIGFX::GRID_SOURCE> sources;
+
+    BOARD* board = nullptr;
+
+    if( PCB_BASE_FRAME* frame = dynamic_cast<PCB_BASE_FRAME*>( GetParentEDAFrame() ) )
+        board = frame->GetBoard();
+
+    // The "Grid Items" object visibility toggle hides the rendered grid
+    // content; the items themselves (selection decorations, snap) follow
+    // the same flag at their own sites.
+    if( !board || !board->IsElementVisible( LAYER_SUBGRIDS ) )
+    {
+        m_gal->SetGridSources( std::move( sources ) );
+        return;
+    }
+
+    // Grid content color comes from the "Grid Items" entry of the color
+    // theme, falling back to the global grid color.
+    COLOR4D gridItemColor = m_gal->GetGridColor();
+
+    if( PCB_BASE_FRAME* frame = dynamic_cast<PCB_BASE_FRAME*>( GetParentEDAFrame() ) )
+    {
+        if( COLOR_SETTINGS* cs = frame->GetColorSettings() )
+            gridItemColor = cs->GetColor( LAYER_SUBGRIDS );
+    }
+
+    for( BOARD_ITEM* item : board->Drawings() )
+    {
+        if( item->Type() != PCB_GRID_ITEM_T )
+            continue;
+
+        PCB_GRID_ITEM* grid = static_cast<PCB_GRID_ITEM*>( item );
+
+        // Priority 0 is the background grid's; a grid item must never sink behind it.
+        wxASSERT( grid->GetAssignedPriority() > 0 );
+
+        KIGFX::GRID_SOURCE src;
+        static_cast<GRID_GEOMETRY&>( src ) = grid->AsGridGeometry();
+
+        // Pitch is a loop step in the renderer; the spacing setters keep it positive.
+        wxASSERT( src.pitch.x > 0.0 && src.pitch.y > 0.0 );
+
+        src.tick = grid->GetTickInterval();
+        src.highlighted = grid->IsSelected();
+        src.snapCursor = grid->Affects().cursor && !grid->IsSelected();
+        src.color = gridItemColor;
+        src.style = m_gal->GetGridStyle(); // inherit display style
+
+        sources.push_back( src );
+    }
+
+    m_gal->SetGridSources( std::move( sources ) );
+}
+
+
 void PCB_DRAW_PANEL_GAL::SetHighContrastLayer( PCB_LAYER_ID aLayer )
+{
+    applyHighContrastLayer( aLayer, false );
+}
+
+
+void PCB_DRAW_PANEL_GAL::ChangeHighContrastLayer( PCB_LAYER_ID aLayer )
+{
+    applyHighContrastLayer( aLayer, true );
+}
+
+
+void PCB_DRAW_PANEL_GAL::applyHighContrastLayer( PCB_LAYER_ID aLayer, bool aOnlyLayerChanged )
 {
     // Set display settings for high contrast mode
     KIGFX::RENDER_SETTINGS* rSettings = m_view->GetPainter()->GetSettings();
@@ -371,11 +477,12 @@ void PCB_DRAW_PANEL_GAL::SetHighContrastLayer( PCB_LAYER_ID aLayer )
                 LAYER_VIA_THROUGH, LAYER_VIA_BLIND, LAYER_VIA_BURIED, LAYER_VIA_MICROVIA, LAYER_VIA_HOLES,
                 LAYER_VIA_HOLEWALLS,
                 LAYER_DRC_ERROR, LAYER_DRC_WARNING, LAYER_DRC_EXCLUSION, LAYER_MARKER_SHADOWS,
-                LAYER_DRC_SHAPES,
                 LAYER_SELECT_OVERLAY, LAYER_GP_OVERLAY,
+                LAYER_ROUTER_PREVIEW_SHADOW, LAYER_ROUTER_PREVIEW_COLLISION,
                 LAYER_RATSNEST, LAYER_CURSOR,
                 LAYER_ANCHOR,
-                LAYER_LOCKED_ITEM_SHADOW
+                LAYER_LOCKED_ITEM_SHADOW,
+                LAYER_CONSTRAINT_SHADOW
         };
 
         for( int i : layers )
@@ -395,7 +502,50 @@ void PCB_DRAW_PANEL_GAL::SetHighContrastLayer( PCB_LAYER_ID aLayer )
         }
     }
 
-    m_view->UpdateAllLayersColor();
+    // High contrast hides and shows items as well as recolouring them
+    const bool contrast = rSettings->GetHighContrast();
+    auto*      pcbSettings = static_cast<KIGFX::PCB_RENDER_SETTINGS*>( rSettings );
+    const bool hidden = contrast && pcbSettings->m_ContrastModeDisplay == HIGH_CONTRAST_MODE::HIDDEN;
+
+    // Only a pure colour pass can be deferred. With contrast on, the branch below also
+    // changes visibility.
+    if( m_suppressRecolor && !contrast && !m_highContrastShown )
+    {
+        m_highContrastShown = contrast;
+        m_highContrastHidden = hidden;
+        m_recolorDeferred = true;
+        return;
+    }
+
+    // Without high contrast only an active mask layer changes item colours
+    if( aOnlyLayerChanged && !contrast && !m_highContrastShown && m_coloredLayer != UNDEFINED_LAYER
+        && !IsSolderMaskLayer( m_coloredLayer ) && !IsSolderMaskLayer( aLayer ) )
+    {
+        return;
+    }
+
+    // Layers the canvas fades keep their item colours, unless high contrast hides inactive layers
+    // now or did at the last switch
+    if( aOnlyLayerChanged && pcbSettings->HasCanvasFadedLayers() && !hidden && !m_highContrastHidden )
+    {
+        m_view->UpdateLayersColor( contrast || m_highContrastShown,
+                                   [pcbSettings]( int aViewLayer )
+                                   {
+                                       return !pcbSettings->IsCanvasFadedLayer( aViewLayer );
+                                   } );
+    }
+    else if( contrast || m_highContrastShown )
+    {
+        m_view->UpdateAllLayersColorAndVisibility();
+    }
+    else
+    {
+        m_view->UpdateAllLayersColor();
+    }
+
+    m_coloredLayer = aLayer;
+    m_highContrastShown = contrast;
+    m_highContrastHidden = hidden;
 }
 
 
@@ -407,11 +557,14 @@ void PCB_DRAW_PANEL_GAL::SetTopLayer( PCB_LAYER_ID aLayer )
 
     // Layers that should always have on-top attribute enabled
     const std::vector<int> layers = {
-        LAYER_VIA_THROUGH,     LAYER_VIA_BLIND,       LAYER_VIA_BURIED,    LAYER_VIA_MICROVIA,    LAYER_VIA_HOLES,
-        LAYER_VIA_HOLEWALLS,   LAYER_PAD_PLATEDHOLES, LAYER_PAD_HOLEWALLS, LAYER_NON_PLATEDHOLES, LAYER_PAD_NETNAMES,
-        LAYER_VIA_NETNAMES,    LAYER_SELECT_OVERLAY,  LAYER_GP_OVERLAY,    LAYER_RATSNEST,        LAYER_ANCHOR,
-        LAYER_DRC_HIGHLIGHTED, LAYER_DRC_ERROR,       LAYER_DRC_WARNING,   LAYER_DRC_EXCLUSION,   LAYER_MARKER_SHADOWS,
-        LAYER_DRC_SHAPES,      LAYER_CONFLICTS_SHADOW
+        LAYER_VIA_THROUGH,           LAYER_VIA_BLIND,                LAYER_VIA_BURIED,
+        LAYER_VIA_MICROVIA,          LAYER_VIA_HOLES,                LAYER_VIA_HOLEWALLS,
+        LAYER_PAD_PLATEDHOLES,       LAYER_PAD_HOLEWALLS,            LAYER_NON_PLATEDHOLES,
+        LAYER_PAD_NETNAMES,          LAYER_VIA_NETNAMES,             LAYER_SELECT_OVERLAY,
+        LAYER_GP_OVERLAY,            LAYER_ROUTER_PREVIEW_SHADOW,    LAYER_ROUTER_PREVIEW_COLLISION,
+        LAYER_RATSNEST,              LAYER_ANCHOR,                   LAYER_DRC_HIGHLIGHTED,
+        LAYER_DRC_ERROR,             LAYER_DRC_WARNING,              LAYER_DRC_EXCLUSION,
+        LAYER_MARKER_SHADOWS,        LAYER_CONFLICTS_SHADOW,         LAYER_CONSTRAINT_SHADOW
     };
 
     for( auto layer : layers )
@@ -493,56 +646,81 @@ void PCB_DRAW_PANEL_GAL::SetTopLayer( PCB_LAYER_ID aLayer )
 
 void PCB_DRAW_PANEL_GAL::SyncLayersVisibility( const BOARD* aBoard )
 {
+    PCB_LAYER_ID    activeLayer = UNDEFINED_LAYER;
+    PCB_BASE_FRAME* frame = dynamic_cast<PCB_BASE_FRAME*>( GetParentEDAFrame() );
+
+    // A preview canvas edits no layer, so it shows no clearance outlines
+    if( frame && frame->GetCanvas() == this )
+        activeLayer = frame->GetActiveLayer();
+
+    SyncLayersVisibility( *m_view, aBoard, activeLayer );
+}
+
+
+void PCB_DRAW_PANEL_GAL::SyncLayersVisibility( KIGFX::VIEW& aView, const BOARD* aBoard, PCB_LAYER_ID aActiveLayer )
+{
     // Load layer & elements visibility settings
     for( int i = 0; i < PCB_LAYER_ID_COUNT; ++i )
-        m_view->SetLayerVisible( i, aBoard->IsLayerVisible( PCB_LAYER_ID( i ) ) );
+        aView.SetLayerVisible( i, aBoard->IsLayerVisible( PCB_LAYER_ID( i ) ) );
 
     for( GAL_LAYER_ID i = GAL_LAYER_ID_START; i < GAL_LAYER_ID_END; ++i )
-        m_view->SetLayerVisible( i, aBoard->IsElementVisible( i ) );
+        aView.SetLayerVisible( i, aBoard->IsElementVisible( i ) );
 
     // Via layers controlled by dependencies
-    m_view->SetLayerVisible( LAYER_VIA_MICROVIA, true );
-    m_view->SetLayerVisible( LAYER_VIA_BLIND, true );
-    m_view->SetLayerVisible( LAYER_VIA_BURIED, true );
-    m_view->SetLayerVisible( LAYER_VIA_THROUGH, true );
+    aView.SetLayerVisible( LAYER_VIA_MICROVIA, true );
+    aView.SetLayerVisible( LAYER_VIA_BLIND, true );
+    aView.SetLayerVisible( LAYER_VIA_BURIED, true );
+    aView.SetLayerVisible( LAYER_VIA_THROUGH, true );
 
     // Always enable netname layers, as their visibility is controlled by layer dependencies
     for( int i = NETNAMES_LAYER_ID_START; i < NETNAMES_LAYER_ID_END; ++i )
-        m_view->SetLayerVisible( i, true );
+        aView.SetLayerVisible( i, true );
 
     for( int i = LAYER_ZONE_START; i < LAYER_ZONE_END; i++ )
-        m_view->SetLayerVisible( i, true );
+        aView.SetLayerVisible( i, true );
 
     for( int i = LAYER_PAD_COPPER_START; i < LAYER_PAD_COPPER_END; i++ )
-        m_view->SetLayerVisible( i, true );
+        aView.SetLayerVisible( i, true );
 
     for( int i = LAYER_VIA_COPPER_START; i < LAYER_VIA_COPPER_END; i++ )
-        m_view->SetLayerVisible( i, true );
+        aView.SetLayerVisible( i, true );
 
+    // Holes draw their drill map symbols here. Whether anything appears is governed by the
+    // documentation layer these depend on, not by this flag
+    for( int i = LAYER_DRILL_SYMBOL_START; i < LAYER_DRILL_SYMBOL_END; i++ )
+        aView.SetLayerVisible( i, true );
+
+    // Clearance outlines show for the copper layer being edited alone. Every caller that applies a
+    // board's visibility has to leave that one on, or a canvas switch or a layer preset drops the
+    // outlines until the active layer next changes.
     for( int i = LAYER_CLEARANCE_START; i < LAYER_CLEARANCE_END; i++ )
-        m_view->SetLayerVisible( i, false );
+        aView.SetLayerVisible( i, false );
+
+    if( IsCopperLayer( aActiveLayer ) )
+        aView.SetLayerVisible( CLEARANCE_LAYER_FOR( aActiveLayer ), true );
 
     for( int i = LAYER_POINT_START; i < LAYER_POINT_END; i++ )
-        m_view->SetLayerVisible( i, true );
+        aView.SetLayerVisible( i, true );
 
     for( int i = LAYER_BITMAP_START; i < LAYER_BITMAP_END; i++ )
-        m_view->SetLayerVisible( i, true );
+        aView.SetLayerVisible( i, true );
 
     for( int i = LAYER_UI_START; i < LAYER_UI_END; i++ )
-        m_view->SetLayerVisible( i, true );
+        aView.SetLayerVisible( i, true );
 
     // Enable some layers that are GAL specific
-    m_view->SetLayerVisible( LAYER_PAD_PLATEDHOLES, true );
-    m_view->SetLayerVisible( LAYER_NON_PLATEDHOLES, true );
-    m_view->SetLayerVisible( LAYER_PAD_HOLEWALLS, true );
-    m_view->SetLayerVisible( LAYER_VIA_HOLES, true );
-    m_view->SetLayerVisible( LAYER_VIA_HOLEWALLS, true );
-    m_view->SetLayerVisible( LAYER_GP_OVERLAY, true );
-    m_view->SetLayerVisible( LAYER_SELECT_OVERLAY, true );
-    m_view->SetLayerVisible( LAYER_RATSNEST, true );
-    m_view->SetLayerVisible( LAYER_MARKER_SHADOWS, true );
-    m_view->SetLayerVisible( LAYER_DRC_SHAPES, true );
-    m_view->SetLayerVisible( LAYER_DRC_HIGHLIGHTED, true );
+    aView.SetLayerVisible( LAYER_PAD_PLATEDHOLES, true );
+    aView.SetLayerVisible( LAYER_NON_PLATEDHOLES, true );
+    aView.SetLayerVisible( LAYER_PAD_HOLEWALLS, true );
+    aView.SetLayerVisible( LAYER_VIA_HOLES, true );
+    aView.SetLayerVisible( LAYER_VIA_HOLEWALLS, true );
+    aView.SetLayerVisible( LAYER_GP_OVERLAY, true );
+    aView.SetLayerVisible( LAYER_SELECT_OVERLAY, true );
+    aView.SetLayerVisible( LAYER_RATSNEST, true );
+    aView.SetLayerVisible( LAYER_MARKER_SHADOWS, true );
+    aView.SetLayerVisible( LAYER_DRC_HIGHLIGHTED, true );
+    aView.SetLayerVisible( LAYER_ROUTER_PREVIEW_SHADOW, true );
+    aView.SetLayerVisible( LAYER_ROUTER_PREVIEW_COLLISION, true );
 }
 
 
@@ -593,24 +771,7 @@ void PCB_DRAW_PANEL_GAL::OnShow()
     if( !IsDialogPreview() )
         frame = dynamic_cast<PCB_BASE_FRAME*>( GetParentEDAFrame() );
 
-    try
-    {
-        // Check if the current rendering back end can be properly initialized
-        m_view->UpdateItems();
-    }
-    catch( const std::runtime_error& e )
-    {
-        DisplayError( GetParent(), e.what() );
-
-        // Use the fallback if we have one
-        if( GAL_FALLBACK != m_backend )
-        {
-            SwitchBackend( GAL_FALLBACK );
-
-            if( frame )
-                frame->ActivateGalCanvas();
-        }
-    }
+    EDA_DRAW_PANEL_GAL::OnShow();
 
     if( frame )
     {
@@ -625,7 +786,7 @@ void PCB_DRAW_PANEL_GAL::OnShow()
 }
 
 
-void PCB_DRAW_PANEL_GAL::setDefaultLayerOrder()
+void ApplyPcbGalLayerOrder( KIGFX::VIEW* aView )
 {
     for( int i = 0; (unsigned) i < sizeof( GAL_LAYER_ORDER ) / sizeof( int ); ++i )
     {
@@ -635,12 +796,80 @@ void PCB_DRAW_PANEL_GAL::setDefaultLayerOrder()
         // MW: Gross hack to make SetTopLayer bring the correct bitmap layer to
         // the top of the other bitmaps, but still below all the other layers
         if( layer >= LAYER_BITMAP_START && layer < LAYER_BITMAP_END )
-            m_view->SetLayerOrder( layer, i - KIGFX::VIEW::TOP_LAYER_MODIFIER, false );
+            aView->SetLayerOrder( layer, i - KIGFX::VIEW::TOP_LAYER_MODIFIER, false );
         else
-            m_view->SetLayerOrder( layer, i, false );
+            aView->SetLayerOrder( layer, i, false );
     }
 
-    m_view->SortOrderedLayers();
+    // Drill symbol layers are not listed in the table above. Each one draws with the
+    // documentation layer whose map owns it
+    for( int i = 0; i < PCB_LAYER_ID_COUNT; ++i )
+    {
+        const PCB_LAYER_ID boardLayer = static_cast<PCB_LAYER_ID>( i );
+
+        aView->SetLayerOrder( DRILL_SYMBOL_LAYER_FOR( boardLayer ),
+                              aView->GetLayerOrder( boardLayer ), false );
+    }
+
+    aView->SortOrderedLayers();
+}
+
+
+void ApplyPcbGalLayerDeps( KIGFX::VIEW* aView )
+{
+    for( int layer : GAL_LAYER_ORDER )
+    {
+        wxASSERT( layer < KIGFX::VIEW::VIEW_MAX_LAYERS );
+
+        if( IsCopperLayer( layer ) )
+        {
+            aView->SetRequired( ZONE_LAYER_FOR( layer ), layer );
+            aView->SetRequired( PAD_COPPER_LAYER_FOR( layer ), layer );
+            aView->SetRequired( VIA_COPPER_LAYER_FOR( layer ), layer );
+            aView->SetRequired( CLEARANCE_LAYER_FOR( layer ), layer );
+            aView->SetRequired( POINT_LAYER_FOR( layer ), layer );
+            aView->SetRequired( BITMAP_LAYER_FOR( layer ), layer );
+            aView->SetRequired( GetNetnameLayer( layer ), layer );
+            aView->SetRequired( DRILL_SYMBOL_LAYER_FOR( layer ), layer );
+        }
+        else if( IsNonCopperLayer( layer ) )
+        {
+            aView->SetRequired( POINT_LAYER_FOR( layer ), layer );
+            aView->SetRequired( ZONE_LAYER_FOR( layer ), layer );
+            aView->SetRequired( BITMAP_LAYER_FOR( layer ), layer );
+            aView->SetRequired( DRILL_SYMBOL_LAYER_FOR( layer ), layer );
+        }
+        else if( IsNetnameLayer( layer ) )
+        {
+            aView->SetLayerDisplayOnly( layer );
+        }
+    }
+
+    aView->SetRequired( LAYER_PAD_NETNAMES, LAYER_PADS );
+
+    // The anchor is sized from the zoom at draw time, so a cached copy scales with the view
+    aView->SetLayerTarget( LAYER_ANCHOR, KIGFX::TARGET_NONCACHED );
+    aView->SetLayerDisplayOnly( LAYER_ANCHOR );
+
+    // Holes can be independent of their host objects (cf: printing drill marks)
+    aView->SetRequired( LAYER_VIA_HOLES, LAYER_VIAS );
+    aView->SetRequired( LAYER_VIA_HOLEWALLS, LAYER_VIAS );
+    aView->SetRequired( LAYER_PAD_PLATEDHOLES, LAYER_PADS );
+    aView->SetRequired( LAYER_PAD_HOLEWALLS, LAYER_PADS );
+    aView->SetRequired( LAYER_NON_PLATEDHOLES, LAYER_PADS );
+
+    // Via visibility
+    aView->SetRequired( LAYER_VIA_MICROVIA, LAYER_VIAS );
+    aView->SetRequired( LAYER_VIA_BLIND, LAYER_VIAS );
+    aView->SetRequired( LAYER_VIA_BURIED, LAYER_VIAS );
+    aView->SetRequired( LAYER_VIA_THROUGH, LAYER_VIAS );
+    aView->SetRequired( LAYER_VIA_NETNAMES, LAYER_VIAS );
+}
+
+
+void PCB_DRAW_PANEL_GAL::setDefaultLayerOrder()
+{
+    ApplyPcbGalLayerOrder( m_view );
 }
 
 
@@ -648,7 +877,21 @@ bool PCB_DRAW_PANEL_GAL::SwitchBackend( GAL_TYPE aGalType )
 {
     bool rv = EDA_DRAW_PANEL_GAL::SwitchBackend( aGalType );
     setDefaultLayerDeps();
-    m_gal->SetWorldUnitLength( 1e-9 /* 1 nm */ / 0.0254 /* 1 inch in meters */ );
+    m_gal->SetWorldUnitLength( PCB_WORLD_UNIT );
+
+    // Whether the ratsnest is split depends on the canvas
+    if( m_ratsnest && ( m_localRatsnest != nullptr ) != m_gal->HasRetainedScene() )
+    {
+        std::shared_ptr<CONNECTIVITY_DATA> connectivity = m_ratsnest->GetConnectivity();
+
+        m_view->Remove( m_ratsnest.get() );
+
+        if( m_localRatsnest )
+            m_view->Remove( m_localRatsnest.get() );
+
+        addRatsnest( connectivity );
+    }
+
     return rv;
 }
 
@@ -657,6 +900,9 @@ void PCB_DRAW_PANEL_GAL::RedrawRatsnest()
 {
     if( m_ratsnest )
         m_view->Update( m_ratsnest.get() );
+
+    if( m_localRatsnest )
+        m_view->Update( m_localRatsnest.get() );
 }
 
 
@@ -671,87 +917,75 @@ BOX2I PCB_DRAW_PANEL_GAL::GetDefaultViewBBox() const
 
 void PCB_DRAW_PANEL_GAL::setDefaultLayerDeps()
 {
-    // caching makes no sense for Cairo and other software renderers
-    auto target = m_backend == GAL_TYPE_OPENGL ? KIGFX::TARGET_CACHED : KIGFX::TARGET_NONCACHED;
+    // Cairo keeps cached groups in screen coordinates, so caching makes no sense for it
+    auto target = IsAccelerated( m_backend ) ? KIGFX::TARGET_CACHED : KIGFX::TARGET_NONCACHED;
+
+    // Anything not cached is composited above the whole retained scene, which would put reference
+    // images over the zones
+    const KIGFX::RENDER_TARGET bitmapTarget = ( m_gal && m_gal->HasRetainedScene() ) ? KIGFX::TARGET_CACHED
+                                                                                      : KIGFX::TARGET_NONCACHED;
 
     for( int i = 0; i < KIGFX::VIEW::VIEW_MAX_LAYERS; i++ )
         m_view->SetLayerTarget( i, target );
 
-    for( int i = 0; (unsigned) i < sizeof( GAL_LAYER_ORDER ) / sizeof( int ); ++i )
+    // A map's offset changes while its hole owners do not. Rebuilding every drilled pad and
+    // via on each mouse event makes dragging scale with the board's hole count.
+    for( int i = LAYER_DRILL_SYMBOL_START; i < LAYER_DRILL_SYMBOL_END; ++i )
+        m_view->SetLayerTarget( i, KIGFX::TARGET_NONCACHED );
+
+    for( int layer : GAL_LAYER_ORDER )
     {
-        int layer = GAL_LAYER_ORDER[i];
-        wxASSERT( layer < KIGFX::VIEW::VIEW_MAX_LAYERS );
-
-        // Set layer display dependencies & targets
-        if( IsCopperLayer( layer ) )
-        {
-            m_view->SetRequired( ZONE_LAYER_FOR( layer ), layer );
-            m_view->SetRequired( PAD_COPPER_LAYER_FOR( layer ), layer );
-            m_view->SetRequired( VIA_COPPER_LAYER_FOR( layer ), layer );
-            m_view->SetRequired( CLEARANCE_LAYER_FOR( layer ), layer );
-            m_view->SetRequired( POINT_LAYER_FOR( layer ), layer );
-
-            m_view->SetRequired( BITMAP_LAYER_FOR( layer ), layer );
-            m_view->SetLayerTarget( BITMAP_LAYER_FOR( layer ), KIGFX::TARGET_NONCACHED );
-            m_view->SetRequired( GetNetnameLayer( layer ), layer );
-        }
-        else if( IsNonCopperLayer( layer ) )
-        {
-            m_view->SetRequired( POINT_LAYER_FOR( layer ), layer );
-            m_view->SetRequired( ZONE_LAYER_FOR( layer ), layer );
-            m_view->SetLayerTarget( BITMAP_LAYER_FOR( layer ), KIGFX::TARGET_NONCACHED );
-            m_view->SetRequired( BITMAP_LAYER_FOR( layer ), layer );
-        }
-        else if( IsNetnameLayer( layer ) )
-        {
-            m_view->SetLayerDisplayOnly( layer );
-        }
+        if( IsCopperLayer( layer ) || IsNonCopperLayer( layer ) )
+            m_view->SetLayerTarget( BITMAP_LAYER_FOR( layer ), bitmapTarget );
     }
 
-    m_view->SetLayerTarget( LAYER_ANCHOR, KIGFX::TARGET_NONCACHED );
-    m_view->SetLayerDisplayOnly( LAYER_ANCHOR );
+    ApplyPcbGalLayerDeps( m_view );
 
     // Use TARGET_OVERLAY for LAYER_CONFLICTS_SHADOW, it is for items
     // that may change while the view stays the same.
     m_view->SetLayerTarget( LAYER_CONFLICTS_SHADOW, KIGFX::TARGET_OVERLAY );
 
+    // Constraint shadow drawn under item like locked-item shadow
+    // kept on cached target not overlay and re-cached on set change
     m_view->SetLayerDisplayOnly( LAYER_LOCKED_ITEM_SHADOW );
     m_view->SetLayerDisplayOnly( LAYER_CONFLICTS_SHADOW );
+    m_view->SetLayerDisplayOnly( LAYER_CONSTRAINT_SHADOW );
     m_view->SetLayerDisplayOnly( LAYER_BOARD_OUTLINE_AREA );
-
-    // Some more required layers settings
-    m_view->SetRequired( LAYER_PAD_NETNAMES, LAYER_PADS );
-
-    // Holes can be independent of their host objects (cf: printing drill marks)
-    m_view->SetRequired( LAYER_VIA_HOLES, LAYER_VIAS );
-    m_view->SetRequired( LAYER_VIA_HOLEWALLS, LAYER_VIAS );
-    m_view->SetRequired( LAYER_PAD_PLATEDHOLES, LAYER_PADS );
-    m_view->SetRequired( LAYER_PAD_HOLEWALLS, LAYER_PADS );
-    m_view->SetRequired( LAYER_NON_PLATEDHOLES, LAYER_PADS );
-
-    // Via visibility
-    m_view->SetRequired( LAYER_VIA_MICROVIA, LAYER_VIAS );
-    m_view->SetRequired( LAYER_VIA_BLIND, LAYER_VIAS );
-    m_view->SetRequired( LAYER_VIA_BURIED, LAYER_VIAS );
-    m_view->SetRequired( LAYER_VIA_THROUGH, LAYER_VIAS );
-    m_view->SetRequired( LAYER_VIA_NETNAMES, LAYER_VIAS );
 
     m_view->SetLayerTarget( LAYER_SELECT_OVERLAY, KIGFX::TARGET_OVERLAY );
     m_view->SetLayerDisplayOnly( LAYER_SELECT_OVERLAY ) ;
     m_view->SetLayerTarget( LAYER_GP_OVERLAY, KIGFX::TARGET_OVERLAY );
     m_view->SetLayerDisplayOnly( LAYER_GP_OVERLAY ) ;
-    m_view->SetLayerTarget( LAYER_RATSNEST, KIGFX::TARGET_OVERLAY );
+    // Non-cached so the clearance halo lands behind copper on every backend
+    m_view->SetLayerTarget( LAYER_ROUTER_PREVIEW_SHADOW, KIGFX::TARGET_NONCACHED );
+    m_view->SetLayerDisplayOnly( LAYER_ROUTER_PREVIEW_SHADOW );
+    m_view->SetLayerTarget( LAYER_ROUTER_PREVIEW_COLLISION, KIGFX::TARGET_OVERLAY );
+    m_view->SetLayerDisplayOnly( LAYER_ROUTER_PREVIEW_COLLISION );
+
+    // A retained scene caches the board's ratsnest, see addRatsnest()
+    const bool cachedRatsnest = m_gal && m_gal->HasRetainedScene();
+
+    m_view->SetLayerTarget( LAYER_RATSNEST, cachedRatsnest ? KIGFX::TARGET_CACHED : KIGFX::TARGET_OVERLAY );
     m_view->SetLayerDisplayOnly( LAYER_RATSNEST );
+
+    if( cachedRatsnest )
+    {
+        m_view->SetRequired( RATSNEST_VIEW_ITEM::LOCAL_LAYER, LAYER_RATSNEST );
+
+        // Blended as on the legacy overlay
+        m_gal->SetSceneLayerOverlayAlpha( LAYER_RATSNEST );
+    }
 
     m_view->SetLayerTarget( LAYER_DRC_ERROR, KIGFX::TARGET_OVERLAY );
     m_view->SetLayerTarget( LAYER_DRC_WARNING, KIGFX::TARGET_OVERLAY );
     m_view->SetLayerTarget( LAYER_DRC_EXCLUSION, KIGFX::TARGET_OVERLAY );
+    m_view->SetLayerTarget( LAYER_DRC_HIGHLIGHTED, KIGFX::TARGET_OVERLAY );
     m_view->SetLayerTarget( LAYER_MARKER_SHADOWS, KIGFX::TARGET_OVERLAY );
     m_view->SetLayerDisplayOnly( LAYER_MARKER_SHADOWS );
-    m_view->SetLayerTarget( LAYER_DRC_SHAPES, KIGFX::TARGET_OVERLAY );
-    m_view->SetLayerDisplayOnly( LAYER_DRC_SHAPES );    // markers can't be selected through shapes
 
-    m_view->SetLayerTarget( LAYER_DRAWINGSHEET, KIGFX::TARGET_NONCACHED );
+    // A retained scene keeps the sheet with the board rather than redrawing it on every pan
+    m_view->SetLayerTarget( LAYER_DRAWINGSHEET, ( m_gal && m_gal->HasRetainedScene() ) ? KIGFX::TARGET_CACHED
+                                                                                        : KIGFX::TARGET_NONCACHED );
     m_view->SetLayerDisplayOnly( LAYER_DRAWINGSHEET ) ; // drawing sheet can't be selected
     m_view->SetLayerDisplayOnly( LAYER_GRID );          // grid can't be selected
 
@@ -760,6 +994,42 @@ void PCB_DRAW_PANEL_GAL::setDefaultLayerDeps()
         m_view->SetLayerTarget( i, KIGFX::TARGET_OVERLAY );
         m_view->SetLayerDisplayOnly( i );
     }
+
+    updateCanvasFadedLayers();
+}
+
+
+void PCB_DRAW_PANEL_GAL::updateCanvasFadedLayers()
+{
+    auto* settings = static_cast<KIGFX::PCB_RENDER_SETTINGS*>( m_view->GetPainter()->GetSettings() );
+    std::bitset<MAX_LAYERS_FOR_VIEW> layers;
+    std::bitset<MAX_LAYERS_FOR_VIEW> highlightLayers;
+
+    if( m_gal && m_gal->HasRetainedScene() )
+    {
+        for( int layer = 0; layer < PCB_LAYER_ID_COUNT; ++layer )
+        {
+            for( int viewLayer : { layer, static_cast<int>( ZONE_LAYER_FOR( layer ) ),
+                                   static_cast<int>( PAD_COPPER_LAYER_FOR( layer ) ),
+                                   static_cast<int>( VIA_COPPER_LAYER_FOR( layer ) ),
+                                   static_cast<int>( CLEARANCE_LAYER_FOR( layer ) ) } )
+            {
+                if( m_view->IsCached( viewLayer ) )
+                    layers.set( viewLayer );
+            }
+        }
+
+        // High contrast hides net names and dims holes per item, which a layer fade cannot do, but the
+        // net highlight dims them as a whole
+        for( int viewLayer = 0; viewLayer < MAX_LAYERS_FOR_VIEW; ++viewLayer )
+        {
+            if( ( IsNetnameLayer( viewLayer ) || IsHoleLayer( viewLayer ) ) && m_view->IsCached( viewLayer ) )
+                highlightLayers.set( viewLayer );
+        }
+    }
+
+    settings->SetCanvasFadedLayers( layers );
+    settings->SetHighlightFadedLayers( highlightLayers );
 }
 
 

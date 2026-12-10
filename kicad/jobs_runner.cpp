@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <common.h>
@@ -23,16 +23,21 @@
 #include <jobs_runner.h>
 #include <jobs/job_registry.h>
 #include <jobs/jobset.h>
+#include <jobs/job_special_archive.h>
 #include <jobs/job_special_copyfiles.h>
 #include <jobs/job_special_execute.h>
 #include <kiway.h>
 #include <kiway_mail.h>
+#include <paths.h>
+#include <project/project_archiver.h>
 #include <reporter.h>
 #include <optional>
 #include <wx/process.h>
 #include <wx/txtstrm.h>
 #include <wx/sstream.h>
 #include <wx/wfstream.h>
+#include <wx/mstream.h>
+#include <wx/tokenzr.h>
 #include <gestfich.h>
 
 JOBS_RUNNER::JOBS_RUNNER( KIWAY* aKiway, JOBSET* aJobsFile, PROJECT* aProject,
@@ -60,7 +65,7 @@ bool JOBS_RUNNER::RunJobsAllDestinations( bool aBail )
 int JOBS_RUNNER::runSpecialExecute( const JOBSET_JOB* aJob, REPORTER* aReporter, PROJECT* aProject )
 {
     JOB_SPECIAL_EXECUTE* specialJob = static_cast<JOB_SPECIAL_EXECUTE*>( aJob->m_job.get() );
-    wxString             cmd = ExpandEnvVarSubstitutions( specialJob->m_command, m_project );
+    wxString             cmd = ExpandExecuteCommand( specialJob->m_command, m_project );
 
     aReporter->Report( cmd, RPT_SEVERITY_INFO );
     aReporter->Report( wxEmptyString, RPT_SEVERITY_INFO );
@@ -68,59 +73,89 @@ int JOBS_RUNNER::runSpecialExecute( const JOBSET_JOB* aJob, REPORTER* aReporter,
     wxProcess process;
     process.Redirect();
 
-    // wxExecute with a string argument calls execvp() directly on Unix, bypassing the shell.
-    // This means glob expansion, pipes, and other shell features don't work for direct binaries.
-    // Use the array form of wxExecute to invoke a shell, passing the command as a single argument
-    // to avoid any quoting issues with shell metacharacters in the command string.
-#ifdef __WXMSW__
-    const wxString shell = wxS( "cmd.exe" );
-    const wxString shellFlag = wxS( "/c" );
-#else
-    const wxString shell = wxS( "/bin/sh" );
-    const wxString shellFlag = wxS( "-c" );
-#endif
-
-    const wchar_t* argv[] = { shell.wc_str(), shellFlag.wc_str(), cmd.wc_str(), nullptr };
-
-    // static cast required because wx uses `long` which is 64-bit on Linux but 32-bit on Windows
-    int result = static_cast<int>(
-            wxExecute( argv, wxEXEC_SYNC, &process ) );
+    int result = ExecuteCommandThroughShell( cmd, &process );
 
     wxInputStream* inputStream = process.GetInputStream();
     wxInputStream* errorStream = process.GetErrorStream();
 
+    // Reads wxInputStream into a wxMemoryBuffer
+    auto streamToBuf = []( wxInputStream& aIs )
+    {
+        wxMemoryOutputStream memOut;
+        aIs >> memOut;
+
+        wxMemoryBuffer buf;
+        buf.AppendData( memOut.GetOutputStreamBuffer()->GetBufferStart(),
+                        memOut.GetOutputStreamBuffer()->GetIntPosition() );
+
+        return buf;
+    };
+
     if( inputStream && errorStream )
     {
-        wxTextInputStream inputTextStream( *inputStream );
-        wxTextInputStream errorTextStream( *errorStream );
+        wxMemoryBuffer memInBuf = streamToBuf( *inputStream );
+        wxMemoryBuffer memErrBuf = streamToBuf( *errorStream );
 
-        while( !inputStream->Eof() )
-            aReporter->Report( inputTextStream.ReadLine(), RPT_SEVERITY_INFO );
+        if( !memInBuf.IsEmpty() )
+        {
+            wxString          str = wxString::FromUTF8( memInBuf, memInBuf.GetDataLen() );
+            wxStringTokenizer tokenizer( str, "\r\n" );
 
-        while( !errorStream->Eof() )
-            aReporter->Report( errorTextStream.ReadLine(), RPT_SEVERITY_ERROR );
+            while( tokenizer.HasMoreTokens() )
+                aReporter->Report( tokenizer.GetNextToken(), RPT_SEVERITY_INFO );
+        }
+
+        if( !memErrBuf.IsEmpty() )
+        {
+            wxString          str = wxString::FromUTF8( memErrBuf, memErrBuf.GetDataLen() );
+            wxStringTokenizer tokenizer( str, "\r\n" );
+
+            while( tokenizer.HasMoreTokens() )
+                aReporter->Report( tokenizer.GetNextToken(), RPT_SEVERITY_ERROR );
+        }
 
         if( specialJob->m_recordOutput )
         {
-            if( specialJob->GetConfiguredOutputPath().IsEmpty() )
+            wxFileName defaultLog( aJob->m_id );
+            defaultLog.SetExt( wxT( "log" ) );
+
+            // The default name is not stored, a saved jobset must not carry it
+            // A folder gets the default log name inside it
+            wxString logPath =
+                    specialJob->GetConfiguredOutputPath().IsEmpty()
+                            ? specialJob->ResolveOutputPath( defaultLog.GetFullPath(), false, aProject )
+                            : JOB::AppendDefaultFileName( specialJob->GetFullOutputPath( aProject ),
+                                                          defaultLog.GetFullName() );
+
+            bool logWritten = false;
+
+            if( PATHS::EnsurePathExists( logPath, true ) )
             {
-                wxFileName fn( aJob->m_id );
-                fn.SetExt( wxT( "log" ) );
-                specialJob->SetConfiguredOutputPath( fn.GetFullPath() );
+                wxFileOutputStream procOutput( logPath );
+
+                // A command that fails to launch reports on stderr only, leaving an empty log
+                logWritten = procOutput.IsOk() && procOutput.WriteAll( memInBuf, memInBuf.GetDataLen() )
+                             && procOutput.WriteAll( memErrBuf, memErrBuf.GetDataLen() ) && procOutput.Close();
             }
 
-            wxFFileOutputStream procOutput( specialJob->GetFullOutputPath( aProject ) );
-
-            if( !procOutput.IsOk() )
+            if( !logWritten )
+            {
+                wxString msg = wxString::Format( _( "Command finished but its output could not be written to '%s'" ),
+                                                 logPath );
+                aReporter->Report( msg, RPT_SEVERITY_ERROR );
                 return CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT;
-
-            inputStream->Reset();
-            *inputStream >> procOutput;
+            }
         }
     }
 
     if( specialJob->m_ignoreExitcode )
         return CLI::EXIT_CODES::OK;
+
+    if( result != CLI::EXIT_CODES::OK )
+    {
+        aReporter->Report( wxString::Format( _( "Command exited with code %d" ), result ),
+                           RPT_SEVERITY_ERROR );
+    }
 
     return result;
 }
@@ -129,19 +164,17 @@ int JOBS_RUNNER::runSpecialExecute( const JOBSET_JOB* aJob, REPORTER* aReporter,
 int JOBS_RUNNER::runSpecialCopyFiles( const JOB_SPECIAL_COPYFILES* aJob, PROJECT* aProject,
                                       std::vector<wxString>& aPathsWritten )
 {
-    wxString source = ExpandEnvVarSubstitutions( aJob->m_source, aProject );
+    wxString source = ResolveProjectPath( aJob->m_source, aProject );
 
     if( source.IsEmpty() )
         return CLI::EXIT_CODES::ERR_ARGS;
 
-    wxString   projectPath = aProject->GetProjectPath();
     wxFileName sourceFn( source );
-    sourceFn.MakeAbsolute( projectPath );
 
     wxFileName destFn( aJob->GetFullOutputPath( aProject ) );
 
     if( !aJob->m_dest.IsEmpty() )
-        destFn.AppendDir( aJob->m_dest );
+        destFn.AppendDir( ExpandPathVariables( aJob->m_dest, aProject ) );
 
     wxString errors;
     bool     success = CopyFilesOrDirectory( sourceFn.GetFullPath(), destFn.GetFullPath(), aJob->m_overwriteDest,
@@ -152,6 +185,31 @@ int JOBS_RUNNER::runSpecialCopyFiles( const JOB_SPECIAL_COPYFILES* aJob, PROJECT
 
     if( aJob->m_generateErrorOnNoCopy && aPathsWritten.empty() )
         return CLI::EXIT_CODES::ERR_UNKNOWN;
+
+    return CLI::EXIT_CODES::OK;
+}
+
+
+int JOBS_RUNNER::runSpecialArchive( const JOBSET_JOB* aJob, REPORTER* aReporter, PROJECT* aProject )
+{
+    JOB_SPECIAL_ARCHIVE* archiveJob = static_cast<JOB_SPECIAL_ARCHIVE*>( aJob->m_job.get() );
+
+    if( archiveJob->GetConfiguredOutputPath().IsEmpty() )
+        archiveJob->SetConfiguredOutputPath( wxT( "${PROJECTNAME}.zip" ) );
+
+    wxString zipFile = archiveJob->GetFullOutputPath( aProject );
+
+    if( !PATHS::EnsurePathExists( zipFile, true ) )
+    {
+        aReporter->Report( _( "Failed to create output directory\n" ), RPT_SEVERITY_ERROR );
+        return CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT;
+    }
+
+    if( !PROJECT_ARCHIVER::Archive( aProject->GetProjectPath(), zipFile, *aReporter, true,
+                                    archiveJob->m_includeExtraFiles ) )
+    {
+        return CLI::EXIT_CODES::ERR_UNKNOWN;
+    }
 
     return CLI::EXIT_CODES::OK;
 }
@@ -288,6 +346,16 @@ bool JOBS_RUNNER::RunJobsForDestination( JOBSET_DESTINATION* aDestination, bool 
                     pathsWithOverwriteDisallowed.insert( pathsWithOverwriteDisallowed.end(), pathsWritten.begin(),
                                                          pathsWritten.end() );
                 }
+            }
+            else if( job.m_job->GetType() == "special_archive" )
+            {
+                result = runSpecialArchive( &job, &isolatedReporter, m_project );
+            }
+            else
+            {
+                msg = wxString::Format( wxT( "Unsupported job type '%s'" ), job.m_type );
+                isolatedReporter.Report( msg, RPT_SEVERITY_ERROR );
+                result = CLI::EXIT_CODES::ERR_UNKNOWN;
             }
         }
 

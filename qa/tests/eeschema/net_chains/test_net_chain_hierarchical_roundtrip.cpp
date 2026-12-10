@@ -14,8 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * https://www.gnu.org/licenses/gpl-3.0.en.html
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <boost/test/unit_test.hpp>
@@ -63,6 +62,9 @@ struct NETCHAIN_HIER_ROUNDTRIP_FIXTURE
     ~NETCHAIN_HIER_ROUNDTRIP_FIXTURE()
     {
         m_schematic.reset();
+
+        // Release the project lock while its file still exists
+        m_settingsManager.UnloadProject( m_project, false );
 
         for( const wxString& file : m_tempFiles )
         {

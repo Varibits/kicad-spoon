@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 syntax = "proto3";
@@ -29,6 +29,16 @@ enum JobStatus
     JS_SUCCESS = 1;
     JS_WARNING = 2;
     JS_ERROR = 3;
+}
+
+// Anti-aliasing mode for raster plot outputs
+enum AntialiasingMode
+{
+    AAM_UNKNOWN = 0;
+    // No anti-aliasing
+    AAM_NONE = 1;
+    // Anti-aliasing (KiCad currently has only one AA mode)
+    AAM_STANDARD = 2;
 }
 
 message RunJobResponse

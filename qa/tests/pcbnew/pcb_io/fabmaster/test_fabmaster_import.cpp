@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -64,9 +60,7 @@ BOOST_AUTO_TEST_CASE( EmptyRefdesInPins )
     std::string dataPath =
             KI_TEST::GetPcbnewTestDataDir() + "plugins/fabmaster/cds2f_only_2_comp.txt";
 
-    std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
-
-    m_fabmasterPlugin.LoadBoard( dataPath, board.get(), nullptr );
+    std::unique_ptr<BOARD> board = m_fabmasterPlugin.LoadBoard( dataPath );
 
     BOOST_REQUIRE( board );
 
@@ -103,9 +97,7 @@ BOOST_AUTO_TEST_CASE( StaticShapesPreserved )
     std::string dataPath =
             KI_TEST::GetPcbnewTestDataDir() + "plugins/fabmaster/cds2f_14066-20316FBRD.txt";
 
-    std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
-
-    m_fabmasterPlugin.LoadBoard( dataPath, board.get(), nullptr );
+    std::unique_ptr<BOARD> board = m_fabmasterPlugin.LoadBoard( dataPath );
 
     BOOST_REQUIRE( board );
 
@@ -155,9 +147,7 @@ BOOST_AUTO_TEST_CASE( PadStackDifferentLayers )
     std::string dataPath =
             KI_TEST::GetPcbnewTestDataDir() + "plugins/fabmaster/cds2f_padstack_test.txt";
 
-    std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
-
-    m_fabmasterPlugin.LoadBoard( dataPath, board.get(), nullptr );
+    std::unique_ptr<BOARD> board = m_fabmasterPlugin.LoadBoard( dataPath );
 
     BOOST_REQUIRE( board );
     BOOST_REQUIRE_GT( board->Footprints().size(), 0 );
@@ -189,7 +179,7 @@ BOOST_AUTO_TEST_CASE( PadStackDifferentLayers )
     // Verify drill is present
     BOOST_CHECK_EQUAL( static_cast<int>( pad1->GetAttribute() ),
                        static_cast<int>( PAD_ATTRIB::PTH ) );
-    BOOST_CHECK_GT( pad1->GetDrillSizeX(), 0 );
+    BOOST_CHECK_GT( pad1->GetDrillSize().x, 0 );
 }
 
 
@@ -201,9 +191,7 @@ BOOST_AUTO_TEST_CASE( PadStackSameLayers )
     std::string dataPath =
             KI_TEST::GetPcbnewTestDataDir() + "plugins/fabmaster/cds2f_padstack_test.txt";
 
-    std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
-
-    m_fabmasterPlugin.LoadBoard( dataPath, board.get(), nullptr );
+    std::unique_ptr<BOARD> board = m_fabmasterPlugin.LoadBoard( dataPath );
 
     BOOST_REQUIRE( board );
     BOOST_REQUIRE_GT( board->Footprints().size(), 0 );
@@ -229,9 +217,7 @@ BOOST_AUTO_TEST_CASE( PadStackSmdPad )
     std::string dataPath =
             KI_TEST::GetPcbnewTestDataDir() + "plugins/fabmaster/cds2f_padstack_test.txt";
 
-    std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
-
-    m_fabmasterPlugin.LoadBoard( dataPath, board.get(), nullptr );
+    std::unique_ptr<BOARD> board = m_fabmasterPlugin.LoadBoard( dataPath );
 
     BOOST_REQUIRE( board );
     BOOST_REQUIRE_GT( board->Footprints().size(), 0 );
@@ -245,6 +231,73 @@ BOOST_AUTO_TEST_CASE( PadStackSmdPad )
                        static_cast<int>( PAD_ATTRIB::SMD ) );
     BOOST_CHECK_EQUAL( static_cast<int>( pad3->GetShape( F_Cu ) ),
                        static_cast<int>( PAD_SHAPE::OVAL ) );
+}
+
+
+/**
+ * Test that Allegro area "shapes" (keepouts, keepins and constraint regions) are imported
+ * as KiCad rule areas rather than unconnected copper fill zones.
+ * Regression test for https://gitlab.com/kicad/code/kicad/-/issues/7732
+ *
+ * In Allegro these areas carry no net.  Importing them as copper fill zones silently
+ * creates shorts.  Each Allegro area class maps to a distinct rule-area restriction:
+ *   ROUTE KEEPOUT   -> no tracks, vias, pads or zone fills
+ *   VIA KEEPOUT     -> no vias
+ *   PACKAGE KEEPOUT -> no footprints
+ *   ROUTE/PACKAGE KEEPIN and CONSTRAINT REGION -> named marker with no restrictions
+ *     (KiCad has no equivalent, so the shape is preserved without producing copper)
+ *
+ * The test file mirrors the reporter's board and contains 5 route keepouts, 5 via keepouts,
+ * 3 package keepouts, 1 route keepin, 1 package keepin and 8 constraint regions.
+ */
+BOOST_AUTO_TEST_CASE( AreaClassesImportedAsRuleAreas )
+{
+    std::string dataPath =
+            KI_TEST::GetPcbnewTestDataDir() + "plugins/fabmaster/cds2f_issue7732_shape_pads2.txt";
+
+    std::unique_ptr<BOARD> board = m_fabmasterPlugin.LoadBoard( dataPath );
+
+    BOOST_REQUIRE( board );
+
+    int routeKeepouts = 0;
+    int viaKeepouts = 0;
+    int footprintKeepouts = 0;
+    int markerAreas = 0;
+
+    for( ZONE* zone : board->Zones() )
+    {
+        if( !zone->GetIsRuleArea() )
+            continue;
+
+        if( zone->GetDoNotAllowFootprints() && !zone->GetDoNotAllowTracks()
+            && !zone->GetDoNotAllowVias() )
+        {
+            footprintKeepouts++;
+        }
+        else if( zone->GetDoNotAllowTracks() && zone->GetDoNotAllowVias()
+                 && zone->GetDoNotAllowPads() && zone->GetDoNotAllowZoneFills() )
+        {
+            routeKeepouts++;
+        }
+        else if( zone->GetDoNotAllowVias() && !zone->GetDoNotAllowTracks()
+                 && !zone->GetDoNotAllowFootprints() )
+        {
+            viaKeepouts++;
+        }
+        else if( !zone->GetDoNotAllowTracks() && !zone->GetDoNotAllowVias()
+                 && !zone->GetDoNotAllowPads() && !zone->GetDoNotAllowFootprints()
+                 && !zone->GetDoNotAllowZoneFills() )
+        {
+            markerAreas++;
+        }
+    }
+
+    BOOST_CHECK_EQUAL( routeKeepouts, 5 );
+    BOOST_CHECK_EQUAL( viaKeepouts, 5 );
+    BOOST_CHECK_EQUAL( footprintKeepouts, 3 );
+
+    // 1 route keepin + 1 package keepin + 8 constraint regions
+    BOOST_CHECK_EQUAL( markerAreas, 10 );
 }
 
 

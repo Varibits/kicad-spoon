@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <eda_draw_frame.h>
@@ -31,6 +27,7 @@
 #include <wx/log.h>
 
 #include <hotkeys_basic.h>
+#include <algorithm>
 #include <cctype>
 
 
@@ -56,9 +53,8 @@ ACTION_MANAGER::ACTION_MANAGER( TOOL_MANAGER* aToolManager ) :
             groupName = group.value().GetName();
         }
 
-        wxLogTrace( kicadTraceToolStack,
-                    "ACTION_MANAGER::ACTION_MANAGER: Registering action %s with ID %d, UI ID %d, "
-                    "group %s(%d), toolbar state %s",
+        wxLogTrace( kicadTraceToolStack, "ACTION_MANAGER::ACTION_MANAGER: Registering action %s with ID %d, UI ID %d, "
+                                         "group %s(%d), toolbar state %s",
                     action->m_name, action->m_id, action->GetUIId(), groupName, groupID,
                     action->m_toolbarState.to_string() );
 
@@ -89,8 +85,7 @@ void ACTION_MANAGER::RegisterAction( TOOL_ACTION* aAction )
 }
 
 
-void ACTION_MANAGER::SetConditions( const TOOL_ACTION& aAction,
-                                    const ACTION_CONDITIONS& aConditions )
+void ACTION_MANAGER::SetConditions( const TOOL_ACTION& aAction, const ACTION_CONDITIONS& aConditions )
 {
     // Remove any existing handlers with the old conditions to ensure the UI layer doesn't have
     // stale data.
@@ -99,8 +94,7 @@ void ACTION_MANAGER::SetConditions( const TOOL_ACTION& aAction,
 
     m_uiConditions[aAction.GetId()] = aConditions;
 
-    wxLogTrace( kicadTraceToolStack,
-                wxS( "ACTION_MANAGER::SetConditions: Registering conditions for ID %d - %s" ),
+    wxLogTrace( kicadTraceToolStack, wxS( "ACTION_MANAGER::SetConditions: Registering conditions for ID %d - %s" ),
                 aAction.GetId(), aAction.GetName() );
 
     // Register a new handler with the new conditions
@@ -148,10 +142,10 @@ bool ACTION_MANAGER::RunHotKey( int aHotKey ) const
     if( key >= 'a' && key <= 'z' )
         key = std::toupper( key );
 
-    wxLogTrace( kicadTraceToolStack, wxS( "ACTION_MANAGER::RunHotKey Key: %s" ),
-                KeyNameFromKeyCode( aHotKey ) );
+    wxLogTrace( kicadTraceToolStack, wxS( "ACTION_MANAGER::RunHotKey Key: %s" ), KeyNameFromKeyCode( aHotKey ) );
 
-    HOTKEY_LIST::const_iterator it = m_actionHotKeys.find( key | mod );
+    int  matchedHotKey = key | mod;
+    auto it = m_actionHotKeys.find( matchedHotKey );
 
     // If no luck, try without Shift, to handle keys that require it
     // e.g. to get ? you need to press Shift+/ without US keyboard layout
@@ -160,11 +154,12 @@ bool ACTION_MANAGER::RunHotKey( int aHotKey ) const
     // This doesn't apply for letters, as we already handled case normalisation.
     if( it == m_actionHotKeys.end() && !std::isalpha( key ) )
     {
-        wxLogTrace( kicadTraceToolStack,
-                    wxS( "ACTION_MANAGER::RunHotKey No actions found, searching with key: %s" ),
-                    KeyNameFromKeyCode( key | ( mod & ~MD_SHIFT ) ) );
+        matchedHotKey = key | ( mod & ~MD_SHIFT );
 
-        it = m_actionHotKeys.find( key | ( mod & ~MD_SHIFT ) );
+        wxLogTrace( kicadTraceToolStack, wxS( "ACTION_MANAGER::RunHotKey No actions found, searching with key: %s" ),
+                    KeyNameFromKeyCode( matchedHotKey ) );
+
+        it = m_actionHotKeys.find( matchedHotKey );
     }
 
     // Still no luck, we're done without a match
@@ -175,10 +170,10 @@ bool ACTION_MANAGER::RunHotKey( int aHotKey ) const
 
     // Choose the action that has the highest priority on the active tools stack
     // If there is none, run the global action associated with the hot key
-    int highestPriority = -1, priority = -1;
-    const TOOL_ACTION* context = nullptr; // pointer to context action of the highest priority tool
-    std::vector<const TOOL_ACTION*> global; // pointers to global actions
-                                            // if there is no context action
+    int                             highestPriority = -1;
+    int                             priority = -1;
+    const TOOL_ACTION*              context = nullptr; // pointer to context action of the highest priority tool
+    std::vector<const TOOL_ACTION*> global;            // pointers to global actions if there are no context actions
 
     for( const TOOL_ACTION* action : actions )
     {
@@ -213,42 +208,98 @@ bool ACTION_MANAGER::RunHotKey( int aHotKey ) const
         bool runAction = true;
 
         if( const ACTION_CONDITIONS* aCond = GetCondition( *context ) )
-            runAction = aCond->enableCondition( sel );
+            runAction = aCond->GetHotkeyCondition()( sel );
 
-        wxLogTrace( kicadTraceToolStack,
-                    wxS( "ACTION_MANAGER::RunHotKey %s context action: %s for hotkey %s" ),
+        wxLogTrace( kicadTraceToolStack, wxS( "ACTION_MANAGER::RunHotKey %s context action: %s for hotkey %s" ),
                     runAction ? wxS( "Running" ) : wxS( "Not running" ),
-                    context->GetName(),
-                    KeyNameFromKeyCode( aHotKey ) );
+                    context->GetName(), KeyNameFromKeyCode( aHotKey ) );
 
         if( runAction )
             return m_toolMgr->RunAction( *context );
     }
-    else if( !global.empty() )
+
+    // A context action that cannot run releases the key, otherwise its tool would shadow the
+    // global ones for as long as it is on the stack.
+    if( !global.empty() )
     {
+        if( global.size() > 1 )
+        {
+            if( EDA_BASE_FRAME* frame = dynamic_cast<EDA_BASE_FRAME*>( m_toolMgr->GetToolHolder() ) )
+                PromoteUserBoundFrameAction( global, frame->GetFrameType(), matchedHotKey );
+        }
+
         for( const TOOL_ACTION* act : global )
         {
             bool runAction = true;
 
             if( const ACTION_CONDITIONS* aCond = GetCondition( *act ) )
-                runAction = aCond->enableCondition( sel );
+                runAction = aCond->GetHotkeyCondition()( sel );
 
-            wxLogTrace( kicadTraceToolStack,
-                        wxS( "ACTION_MANAGER::RunHotKey %s global action: %s for hotkey %s" ),
+            wxLogTrace( kicadTraceToolStack, wxS( "ACTION_MANAGER::RunHotKey %s global action: %s for hotkey %s" ),
                         runAction ? wxS( "Running" ) : wxS( "Not running" ),
-                        act->GetName(),
-                        KeyNameFromKeyCode( aHotKey ) );
+                        act->GetName(), KeyNameFromKeyCode( aHotKey ) );
 
             if( runAction && m_toolMgr->RunAction( *act ) )
                 return true;
         }
     }
 
-    wxLogTrace( kicadTraceToolStack,
-                wxS( "ACTION_MANAGER::RunHotKey No action found for key %s" ),
+    wxLogTrace( kicadTraceToolStack, wxS( "ACTION_MANAGER::RunHotKey No action found for key %s" ),
                 KeyNameFromKeyCode( aHotKey ) );
 
     return false;
+}
+
+
+std::string ACTION_MANAGER::FrameNamespacePrefix( FRAME_T aFrameType )
+{
+    switch( aFrameType )
+    {
+    case FRAME_PCB_EDITOR:
+    case FRAME_FOOTPRINT_EDITOR:
+    case FRAME_FOOTPRINT_VIEWER:
+        return "pcbnew.";
+
+    case FRAME_SCH:
+    case FRAME_SCH_SYMBOL_EDITOR:
+    case FRAME_SCH_VIEWER:
+    case FRAME_SIMULATOR:
+        return "eeschema.";
+
+    case FRAME_CVPCB:
+    case FRAME_CVPCB_DISPLAY:
+        return "cvpcb.";
+
+    case FRAME_GERBER:
+        return "gerbview.";
+
+    case FRAME_PL_EDITOR:
+        return "plEditor.";
+
+    case KICAD_MAIN_FRAME_T:
+        return "kicad.";
+
+    default:
+        return "";
+    }
+}
+
+
+void ACTION_MANAGER::PromoteUserBoundFrameAction( std::vector<const TOOL_ACTION*>& aGlobalActions, FRAME_T aFrameType,
+                                                  int aMatchedHotKey )
+{
+    const std::string framePrefix = FrameNamespacePrefix( aFrameType );
+
+    if( framePrefix.empty() )
+        return;
+
+    auto userBoundInFrame = [&]( const TOOL_ACTION* aAction )
+    {
+        return aAction->GetName().starts_with( framePrefix ) && aAction->IsHotKeyUserBound( aMatchedHotKey );
+    };
+
+    if( std::any_of( aGlobalActions.begin(), aGlobalActions.end(), userBoundInFrame ) )
+        std::stable_partition( aGlobalActions.begin(), aGlobalActions.end(), userBoundInFrame );
 }
 
 
@@ -325,14 +376,18 @@ void ACTION_MANAGER::processHotKey( TOOL_ACTION*                                
                                     const std::map<std::string, int>&                 aLegacyMap,
                                     const std::map<std::string, std::pair<int, int>>& aHotKeyMap )
 {
-    aAction->m_hotKey = aAction->m_defaultHotKey;
+    int hotkey = aAction->m_defaultHotKey;
+    int alternate = aAction->m_defaultHotKeyAlt;
 
     if( !aAction->m_legacyName.empty() && aLegacyMap.count( aAction->m_legacyName ) )
-        aAction->SetHotKey( aLegacyMap.at( aAction->m_legacyName ) );
+        hotkey = aLegacyMap.at( aAction->m_legacyName );
 
     if( aHotKeyMap.count( aAction->m_name ) )
     {
         std::pair<int, int> keys = aHotKeyMap.at( aAction->m_name );
-        aAction->SetHotKey( keys.first, keys.second );
+        hotkey = keys.first;
+        alternate = keys.second;
     }
+
+    aAction->SetHotKey( hotkey, alternate );
 }

@@ -14,17 +14,14 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "3d_placeholder_utils.h"
 
 #include <footprint.h>
 #include <pad.h>
+#include <pcb_3d_body.h>
 #include <board_item.h>
 #include <layer_ids.h>
 #include <base_units.h>
@@ -43,21 +40,26 @@ BOX2I CalcPlaceholderLocalBox( const FOOTPRINT* aFootprint )
     for( PAD* pad : aFootprint->Pads() )
     {
         VECTOR2I padPos = pad->GetFPRelativePosition();
-        VECTOR2I padSize = pad->GetSize( PADSTACK::ALL_LAYERS );
 
-        BOX2I padBox;
-        padBox.SetOrigin( padPos - padSize / 2 );
-        padBox.SetSize( padSize );
+        pad->Padstack().ForEachUniqueLayer(
+                [&]( PCB_LAYER_ID aLayer )
+                {
+                    VECTOR2I padSize = pad->GetSize( aLayer );
 
-        if( !hasLocalBounds )
-        {
-            localBox = padBox;
-            hasLocalBounds = true;
-        }
-        else
-        {
-            localBox.Merge( padBox );
-        }
+                    BOX2I padBox;
+                    padBox.SetOrigin( padPos - padSize / 2 );
+                    padBox.SetSize( padSize );
+
+                    if( !hasLocalBounds )
+                    {
+                        localBox = padBox;
+                        hasLocalBounds = true;
+                    }
+                    else
+                    {
+                        localBox.Merge( padBox );
+                    }
+                } );
     }
 
     if( !hasLocalBounds )
@@ -261,7 +263,7 @@ bool GetExtrusionOutline( const FOOTPRINT* aFootprint, SHAPE_POLY_SET& aOutline,
 {
     aOutline.RemoveAllContours();
 
-    const EXTRUDED_3D_BODY* body = aFootprint->GetExtrudedBody();
+    const EXTRUDED_3D_BODY* body = aFootprint->GetBody() ? aFootprint->GetBody()->GetExtruded() : nullptr;
     PCB_LAYER_ID            extLayer =
             ( aLayerOverride != UNDEFINED_LAYER ) ? aLayerOverride : ( body ? body->m_layer : UNDEFINED_LAYER );
 
@@ -289,12 +291,11 @@ bool GetExtrusionOutline( const FOOTPRINT* aFootprint, SHAPE_POLY_SET& aOutline,
                 return true;
             }
         }
-        else if( extLayer == F_Fab || extLayer == B_Fab )
-        {
-            if( buildFilledPolygonFromShapes( aFootprint, extLayer, aOutline ) )
-                return true;
-        }
-        else if( extLayer == F_SilkS || extLayer == B_SilkS )
+        // Everything else is built from the shapes the footprint has there. A numbered user
+        // layer holds geometry of its own, while the drawing and comment layers are left out:
+        // extruding somebody's notes is not what they are for.
+        else if( extLayer == F_Fab || extLayer == B_Fab || extLayer == F_SilkS || extLayer == B_SilkS
+                 || IsUserDefinedLayer( extLayer ) )
         {
             if( buildFilledPolygonFromShapes( aFootprint, extLayer, aOutline ) )
                 return true;
@@ -345,23 +346,29 @@ bool GetExtrusionOutline( const FOOTPRINT* aFootprint, SHAPE_POLY_SET& aOutline,
     return false;
 }
 
-bool GetExtrusionPinOutline( const FOOTPRINT* aFootprint, SHAPE_POLY_SET& aPinPoly )
+bool GetExtrusionPinOutlines( const FOOTPRINT* aFootprint, SHAPE_POLY_SET& aPinPoly, SHAPE_POLY_SET& aPegPoly )
 {
     aPinPoly.RemoveAllContours();
+    aPegPoly.RemoveAllContours();
 
     for( PAD* pad : aFootprint->Pads() )
     {
-        if( pad->HasHole() )
-        {
-            int shrink = -pad->GetDrillSize().x / 20; // ~90% of hole diameter
+        if( !pad->HasHole() )
+            continue;
+
+        int shrink = -pad->GetDrillSize().x / 20; // ~90% of hole diameter
+
+        if( pad->GetAttribute() == PAD_ATTRIB::NPTH )
+            pad->TransformHoleToPolygon( aPegPoly, shrink, ARC_HIGH_DEF, ERROR_INSIDE );
+        else
             pad->TransformHoleToPolygon( aPinPoly, shrink, ARC_HIGH_DEF, ERROR_INSIDE );
-        }
     }
 
-    if( aPinPoly.OutlineCount() == 0 )
+    if( aPinPoly.OutlineCount() == 0 && aPegPoly.OutlineCount() == 0 )
         return false;
 
     aPinPoly.Simplify();
+    aPegPoly.Simplify();
     return true;
 }
 
@@ -379,7 +386,6 @@ EXTRUSION_MATERIAL_PROPS GetMaterialProps( EXTRUSION_MATERIAL aMaterial, const S
         return { aDiffuse * 0.1f, aDiffuse * 0.75f + SFVEC3F( 0.25f, 0.25f, 0.25f ), 0.4f * 128.0f };
     }
 }
-
 
 void ApplyExtrusionTransform( SHAPE_POLY_SET& aOutline, const EXTRUDED_3D_BODY* aBody, const VECTOR2I& aFpPos )
 {

@@ -14,27 +14,18 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "dialogs/dialog_position_relative.h"
 
 #include <math/util.h>      // for KiROUND
 #include <tools/pcb_actions.h>
-#include <widgets/tab_traversal.h>
 #include <pcb_edit_frame.h>
 #include <board_design_settings.h>
 #include <tools/pcb_picker_tool.h>
 #include <tools/position_relative_tool.h>
 #include <trigo.h>
-
-// initialise statics
-DIALOG_POSITION_RELATIVE::ANCHOR_TYPE DIALOG_POSITION_RELATIVE::s_anchorType = DIALOG_POSITION_RELATIVE::ANCHOR_ITEM;
-
 
 DIALOG_POSITION_RELATIVE::DIALOG_POSITION_RELATIVE( PCB_BASE_FRAME* aParent ) :
     DIALOG_POSITION_RELATIVE_BASE( aParent ),
@@ -58,6 +49,7 @@ DIALOG_POSITION_RELATIVE::DIALOG_POSITION_RELATIVE( PCB_BASE_FRAME* aParent ) :
     m_xOffset.SetCoordType( ORIGIN_TRANSFORMS::REL_X_COORD );
     m_yOffset.SetCoordType( ORIGIN_TRANSFORMS::REL_Y_COORD );
 
+    updateAnchorInfo( nullptr );
     SetInitialFocus( m_xEntry );
 
     SetupStandardButtons();
@@ -178,7 +170,7 @@ void DIALOG_POSITION_RELATIVE::OnClear( wxCommandEvent& event )
 {
     wxObject* obj = event.GetEventObject();
     POSITION_RELATIVE_TOOL* posrelTool = m_toolMgr->GetTool<POSITION_RELATIVE_TOOL>();
-    wxASSERT( posrelTool );
+    wxCHECK2( posrelTool, return );
 
     VECTOR2I  offset = posrelTool->GetSelectionAnchorPosition() - getAnchorPos();
     double    r;
@@ -241,7 +233,7 @@ void DIALOG_POSITION_RELATIVE::OnSelectPointClick( wxCommandEvent& event )
 
 void DIALOG_POSITION_RELATIVE::updateAnchorInfo( const BOARD_ITEM* aItem )
 {
-    switch( s_anchorType )
+    switch( m_anchorType )
     {
     case ANCHOR_GRID_ORIGIN:
         m_referenceInfo->SetLabel( _( "Reference location: grid origin" ) );
@@ -274,7 +266,7 @@ void DIALOG_POSITION_RELATIVE::updateAnchorInfo( const BOARD_ITEM* aItem )
 
 VECTOR2I DIALOG_POSITION_RELATIVE::getAnchorPos()
 {
-    switch( s_anchorType )
+    switch( m_anchorType )
     {
     case ANCHOR_GRID_ORIGIN:
         return static_cast<BOARD*>( m_toolMgr->GetModel() )->GetDesignSettings().GetGridOrigin();
@@ -294,14 +286,14 @@ VECTOR2I DIALOG_POSITION_RELATIVE::getAnchorPos()
 
 void DIALOG_POSITION_RELATIVE::OnUseGridOriginClick( wxCommandEvent& event )
 {
-    s_anchorType = ANCHOR_GRID_ORIGIN;
+    m_anchorType = ANCHOR_GRID_ORIGIN;
     updateAnchorInfo( nullptr );
 }
 
 
 void DIALOG_POSITION_RELATIVE::OnUseUserOriginClick( wxCommandEvent& event )
 {
-    s_anchorType = ANCHOR_USER_ORIGIN;
+    m_anchorType = ANCHOR_USER_ORIGIN;
     updateAnchorInfo( nullptr );
 }
 
@@ -313,11 +305,12 @@ void DIALOG_POSITION_RELATIVE::UpdatePickedItem( const EDA_ITEM* aItem )
     if( aItem && aItem->IsBOARD_ITEM() )
         item = static_cast<const BOARD_ITEM*>( aItem );
 
-    s_anchorType = ANCHOR_ITEM;
-    updateAnchorInfo( item );
-
     if( item )
+    {
+        m_anchorType = ANCHOR_ITEM;
         m_anchorItemPosition = item->GetPosition();
+        updateAnchorInfo( item );
+    }
 
     Show( true );
     Raise();
@@ -327,12 +320,12 @@ void DIALOG_POSITION_RELATIVE::UpdatePickedItem( const EDA_ITEM* aItem )
 
 void DIALOG_POSITION_RELATIVE::UpdatePickedPoint( const std::optional<VECTOR2I>& aPoint )
 {
-    s_anchorType = ANCHOR_POINT;
-
     if( aPoint )
+    {
+        m_anchorType = ANCHOR_POINT;
         m_anchorItemPosition = *aPoint;
-
-    updateAnchorInfo( nullptr );
+        updateAnchorInfo( nullptr );
+    }
 
     Show( true );
     Raise();

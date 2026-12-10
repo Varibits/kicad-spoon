@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <jobs/job_export_sch_plot.h>
@@ -67,6 +67,9 @@ JOB_EXPORT_SCH_PLOT::JOB_EXPORT_SCH_PLOT( bool aOutputIsDirectory ) :
     m_params.emplace_back( new JOB_PARAM<bool>( "plot_all",
             &m_plotAll, m_plotAll ) );
 
+    m_params.emplace_back( new JOB_PARAM<wxString>( "sheet_path",
+            &m_sheetPath, m_sheetPath ) );
+
     m_params.emplace_back( new JOB_PARAM<bool>( "plot_drawing_sheet",
             &m_plotDrawingSheet, m_plotDrawingSheet ) );
 
@@ -104,6 +107,15 @@ JOB_EXPORT_SCH_PLOT::JOB_EXPORT_SCH_PLOT( bool aOutputIsDirectory ) :
 }
 
 
+void JOB_EXPORT_SCH_PLOT::FromJson( const nlohmann::json& aJson )
+{
+    JOB::FromJson( aJson );
+
+    if( aJson.contains( "variant_name" ) )
+        m_varOverrides[wxString( "VARIANT" )] = aJson.at( "variant_name" ).get<wxString>();
+}
+
+
 JOB_EXPORT_SCH_PLOT_PDF::JOB_EXPORT_SCH_PLOT_PDF( bool aOutputIsDirectory ) :
 		JOB_EXPORT_SCH_PLOT( aOutputIsDirectory )
 {
@@ -123,8 +135,8 @@ wxString JOB_EXPORT_SCH_PLOT_PDF::GetSettingsDialogTitle() const
 }
 
 
-JOB_EXPORT_SCH_PLOT_DXF ::JOB_EXPORT_SCH_PLOT_DXF () :
-		JOB_EXPORT_SCH_PLOT( true )
+JOB_EXPORT_SCH_PLOT_DXF::JOB_EXPORT_SCH_PLOT_DXF( bool aOutputIsDirectory ) :
+        JOB_EXPORT_SCH_PLOT( aOutputIsDirectory )
 {
 	m_plotFormat = SCH_PLOT_FORMAT::DXF;
 }
@@ -142,8 +154,8 @@ wxString JOB_EXPORT_SCH_PLOT_DXF::GetSettingsDialogTitle() const
 }
 
 
-JOB_EXPORT_SCH_PLOT_SVG::JOB_EXPORT_SCH_PLOT_SVG() :
-		JOB_EXPORT_SCH_PLOT( true )
+JOB_EXPORT_SCH_PLOT_SVG::JOB_EXPORT_SCH_PLOT_SVG( bool aOutputIsDirectory ) :
+        JOB_EXPORT_SCH_PLOT( aOutputIsDirectory )
 {
 	m_plotFormat = SCH_PLOT_FORMAT::SVG;
 }
@@ -161,8 +173,8 @@ wxString JOB_EXPORT_SCH_PLOT_SVG::GetSettingsDialogTitle() const
 }
 
 
-JOB_EXPORT_SCH_PLOT_PS::JOB_EXPORT_SCH_PLOT_PS() :
-		JOB_EXPORT_SCH_PLOT( true )
+JOB_EXPORT_SCH_PLOT_PS::JOB_EXPORT_SCH_PLOT_PS( bool aOutputIsDirectory ) :
+        JOB_EXPORT_SCH_PLOT( aOutputIsDirectory )
 {
 	m_plotFormat = SCH_PLOT_FORMAT::POST;
 }
@@ -193,8 +205,8 @@ wxString JOB_EXPORT_SCH_PLOT_HPGL::GetDefaultDescription() const
 }
 
 
-JOB_EXPORT_SCH_PLOT_PNG::JOB_EXPORT_SCH_PLOT_PNG() :
-        JOB_EXPORT_SCH_PLOT( true ),
+JOB_EXPORT_SCH_PLOT_PNG::JOB_EXPORT_SCH_PLOT_PNG( bool aOutputIsDirectory ) :
+        JOB_EXPORT_SCH_PLOT( aOutputIsDirectory ),
         m_dpi( DEFAULT_PNG_DPI ),
         m_antialias( true )
 {

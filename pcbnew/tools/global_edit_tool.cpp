@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <zone_manager/dialog_zone_manager.h>
@@ -47,10 +43,9 @@ GLOBAL_EDIT_TOOL::GLOBAL_EDIT_TOOL() :
 }
 
 
-void GLOBAL_EDIT_TOOL::Reset( RESET_REASON aReason )
+void GLOBAL_EDIT_TOOL::Reset( RESET_REASON )
 {
-    if( aReason != RUN )
-        m_commit = std::make_unique<BOARD_COMMIT>( this );
+    m_commit = std::make_unique<BOARD_COMMIT>( frame() );
 }
 
 
@@ -124,7 +119,7 @@ bool GLOBAL_EDIT_TOOL::swapBoardItem( BOARD_ITEM* aItem, std::map<PCB_LAYER_ID, 
 
     if( originalLayers != newLayers )
     {
-        m_commit->Modify( aItem );
+        m_commit->Modify( aItem, nullptr, RECURSE_MODE::RECURSE );
         aItem->SetLayerSet( newLayers );
         frame()->GetCanvas()->GetView()->Update( aItem, KIGFX::GEOMETRY );
         return true;
@@ -148,6 +143,9 @@ int GLOBAL_EDIT_TOOL::SwapLayers( const TOOL_EVENT& aEvent )
     // Change tracks.
     for( PCB_TRACK* segm : frame()->GetBoard()->Tracks() )
     {
+        if( dynamic_cast<PCB_GENERATOR*>( segm->GetParentGroup() ) )
+            continue;
+
         if( segm->Type() == PCB_VIA_T )
         {
             PCB_VIA*     via = static_cast<PCB_VIA*>( segm );
@@ -254,7 +252,29 @@ int GLOBAL_EDIT_TOOL::ZonesManager( const TOOL_EVENT& aEvent )
         dialogResult = ZONE_MANAGER_REPOUR;
 
     if( dialogResult == wxID_CANCEL )
+    {
+        // The dialog hides zones in the view when they are marked for deletion
+        if( KIGFX::VIEW* view = editFrame->GetCanvas()->GetView() )
+        {
+            for( ZONE* zone : dlg.GetZonesToDelete() )
+                view->Hide( zone, false );
+        }
+
+        editFrame->GetCanvas()->Refresh();
         return 0;
+    }
+
+    // Promote the pre-staged CHT_MODIFY entries for any zone the user marked for deletion
+    if( KIGFX::VIEW* view = editFrame->GetCanvas()->GetView() )
+    {
+        for( ZONE* zone : dlg.GetZonesToDelete() )
+        {
+            view->Hide( zone, false );
+
+            commit.Unmodify( zone, nullptr );
+            commit.Remove( zone );
+        }
+    }
 
     // Ensure all zones are deselected before make any change in view, to avoid
     // dangling pointers in EDIT_POINT

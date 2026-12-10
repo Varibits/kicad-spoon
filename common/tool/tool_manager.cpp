@@ -17,11 +17,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <core/kicad_algo.h>
@@ -223,7 +219,8 @@ TOOL_MANAGER::TOOL_MANAGER() :
         m_menuActive( false ),
         m_menuOwner( -1 ),
         m_activeState( nullptr ),
-        m_shuttingDown( false )
+        m_shuttingDown( false ),
+        m_dispatchBlockers( 0 )
 {
     m_actionMgr = new ACTION_MANAGER( this );
 }
@@ -305,7 +302,11 @@ bool TOOL_MANAGER::doRunAction( const std::string& aActionName, bool aNow, const
 
     if( !action )
     {
-        wxASSERT_MSG( false, wxString::Format( "Could not find action %s.", aActionName ) );
+        // Names reaching this overload come from outside KiCad (the IPC API, plugins), so an
+        // unknown one is caller error to report, not an internal fault to assert on
+        wxLogTrace( kicadTraceToolStack, wxS( "TOOL_MANAGER::doRunAction - no action named %s" ),
+                    aActionName );
+
         return false;
     }
 
@@ -341,6 +342,9 @@ bool TOOL_MANAGER::doRunAction( const TOOL_ACTION& aAction, bool aNow, const ki:
 
     bool       retVal = false;
     TOOL_EVENT event = aAction.MakeEvent();
+
+    if( dropWhileBlocked( event ) )
+        return false;
 
     if( event.Category() == TC_COMMAND )
         event.SetMousePosition( m_hotKeyPos.value_or( GetCursorPosition() ) );
@@ -434,6 +438,9 @@ void TOOL_MANAGER::PrimeTool( const VECTOR2D& aPosition )
 
 void TOOL_MANAGER::PostEvent( const TOOL_EVENT& aEvent )
 {
+    if( dropWhileBlocked( aEvent ) )
+        return;
+
     // Horrific hack, but it's a crash bug.  Don't let inter-frame commands stack up
     // waiting to be processed.
     if( aEvent.IsSimulator() && m_eventQueue.size() > 0 && m_eventQueue.back().IsSimulator() )
@@ -451,10 +458,14 @@ int TOOL_MANAGER::GetHotKey( const TOOL_ACTION& aAction ) const
 
 bool TOOL_MANAGER::invokeTool( TOOL_BASE* aTool )
 {
-    wxASSERT( aTool != nullptr );
+    wxCHECK( aTool != nullptr, false );
 
     TOOL_EVENT evt( TC_COMMAND, TA_ACTIVATE, aTool->GetName() );
-    evt.SetMousePosition( GetCursorPosition() );
+
+    // Attach the cursor position if there is a canvas to query
+    if( m_viewControls )
+        evt.SetMousePosition( GetCursorPosition() );
+
     processEvent( evt );
 
     if( TOOL_STATE* active = GetCurrentToolState() )
@@ -466,7 +477,7 @@ bool TOOL_MANAGER::invokeTool( TOOL_BASE* aTool )
 
 bool TOOL_MANAGER::runTool( TOOL_BASE* aTool )
 {
-    wxASSERT( aTool != nullptr );
+    wxCHECK( aTool != nullptr, false );
 
     wxString msg = wxString::Format( wxS( "TOOL_MANAGER::runTool - running tool %s" ), aTool->GetName() );
     APP_MONITOR::AddTransactionBreadcrumb( msg, "tool.run" );
@@ -485,21 +496,14 @@ bool TOOL_MANAGER::runTool( TOOL_BASE* aTool )
     if( aTool->GetType() == INTERACTIVE )
         static_cast<TOOL_INTERACTIVE*>( aTool )->resetTransitions();
 
+    auto it = std::find( m_activeTools.begin(), m_activeTools.end(), id );
+
     // If the tool is already active, bring it to the top of the active tools stack
-    if( isActive( aTool ) && m_activeTools.size() > 1 )
+    if( it != m_activeTools.end() )
     {
-        auto it = std::find( m_activeTools.begin(), m_activeTools.end(), id );
-
-        if( it != m_activeTools.end() )
-        {
-            if( it != m_activeTools.begin() )
-            {
-                m_activeTools.erase( it );
-                m_activeTools.push_front( id );
-            }
-
-            return false;
-        }
+        // Splice keeps the node, so dispatchInternal() can still iterate from it
+        m_activeTools.splice( m_activeTools.begin(), m_activeTools, it );
+        return false;
     }
 
     setActiveState( m_toolIdIndex[id] );
@@ -563,38 +567,40 @@ void TOOL_MANAGER::ShutdownTool( const std::string& aToolName )
 
 void TOOL_MANAGER::ShutdownTool( TOOL_BASE* aTool )
 {
-    wxASSERT( aTool != nullptr );
+    wxCHECK2( aTool != nullptr, return );
 
-    TOOL_ID id = aTool->GetId();
-
-    if( isActive( aTool ) )
+    while( isActive( aTool ) )
     {
-        TOOL_MANAGER::ID_LIST::iterator it = std::find( m_activeTools.begin(),
-                                                        m_activeTools.end(), id );
+        TOOL_STATE* st = m_toolState[aTool];
 
-        TOOL_STATE* st = m_toolIdIndex[*it];
+        // Pop() restores saved contexts without the flag
+        st->shutdown = true;
 
-        // the tool state handler is waiting for events (i.e. called Wait() method)
-        if( st && st->pendingWait )
+        if( st->cofunc && st->cofunc->Running() )
         {
+            // An executing handler is up the native stack and unwinds at its next Wait()
+            if( !st->pendingWait )
+                break;
+
             // Wake up the tool and tell it to shutdown
-            st->shutdown = true;
             st->pendingWait = false;
             st->waitEvents.clear();
 
-            if( st->cofunc )
+            wxLogTrace( kicadTraceToolStack, wxS( "TOOL_MANAGER::ShutdownTool - Shutting down tool %s" ),
+                        st->theTool->GetName() );
+
+            setActiveState( st );
+
+            if( st->cofunc->Resume() )
             {
-                wxLogTrace( kicadTraceToolStack,
-                            wxS( "TOOL_MANAGER::ShutdownTool - Shutting down tool %s" ),
-                            st->theTool->GetName() );
-
-                setActiveState( st );
-                bool end = !st->cofunc->Resume();
-
-                if( end )
-                    finishTool( st );
+                wxFAIL_MSG( wxS( "Tool suspended again during shutdown" ) );
+                break;
             }
         }
+
+        // finishTool() restores the previous context when the same tool was re-entered
+        // Keep unwinding until every saved context has seen the shutdown request
+        finishTool( st );
     }
 }
 
@@ -652,18 +658,17 @@ void TOOL_MANAGER::ResetTools( TOOL_BASE::RESET_REASON aReason )
 
 void TOOL_MANAGER::InitTools()
 {
-    for( auto it = m_toolOrder.begin(); it != m_toolOrder.end(); /* iter inside */ )
+    for( auto it = m_toolOrder.begin(); it != m_toolOrder.end(); ++it )
     {
         TOOL_BASE* tool = *it;
-        wxASSERT( m_toolState.count( tool ) );
+
+        wxCHECK2( m_toolState.count( tool ), continue );
         TOOL_STATE* state = m_toolState[tool];
         setActiveState( state );
-        ++it;   // keep the iterator valid if the element is going to be erased
 
         if( !tool->Init() )
         {
-            wxLogTrace( kicadTraceToolStack,
-                        wxS( "TOOL_MANAGER initialization of tool '%s' failed" ),
+            wxLogTrace( kicadTraceToolStack, wxS( "TOOL_MANAGER initialization of tool '%s' failed" ),
                         tool->GetName() );
 
             // Unregister the tool
@@ -675,8 +680,16 @@ void TOOL_MANAGER::InitTools()
 
             delete state;
             delete tool;
+            *it = nullptr;
         }
     }
+
+    // Clear out any tools that failed to initialize
+    std::erase_if( m_toolOrder,
+                   []( const TOOL_BASE* aTool )
+                   {
+                       return aTool == nullptr;
+                   } );
 
     m_actionMgr->UpdateHotKeys( true );
 
@@ -728,6 +741,10 @@ TOOL_EVENT* TOOL_MANAGER::ScheduleWait( TOOL_BASE* aTool, const TOOL_EVENT_LIST&
 {
     TOOL_STATE* st = m_toolState[aTool];
 
+    // A handler unwinding from shutdown must not suspend again, or nested loops outlive the resume
+    if( st->shutdown )
+        return nullptr;
+
     wxCHECK( !st->pendingWait, nullptr ); // everything collapses on two KiYield() in a row
 
     // indicate to the manager that we are going to sleep and we shall be
@@ -751,6 +768,8 @@ TOOL_EVENT* TOOL_MANAGER::ScheduleWait( TOOL_BASE* aTool, const TOOL_EVENT_LIST&
 bool TOOL_MANAGER::dispatchInternal( TOOL_EVENT& aEvent )
 {
     bool handled = false;
+
+    std::vector<COROUTINE<int, const TOOL_EVENT&>*> reactivated;
 
     wxLogTrace( kicadTraceToolStack, wxS( "TOOL_MANAGER::dispatchInternal - received event: %s" ),
                 aEvent.Format() );
@@ -787,25 +806,39 @@ bool TOOL_MANAGER::dispatchInternal( TOOL_EVENT& aEvent )
             st->pendingWait = false;
             st->waitEvents.clear();
 
-            wxLogTrace( kicadTraceToolStack,
-                        wxS( "TOOL_MANAGER::dispatchInternal - Waking tool %s for event: %s" ),
+            wxLogTrace( kicadTraceToolStack, wxS( "TOOL_MANAGER::dispatchInternal - Waking tool %s for event: %s" ),
                         st->theTool->GetName(), aEvent.Format() );
 
+            bool ownActivation = aEvent.IsActivate() && st->initialEvent.IsActivate()
+                                 && st->initialEvent.Matches( aEvent );
+            auto resumed = st->cofunc;
+
             setActiveState( st );
-            bool end = !st->cofunc->Resume();
+            bool end = !resumed->Resume();
 
             if( end )
             {
-                it = finishTool( st );
-                increment = false;
+                // A handler can install a nested context while it runs, so the live coroutine is
+                // no longer the one that just returned. Retiring it here would delete a coroutine
+                // that is still suspended, freeing its stack without unwinding it: the objects
+                // living on that stack are never destroyed, and whatever they registered in the
+                // view is left dangling.
+                if( st->cofunc == resumed )
+                {
+                    it = finishTool( st );
+                    increment = false;
+                }
+            }
+            else if( ownActivation )
+            {
+                reactivated.push_back( resumed );
             }
 
             // If the tool did not request the event be passed to other tools, we're done
             if( !st->wakeupEvent.PassEvent() )
             {
                 wxLogTrace( kicadTraceToolStack,
-                            wxS( "TOOL_MANAGER::dispatchInternal - tool %s stopped passing "
-                                 "event: %s" ),
+                            wxS( "TOOL_MANAGER::dispatchInternal - tool %s stopped passing event: %s" ),
                             st->theTool->GetName(), aEvent.Format() );
 
                 return true;
@@ -829,6 +862,14 @@ bool TOOL_MANAGER::dispatchInternal( TOOL_EVENT& aEvent )
             {
                 if( tr.first.Matches( aEvent ) )
                 {
+                    // The live handler owns its reactivation, so a nested copy would only duplicate it
+                    if( st->cofunc && alg::contains( reactivated, st->cofunc ) )
+                    {
+                        handled = true;
+                        finished = true;
+                        break;
+                    }
+
                     auto func_copy = tr.second;
 
                     if( !aEvent.FirstResponder() )
@@ -846,8 +887,7 @@ bool TOOL_MANAGER::dispatchInternal( TOOL_EVENT& aEvent )
                     st->cofunc = new COROUTINE<int, const TOOL_EVENT&>( std::move( func_copy ) );
 
                     wxLogTrace( kicadTraceToolStack,
-                                wxS( "TOOL_MANAGER::dispatchInternal - Running tool %s for "
-                                     "event: %s" ),
+                                wxS( "TOOL_MANAGER::dispatchInternal - Running tool %s for event: %s" ),
                                 st->theTool->GetName(), aEvent.Format() );
 
                     // got match? Run the handler.
@@ -918,10 +958,13 @@ void TOOL_MANAGER::DispatchContextMenu( const TOOL_EVENT& aEvent )
     // Don't open context menus if we're inside a yielding event loop such as a progress dialog.
     // Opening a popup menu during YieldFor creates a nested modal situation that can leave the
     // menu stuck and unresponsive, potentially locking up the entire UI on some platforms.
-    if( wxEventLoopBase* loop = wxEventLoopBase::GetActive() )
+    if( !aEvent.IsClick( BUT_RIGHT ) )
     {
-        if( loop->IsYielding() )
-            return;
+        if( wxEventLoopBase* loop = wxEventLoopBase::GetActive() )
+        {
+            if( loop->IsYielding() )
+                return;
+        }
     }
 
     for( TOOL_ID toolId : m_activeTools )
@@ -975,7 +1018,10 @@ void TOOL_MANAGER::DispatchContextMenu( const TOOL_EVENT& aEvent )
         m_menuActive = true;
 
         if( wxWindow* frame = dynamic_cast<wxWindow*>( m_frame ) )
-            frame->PopupMenu( menu.get() );
+        {
+	    // By providing an explicit position, wx engages its screen clamp mechanism
+            frame->PopupMenu( menu.get(), frame->ScreenToClient( KIPLATFORM::UI::GetMousePosition() ) );
+        }
 
         // Warp the cursor if a menu item was selected
         if( menu->GetSelected() >= 0 )
@@ -1061,6 +1107,9 @@ bool TOOL_MANAGER::ProcessEvent( const TOOL_EVENT& aEvent )
     // activating more tools
     if( m_shuttingDown )
         return true;
+
+    if( dropWhileBlocked( aEvent ) )
+        return false;
 
     bool handled = processEvent( aEvent );
 
@@ -1177,19 +1226,42 @@ void TOOL_MANAGER::applyViewControls( const TOOL_STATE* aState )
 }
 
 
+bool TOOL_MANAGER::dropWhileBlocked( const TOOL_EVENT& aEvent ) const
+{
+    if( m_dispatchBlockers == 0 )
+        return false;
+
+    wxLogTrace( kicadTraceToolStack, wxS( "TOOL_MANAGER - dropped while blocked: %s" ), aEvent.Format() );
+    return true;
+}
+
+
 bool TOOL_MANAGER::processEvent( const TOOL_EVENT& aEvent )
 {
     wxLogTrace( kicadTraceToolStack, wxS( "TOOL_MANAGER::processEvent - %s" ), aEvent.Format() );
+
+    if( dropWhileBlocked( aEvent ) )
+        return false;
 
     // Capture the cursor position from the keyboard event so that hotkey-triggered actions use
     // the position at keypress time rather than polling a potentially stale position later in the
     // dispatch chain.  The scoped guard restores any prior value so a nested hotkey dispatch does
     // not clobber the outer position.
-    std::optional<VECTOR2D> hotKeyPos = aEvent.HasPosition() && aEvent.Action() == TA_KEY_PRESSED
-                                                ? std::make_optional( aEvent.Position() )
-                                                : m_hotKeyPos;
+    std::optional<VECTOR2D> hotKeyPos = m_hotKeyPos;
 
+    if( aEvent.HasPosition() && aEvent.Action() == TA_KEY_PRESSED )
+        hotKeyPos = aEvent.Position();
+
+    // The guard's restore vectorises into an unconditional load of the optional's payload, which
+    // GCC then reports as an uninitialized read on the disengaged path it can never observe.
+#if defined( __GNUC__ ) && !defined( __clang__ )
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
     SCOPED_SET_RESET<std::optional<VECTOR2D>> scopedHotKeyPos( m_hotKeyPos, hotKeyPos );
+#if defined( __GNUC__ ) && !defined( __clang__ )
+#pragma GCC diagnostic pop
+#endif
 
     // First try to dispatch the action associated with the event if it is a key press event
     bool handled = DispatchHotKey( aEvent );

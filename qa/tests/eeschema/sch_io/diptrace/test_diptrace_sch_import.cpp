@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -1187,6 +1183,29 @@ BOOST_AUTO_TEST_CASE( PageSizeIsAppliedWhenStored )
     // A4 is 297 x 210 mm; allow a small tolerance for the mm -> mils -> mm round trip.
     BOOST_CHECK_CLOSE( page.GetWidthMM(), 297.0, 0.5 );
     BOOST_CHECK_CLOSE( page.GetHeightMM(), 210.0, 0.5 );
+
+    RemoveGeneratedLibrary( path );
+}
+
+
+/**
+ * re-arm_pub.dch (the Panucatt Re-ARM board, CERN OHL v1.2) contains component U3 whose value field
+ * is the multi-line text "\nIRLML2244TRPb". The component-header detector rejected any header string
+ * carrying a control byte, so U3's leading newline made the structural scan miss its record. The
+ * count-guided check then aborted the whole import with "found 145 components, but the file header
+ * declares 146". Multi-line text values are legal, so every component (including U3) must be found
+ * and the schematic must load with its full symbol set.
+ */
+BOOST_AUTO_TEST_CASE( MultiLineValueComponentIsNotSkipped )
+{
+    const std::string path = GetTestDataDir() + "re-arm_pub.dch";
+
+    SCH_SHEET* root = LoadDipTraceSchematic( path );
+    BOOST_REQUIRE( root != nullptr );
+
+    BOOST_CHECK_EQUAL( CountSymbolsForRefdesOnSheet( wxT( "U3" ), GetSheetNameForRefdes( wxT( "U3" ) ) ), 1 );
+    BOOST_CHECK_GT( CountItemsOfType( SCH_SYMBOL_T ), 0 );
+    BOOST_CHECK_EQUAL( m_reporter.CountOfSeverity( RPT_SEVERITY_ERROR ), 0 );
 
     RemoveGeneratedLibrary( path );
 }

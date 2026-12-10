@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef OCE_VIS_OCE_UTILS_H
@@ -39,6 +35,7 @@
 #include <math/vector3.h>
 #include <geometry/shape_poly_set.h>
 #include <board_stackup_manager/board_stackup.h>
+#include <reporter.h>
 
 /**
  * Default distance between points to treat them as separate ones (mm)
@@ -66,6 +63,8 @@ static constexpr double ARC_TO_SEGMENT_MAX_ERROR_MM = 0.005;
 
 class FOOTPRINT;
 class PAD;
+enum class EXTRUSION_MATERIAL;
+class EXTRUDED_3D_BODY;
 
 class TDocStd_Document;
 class XCAFApp_Application;
@@ -90,6 +89,38 @@ enum class OUTPUT_FORMAT
     FMT_OUT_U3D,
     FMT_OUT_PDF
 };
+
+
+/**
+ * Hold the messages of an alternate model probe, OCCT's included, until the caller knows
+ * whether that alternate loaded.
+ */
+class STEP_PROBE_REPORTER : public REPORTER
+{
+public:
+    REPORTER& Report( const wxString& aText, SEVERITY aSeverity = RPT_SEVERITY_UNDEFINED ) override
+    {
+        m_messages.emplace_back( aText, aSeverity );
+        return *this;
+    }
+
+    /// Pass the held messages on, with errors as warnings when the alternate did not load.
+    void Flush( REPORTER& aReporter, bool aLoaded ) const
+    {
+        for( const auto& [text, severity] : m_messages )
+        {
+            aReporter.Report( text, !aLoaded && severity == RPT_SEVERITY_ERROR ? RPT_SEVERITY_WARNING
+                                                                             : severity );
+        }
+    }
+
+    /// The probe running on this thread, which the OCCT message printer reports to.
+    static thread_local STEP_PROBE_REPORTER* s_active;
+
+private:
+    std::vector<std::pair<wxString, SEVERITY>> m_messages;
+};
+
 
 class STEP_PCB_MODEL
 {
@@ -187,9 +218,9 @@ public:
 
     // add a component at the given position and orientation
     bool AddComponent( const wxString& aBaseName, const wxString& aFileName,
-                       const std::vector<wxString>& aAltFilenames, const wxString& aRefDes,
-                       bool aBottom, VECTOR2D aPosition, double aRotation, VECTOR3D aOffset,
-                       VECTOR3D aOrientation, VECTOR3D aScale, bool aSubstituteModels = true );
+                       const std::vector<std::pair<wxString, wxString>>& aAltFilenames, const wxString& aRefDes,
+                       bool aBottom, VECTOR2D aPosition, double aRotation, VECTOR3D aOffset, VECTOR3D aOrientation,
+                       VECTOR3D aScale, bool aSubstituteModels = true );
 
     void SetCopperColor( double r, double g, double b );
     void SetPadColor( double r, double g, double b );
@@ -210,11 +241,13 @@ public:
 
     /**
      * Convert a SHAPE_POLY_SET to TopoDS_Shape's (polygonal vertical prisms, or flat faces)
-     * @param aShapes is the TopoDS_Shape list to append to
-     * @param aPolySet is the polygon set
-     * @param aConvertToArcs set to approximate with arcs
+     *
+     * @param aShapes is the TopoDS_Shape list to append to.
+     * @param aPolySet is the polygon set.
+     * @param aConvertToArcs set to approximate with arcs.
      * @param aThickness is the height of the created prism, or 0.0: flat face pointing up, -0.0: down.
-     * @param aOrigin is the origin of the coordinates
+     * @param aZposition is the Z axis coordinate of the shape.
+     * @param aOrigin is the origin of the coordinates.
      * @return true if success
      */
     bool MakeShapes( std::vector<TopoDS_Shape>& aShapes, const SHAPE_POLY_SET& aPolySet,
@@ -237,25 +270,28 @@ public:
                           const wxString& aRefDes );
 
     /**
-     * Add metallic pin extrusions for through-hole pads.
-     * Pins run from the opposite board surface (with 1mm protrusion) to the standoff height.
-     * @param aFootprint the footprint whose THT pads to extrude.
+     * Add pin extrusions for pad holes. Plated holes get metal pins and NPTH holes get pegs
+     * in the body material. The pins shift with the body Z offset.
+     * @param aFootprint the footprint whose pad holes to extrude.
+     * @param aBody supplies the pin transform, may be null.
      * @param aBottom true if the footprint is on the bottom side.
-     * @param aStandoff is the standoff height in mm.
+     * @param aStandoff is the standoff height plus the body Z offset in mm.
      * @param aOrigin is the coordinate origin.
      * @return true if any pins were created.
      */
-    bool AddExtrudedPins( const FOOTPRINT* aFootprint, bool aBottom, double aStandoff, const VECTOR2D& aOrigin );
+    bool AddExtrudedPins( const FOOTPRINT* aFootprint, const EXTRUDED_3D_BODY* aBody, bool aBottom, double aStandoff,
+                          const VECTOR2D& aOrigin );
 
     /**
      * Make a segment shape based on start and end point. If they're too close, make a cylinder.
      * It is a specialized version of MakeShape()
-     * @param aShape is the TopoDS_Shape to initialize (must be empty)
-     * @param aStartPoint is the start point of the segment
-     * @param aEndPoint is the end point of the segment
-     * @param aWidth is the width of the segment
+     * @param aShape is the TopoDS_Shape to initialize (must be empty).
+     * @param aStartPoint is the start point of the segment.
+     * @param aEndPoint is the end point of the segment.
+     * @param aWidth is the width of the segment.
      * @param aThickness is the height of the created segment, or 0.0: flat face pointing up, -0.0: down.
-     * @param aOrigin is the origin of the coordinates
+     * @param aZposition is the Z axis position of the segment.
+     * @param aOrigin is the origin of the coordinates.
      * @return true if success
      */
     bool MakeShapeAsThickSegment( TopoDS_Shape& aShape, const VECTOR2D& aStartPoint,
@@ -329,23 +365,30 @@ private:
     void getBoardBodyZPlacement( double& aZPos, double& aThickness );
 
     /**
+     * @return the board body thickness in mm, summed from the stackup dielectric and inner
+     * copper layers so the result does not depend on the order of the stackup items.
+     */
+    double getStackupBodyThickness() const;
+
+    /**
      * Load a 3D model data.
      *
      * @param aBaseName is the model name to set.
      * @param aFileName is the filename (different formats allowed)
      * but for WRML files a model data can be loaded instead of the vrml data,
      * not suitable in a step file.
-     * @param aAltFilenames provides additional filenames for WRL substitution.
+     * @param aAltFilenames provides source extension and filename pairs for WRL substitution.
      * @param aScale is the X,Y,Z scaling factors.
      * @param aLabel is the TDF_Label to store the data.
      * @param aSubstituteModels = true to allows data substitution, false to disallow.
      * @param aErrorMessage (can be nullptr) is an error message to be displayed on error.
+     * @param aCacheKey (can be nullptr) replaces the model cache key derived from \a aFileName.
      * @return true if successfully loaded, false on error.
      */
     bool getModelLabel( const wxString& aBaseName, const wxString& aFileName,
-                        const std::vector<wxString>& aAltFilenames, VECTOR3D aScale,
-                        TDF_Label& aLabel, bool aSubstituteModels,
-                        wxString* aErrorMessage = nullptr );
+                        const std::vector<std::pair<wxString, wxString>>& aAltFilenames, VECTOR3D aScale,
+                        TDF_Label& aLabel, bool aSubstituteModels, wxString* aErrorMessage = nullptr,
+                        const std::string* aCacheKey = nullptr );
 
     bool getModelLocation( bool aBottom, const VECTOR2D& aPosition, double aRotation, const VECTOR3D& aOffset,
                            const VECTOR3D& aOrientation, TopLoc_Location& aLocation );
@@ -423,6 +466,11 @@ private:
 
     /// The current output format for created file
     OUTPUT_FORMAT m_outFmt;
+
+    /// Thread-safe wrapper around the caller's reporter.  CreatePCB fuses and cuts on worker
+    /// threads that report through m_reporter, so it points at this wrapper rather than the raw
+    /// reporter to serialize those calls.
+    SYNC_REPORTER m_syncReporter;
     REPORTER*     m_reporter;
 };
 

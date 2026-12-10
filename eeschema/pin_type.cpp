@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <bitmaps.h>
@@ -28,16 +24,19 @@
 #include "pgm_base.h"
 
 
-// These are true singletons so it's OK for them to be globals.
+// Library loading initializes and reads these caches on worker threads. Keep them local to
+// each thread so initialization and language changes cannot invalidate another thread's data.
 
-static std::vector<BITMAPS> g_typeIcons;
-static wxArrayString        g_typeNames;
+static thread_local std::vector<BITMAPS> g_typeIcons;
+static thread_local wxArrayString        g_typeNames;
 
-static std::vector<BITMAPS> g_shapeIcons;
-static wxArrayString        g_shapeNames;
+static thread_local std::vector<BITMAPS> g_shapeIcons;
+static thread_local wxArrayString        g_shapeNames;
 
-static std::vector<BITMAPS> g_orientationIcons;
-static wxArrayString        g_orientationNames;
+static thread_local std::vector<BITMAPS> g_orientationIcons;
+static thread_local wxArrayString        g_orientationNames;
+
+static wxArrayString        g_numberDisplayNames;
 
 
 struct pinTypeStruct
@@ -52,12 +51,12 @@ struct pinShapeStruct
     BITMAPS  bitmap;
 };
 
-static std::map<ELECTRICAL_PINTYPE, struct pinTypeStruct>  g_pinElectricalTypes;
-static std::map<GRAPHIC_PINSHAPE,   struct pinShapeStruct> g_pinShapes;
-static std::map<PIN_ORIENTATION,    struct pinShapeStruct> g_pinOrientations;
+static thread_local std::map<ELECTRICAL_PINTYPE, struct pinTypeStruct> g_pinElectricalTypes;
+static thread_local std::map<GRAPHIC_PINSHAPE, struct pinShapeStruct>  g_pinShapes;
+static thread_local std::map<PIN_ORIENTATION, struct pinShapeStruct>   g_pinOrientations;
 
 
-static int g_language = wxLANGUAGE_UNKNOWN;
+static thread_local int g_language = wxLANGUAGE_UNKNOWN;
 
 
 PIN_ORIENTATION PinOrientationCode( size_t index )
@@ -94,6 +93,7 @@ void InitTables()
         { ELECTRICAL_PINTYPE::PT_OPENCOLLECTOR, { _( "Open collector" ), BITMAPS::pintype_opencoll } },
         { ELECTRICAL_PINTYPE::PT_OPENEMITTER,   { _( "Open emitter" ),   BITMAPS::pintype_openemit } },
         { ELECTRICAL_PINTYPE::PT_NC,            { _( "Unconnected" ),    BITMAPS::pintype_noconnect } },
+        { ELECTRICAL_PINTYPE::PT_INHERIT,       { _( "Unspecified" ),    BITMAPS::pintype_notspecif } },
     };
 
     g_pinShapes = {
@@ -106,46 +106,56 @@ void InitTables()
         { GRAPHIC_PINSHAPE::OUTPUT_LOW,         { _( "Output low" ),         BITMAPS::pinshape_active_low_output } },
         { GRAPHIC_PINSHAPE::FALLING_EDGE_CLOCK, { _( "Falling edge clock" ), BITMAPS::pinshape_clock_fall } },
         { GRAPHIC_PINSHAPE::NONLOGIC,           { _( "NonLogic" ),           BITMAPS::pinshape_nonlogic } },
+        { GRAPHIC_PINSHAPE::INHERIT,            { _( "Unspecified" ),        BITMAPS::pintype_notspecif } },
     };
 
     g_pinOrientations = {
-        { PIN_ORIENTATION::PIN_RIGHT, { _( "Right" ), BITMAPS::pinorient_right } },
-        { PIN_ORIENTATION::PIN_LEFT,  { _( "Left" ),  BITMAPS::pinorient_left } },
-        { PIN_ORIENTATION::PIN_UP,    { _( "Up" ),    BITMAPS::pinorient_up } },
-        { PIN_ORIENTATION::PIN_DOWN,  { _( "Down" ),  BITMAPS::pinorient_down } },
+        { PIN_ORIENTATION::PIN_RIGHT, { _( "Right" ),       BITMAPS::pinorient_right } },
+        { PIN_ORIENTATION::PIN_LEFT,  { _( "Left" ),        BITMAPS::pinorient_left } },
+        { PIN_ORIENTATION::PIN_UP,    { _( "Up" ),          BITMAPS::pinorient_up } },
+        { PIN_ORIENTATION::PIN_DOWN,  { _( "Down" ),        BITMAPS::pinorient_down } },
+        { PIN_ORIENTATION::INHERIT,   { _( "Unspecified" ), BITMAPS::pintype_notspecif } },
+    };
+
+    // Indexed by PIN_NUMBER_DISPLAY, so the order is the enum's, not alphabetical
+    g_numberDisplayNames = {
+        _( "All numbers" ),
+        _( "First number only" ),
+        _( "First number and icon" ),
+        _( "First number and count" ),
+        _( "Icon only" ),
     };
     // clang-format on
+
+    wxASSERT( g_numberDisplayNames.GetCount() == PIN_NUMBER_DISPLAYS_TOTAL );
 
     g_language = Pgm().GetSelectedLanguageIdentifier();
 
     g_typeIcons.clear();
     g_typeNames.clear();
 
-    for( unsigned i = 0; i < ELECTRICAL_PINTYPES_TOTAL; ++i )
+    for( const auto& [pinType, pinData] : g_pinElectricalTypes )
     {
-        g_typeIcons.push_back( ElectricalPinTypeGetBitmap( static_cast<ELECTRICAL_PINTYPE>( i ) ) );
-        g_typeNames.push_back( ElectricalPinTypeGetText( static_cast<ELECTRICAL_PINTYPE>( i ) ) );
+        g_typeIcons.push_back( pinData.bitmap );
+        g_typeNames.push_back( pinData.name );
     }
 
     g_shapeIcons.clear();
     g_shapeNames.clear();
 
-    for( unsigned i = 0; i < GRAPHIC_PINSHAPES_TOTAL; ++i )
+    for( const auto& [shapeType, shapeData] : g_pinShapes )
     {
-        g_shapeIcons.push_back( PinShapeGetBitmap( static_cast<GRAPHIC_PINSHAPE>( i ) ) );
-        g_shapeNames.push_back( PinShapeGetText( static_cast<GRAPHIC_PINSHAPE>( i ) ) );
+        g_shapeIcons.push_back( shapeData.bitmap );
+        g_shapeNames.push_back( shapeData.name );
     }
 
     g_orientationIcons.clear();
     g_orientationNames.clear();
 
-    for( PIN_ORIENTATION orientation : magic_enum::enum_values<PIN_ORIENTATION>() )
+    for( const auto& [orientationType, orientationData] : g_pinOrientations )
     {
-        if( orientation != PIN_ORIENTATION::INHERIT )
-        {
-            g_orientationIcons.push_back( PinOrientationGetBitmap( orientation ) );
-            g_orientationNames.push_back( PinOrientationName( orientation ) );
-        }
+        g_orientationIcons.push_back( orientationData.bitmap );
+        g_orientationNames.push_back( orientationData.name );
     }
 }
 
@@ -274,15 +284,29 @@ wxString PinOrientationName( PIN_ORIENTATION aOrientation )
 }
 
 
-BITMAPS PinOrientationGetBitmap( PIN_ORIENTATION aOrientation )
+const wxArrayString& PinNumberDisplayNames()
 {
-    if( g_pinOrientations.empty() )
+    if( g_numberDisplayNames.empty() || g_language != Pgm().GetSelectedLanguageIdentifier() )
         InitTables();
 
-    auto it = g_pinOrientations.find( aOrientation );
-
-    wxCHECK_MSG( it != g_pinOrientations.end(), BITMAPS::INVALID_BITMAP,
-                 wxString::Format( "Pin orientation not found for type %d!", (int) aOrientation ) );
-
-    return it->second.bitmap;
+    return g_numberDisplayNames;
 }
+
+
+PIN_NUMBER_DISPLAY PinNumberDisplayCode( size_t index )
+{
+    wxCHECK( index < static_cast<size_t>( PIN_NUMBER_DISPLAYS_TOTAL ), PIN_NUMBER_DISPLAY::ALL );
+
+    return static_cast<PIN_NUMBER_DISPLAY>( index );
+}
+
+
+int PinNumberDisplayIndex( PIN_NUMBER_DISPLAY code )
+{
+    if( code == PIN_NUMBER_DISPLAY::INHERIT )
+        return wxNOT_FOUND;
+
+    return static_cast<int>( code );
+}
+
+

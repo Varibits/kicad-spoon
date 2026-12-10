@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
@@ -136,6 +132,57 @@ BOOST_AUTO_TEST_CASE( UniIterIncrement )
     BOOST_CHECK( it == end );
     BOOST_CHECK( it <= end );
     BOOST_CHECK( !( it < end ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( UniIterStepsOverInvalidByte )
+{
+    // Release builds store this Latin-1 é unchecked, so mute the debug check
+    wxAssertHandler_t prevHandler = wxSetAssertHandler( nullptr );
+    UTF8              u0 { "R\xE9s" };
+    wxSetAssertHandler( prevHandler );
+
+    UTF8::uni_iter it = u0.ubegin();
+
+    ++it;
+    prevHandler = wxSetAssertHandler( nullptr );
+    unsigned invalid = *it;
+    wxSetAssertHandler( prevHandler );
+    BOOST_CHECK_EQUAL( invalid, 0xFFFDu );
+
+    ++it;
+    BOOST_REQUIRE( it < u0.uend() );
+    BOOST_CHECK_EQUAL( *it, 's' );
+
+    ++it;
+    BOOST_CHECK( it == u0.uend() );
+}
+
+
+BOOST_AUTO_TEST_CASE( RejectEncodedSurrogate )
+{
+    // U+D800 encoded as three bytes, which RFC 3629 forbids
+    BOOST_CHECK( !IsUTF8( "\xED\xA0\x80" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( AppendCodePoint )
+{
+    UTF8 u0;
+
+    u0 += 0x41u;
+    u0 += 0xE9u;
+    u0 += 0x20ACu;
+    u0 += 0x1F615u;
+    u0 += 0xD800u;
+    u0 += 0x110000u;
+
+    BOOST_CHECK_EQUAL( std::string( u0 ), std::string( "A"
+                                                       "\xC3\xA9"
+                                                       "\xE2\x82\xAC"
+                                                       "\xF0\x9F\x98\x95"
+                                                       "\xEF\xBF\xBD"
+                                                       "\xEF\xBF\xBD" ) );
 }
 
 

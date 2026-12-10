@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -30,6 +26,7 @@
 
 #include <string_utils.h>
 #include <confirm.h>
+#include <name_validation.h>
 #include <validators.h>
 #include <template_fieldnames.h>
 
@@ -42,15 +39,11 @@
 #include <refdes_utils.h>
 
 
-FOOTPRINT_NAME_VALIDATOR::FOOTPRINT_NAME_VALIDATOR( wxString* aValue ) :
+LIB_ITEM_NAME_VALIDATOR::LIB_ITEM_NAME_VALIDATOR( wxString* aValue ) :
     wxTextValidator( wxFILTER_EXCLUDE_CHAR_LIST, aValue )
 {
-    // This list of characters follows the string from footprint.cpp which, in turn mimics the
-    // strings from lib_id.cpp
-    // TODO: Unify forbidden character lists
-    wxString illegalChars = wxS( "%$<>\t\n\r\"\\/:" );
-    SetCharExcludes( illegalChars );
- }
+    SetCharExcludes( GetLibFilenameForbiddenChars() );
+}
 
 
 ENV_VAR_NAME_VALIDATOR::ENV_VAR_NAME_VALIDATOR( wxString* aValue ) :
@@ -249,6 +242,11 @@ FIELD_VALIDATOR::FIELD_VALIDATOR( FIELD_T aFieldId, wxString* aValue ) :
     {
         excludes += wxT( "/" );
     }
+    else if( aFieldId == FIELD_T::SHEET_REF_SUFFIX )
+    {
+        // '?' marks unannotated references and ',' is reserved for stacked sheet series
+        excludes += wxT( " ?," );
+    }
 
     long style = GetStyle();
 
@@ -293,8 +291,16 @@ wxString GetFieldValidationErrorMessage( FIELD_T aFieldId, const wxString& aValu
 {
     FIELD_VALIDATOR validator( aFieldId );
     wxString        msg;
+    wxString        value = aValue;
 
-    if( validator.HasFlag( wxFILTER_EMPTY ) && aValue.empty() )
+    // Editors and rendering each unescape, so {brace}comma} must not survive as a hidden comma
+    if( aFieldId == FIELD_T::SHEET_REF_SUFFIX )
+    {
+        for( wxString next = UnescapeString( value ); next != value; next = UnescapeString( value ) )
+            value = next;
+    }
+
+    if( validator.HasFlag( wxFILTER_EMPTY ) && value.empty() )
     {
         switch( aFieldId )
         {
@@ -310,7 +316,7 @@ wxString GetFieldValidationErrorMessage( FIELD_T aFieldId, const wxString& aValu
 
         for( const wxUniCharRef& excludeChar : validator.GetCharExcludes() )
         {
-            if( aValue.Find( excludeChar ) != wxNOT_FOUND )
+            if( value.Find( excludeChar ) != wxNOT_FOUND )
             {
                 if( excludeChar == '\r' )
                     badCharsFound.Add( _( "carriage return" ) );
@@ -375,6 +381,10 @@ wxString GetFieldValidationErrorMessage( FIELD_T aFieldId, const wxString& aValu
                 msg.Printf( _( "The sheet filename cannot contain %s character(s)." ), badChars );
                 break;
 
+            case FIELD_T::SHEET_REF_SUFFIX:
+                msg.Printf( _( "The reference suffix cannot contain %s character(s)." ), badChars );
+                break;
+
             default:
                 msg.Printf( _( "The field cannot contain %s character(s)." ), badChars );
                 break;
@@ -384,13 +394,18 @@ wxString GetFieldValidationErrorMessage( FIELD_T aFieldId, const wxString& aValu
 
     if( msg.empty() )
     {
-        if( aFieldId == FIELD_T::REFERENCE && aValue.Contains( wxT( "${" ) ) )
+        if( aFieldId == FIELD_T::REFERENCE && value.Contains( wxT( "${" ) ) )
         {
             msg.Printf( _( "The reference designator cannot contain text variable references" ) );
         }
-        else if( aFieldId == FIELD_T::REFERENCE && UTIL::GetRefDesPrefix( aValue ).IsEmpty() )
+        else if( aFieldId == FIELD_T::REFERENCE && UTIL::GetRefDesPrefix( value ).IsEmpty() )
         {
             msg.Printf( _( "References must start with a letter." ) );
+        }
+        else if( aFieldId == FIELD_T::SHEET_REF_SUFFIX && !value.empty() && wxIsdigit( value[0] ) )
+        {
+            // References end in their number, so R1 with suffix 2 would read as R12
+            msg = _( "The reference suffix cannot start with a digit." );
         }
     }
 

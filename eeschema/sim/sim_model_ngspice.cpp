@@ -15,17 +15,13 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * https://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "sim/sim_model_ngspice.h"
 
 #include <boost/algorithm/string.hpp>
-#include <fmt/core.h>
+#include <fmt/format.h>
 #include <ki_exception.h>
 
 
@@ -62,7 +58,7 @@ std::vector<std::string> SPICE_GENERATOR_NGSPICE::CurrentNames( const SPICE_ITEM
 
 
 SIM_MODEL_NGSPICE::SIM_MODEL_NGSPICE( TYPE aType ) :
-    SIM_MODEL_SPICE( aType, std::make_unique<SPICE_GENERATOR_NGSPICE>( *this ) )
+        SIM_MODEL_SPICE( aType, std::make_unique<SPICE_GENERATOR_NGSPICE>( *this ) )
 {
     const MODEL_INFO& modelInfo = ModelInfo( getModelType() );
 
@@ -70,8 +66,8 @@ SIM_MODEL_NGSPICE::SIM_MODEL_NGSPICE( TYPE aType ) :
     {
         // For now, only the geometry and flags parameters.
         if( paramInfo.category == SIM_MODEL::PARAM::CATEGORY::PRINCIPAL
-            || paramInfo.category == SIM_MODEL::PARAM::CATEGORY::GEOMETRY
-            || paramInfo.category == SIM_MODEL::PARAM::CATEGORY::FLAGS )
+                || paramInfo.category == SIM_MODEL::PARAM::CATEGORY::GEOMETRY
+                || paramInfo.category == SIM_MODEL::PARAM::CATEGORY::FLAGS )
         {
             AddParam( paramInfo );
         }
@@ -84,7 +80,7 @@ SIM_MODEL_NGSPICE::SIM_MODEL_NGSPICE( TYPE aType ) :
 
 int SIM_MODEL_NGSPICE::doFindParam( const std::string& aParamName ) const
 {
-    for( int ii = 0; ii < (int) GetParamCount(); ++ii )
+    for( int ii = 0; ii < GetParamCount(); ++ii )
     {
         const PARAM& param = GetParam( ii );
 
@@ -93,7 +89,7 @@ int SIM_MODEL_NGSPICE::doFindParam( const std::string& aParamName ) const
     }
 
     // Look for escaped param names as a second pass (as they're less common)
-    for( int ii = 0; ii < (int) GetParamCount(); ++ii )
+    for( int ii = 0; ii < GetParamCount(); ++ii )
     {
         const PARAM& param = GetParam( ii );
 
@@ -120,7 +116,7 @@ void SIM_MODEL_NGSPICE::SetParamFromSpiceCode( const std::string& aParamName,
     // First we try to use the name as is. Note that you can't set instance parameters from this
     // function, it's for ".model" cards, not for instantiations.
 
-    for( int ii = 0; ii < (int) GetParamCount(); ++ii )
+    for( int ii = 0; ii < GetParamCount(); ++ii )
     {
         const PARAM& param = GetParam( ii );
 
@@ -135,7 +131,7 @@ void SIM_MODEL_NGSPICE::SetParamFromSpiceCode( const std::string& aParamName,
     }
 
     // Look for escaped param names as a second pass (as they're less common)
-    for( int ii = 0; ii < (int) GetParamCount(); ++ii )
+    for( int ii = 0; ii < GetParamCount(); ++ii )
     {
         const PARAM& param = GetParam( ii );
 
@@ -163,7 +159,7 @@ void SIM_MODEL_NGSPICE::SetParamFromSpiceCode( const std::string& aParamName,
         {
             // Find an actual parameter with the same id.  Even if the ngspiceParam was
             // superfluous, its alias target might not be.
-            for( int ii = 0; ii < (int) GetParamCount(); ++ii )
+            for( int ii = 0; ii < GetParamCount(); ++ii )
             {
                 const PARAM::INFO& paramInfo = GetParam( ii ).info;
 
@@ -182,7 +178,7 @@ void SIM_MODEL_NGSPICE::SetParamFromSpiceCode( const std::string& aParamName,
     }
 
     if( !canSilentlyIgnoreParam( aParamName ) )
-        THROW_IO_ERROR( wxString::Format( "Unknown simulation model parameter '%s'", aParamName ) );
+        THROW_IO_ERRORF( _( "Unknown simulation model parameter '%s'" ), aParamName );
 }
 
 

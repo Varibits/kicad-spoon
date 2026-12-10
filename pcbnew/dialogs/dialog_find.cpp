@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <pcb_edit_frame.h> // Keep this include at top to avoid compil issue on MSYS2
@@ -32,7 +28,9 @@
 #include <dialog_find.h>
 #include <string_utils.h>
 #include <hotkeys_basic.h>
+#include <kiplatform/ui.h>
 #include <string>
+#include <tool/tool_dispatcher.h>
 #include <tool/tool_manager.h>
 #include <tools/pcb_actions.h>
 #include <wx/fdrepdlg.h>
@@ -77,6 +75,7 @@ DIALOG_FIND::DIALOG_FIND( PCB_EDIT_FRAME *aFrame ) :
     {
         wxString hotkeyHint = wxString::Format( wxT( " (%s)" ), KeyNameFromKeyCode( hotkey ) );
         m_searchPanelLink->SetLabel( m_searchPanelLink->GetLabel() + hotkeyHint );
+        m_searchPanelLink->GetParent()->Layout();
     }
 
     m_findNext->SetDefault();
@@ -123,6 +122,30 @@ void DIALOG_FIND::onFindPreviousClick( wxCommandEvent& aEvent )
 }
 
 
+void DIALOG_FIND::OnCharHook( wxKeyEvent& aEvent )
+{
+    bool                      special = false;
+    std::optional<TOOL_EVENT> evt = m_frame->GetToolDispatcher()->GetToolEvent( &aEvent, &special );
+
+    if( evt && evt->IsKeyPressed() && evt->KeyCode() )
+    {
+        // Match the user's hotkeys for the find actions, so they work while the dialog has focus
+        int hotkey = evt->Modifier() | evt->KeyCode();
+
+        for( TOOL_ACTION* action : { &ACTIONS::findNext, &ACTIONS::findPrevious } )
+        {
+            if( hotkey == action->GetHotKey() || hotkey == action->GetHotKeyAlt() )
+            {
+                FindNext( action == &ACTIONS::findPrevious );
+                return;
+            }
+        }
+    }
+
+    DIALOG_SHIM::OnCharHook( aEvent );
+}
+
+
 void DIALOG_FIND::onSearchAgainClick( wxCommandEvent& aEvent )
 {
     m_upToDate = false;
@@ -135,7 +158,6 @@ void DIALOG_FIND::onShowSearchPanel( wxHyperlinkEvent& event )
     m_frame->GetToolManager()->RunAction( ACTIONS::showSearch );
 
     Show( false );
-    EndModal( wxID_CANCEL );
 
     CallAfter(
             []()
@@ -194,8 +216,7 @@ void DIALOG_FIND::search( bool aDirection )
 
     EDA_SEARCH_DATA& frd = m_frame->GetFindReplaceData();
 
-    if( m_matchCase->GetValue() )
-        frd.matchCase = true;
+    frd.matchCase = m_matchCase->GetValue();
 
     if( m_matchWords->GetValue() )
         frd.matchMode = EDA_SEARCH_MATCH_MODE::WHOLEWORD;
@@ -209,7 +230,6 @@ void DIALOG_FIND::search( bool aDirection )
     // Search parameters
     frd.findString = searchString;
 
-    m_frame->GetToolManager()->RunAction( ACTIONS::selectionClear );
     m_frame->GetCanvas()->GetViewStart( &screen->m_StartVisu.x, &screen->m_StartVisu.y );
 
     BOARD* board = m_frame->GetBoard();
@@ -377,6 +397,7 @@ void DIALOG_FIND::search( bool aDirection )
     }
     else
     {
+        m_frame->GetToolManager()->RunAction( ACTIONS::selectionClear );
         m_frame->GetToolManager()->RunAction<EDA_ITEM*>( ACTIONS::selectItem, *m_it );
 
         msg.Printf( _( "'%s' found" ), searchString );
@@ -398,7 +419,7 @@ bool DIALOG_FIND::Show( bool show )
     bool ret = DIALOG_FIND_BASE::Show( show );
 
     if( show )
-        m_searchCombo->SetFocus();
+        KIPLATFORM::UI::SetFocusWhenActive( m_searchCombo );
 
     return ret;
 }

@@ -15,14 +15,11 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "zone_preview_notebook.h"
+#include <memory>
 #include <wx/debug.h>
 #include <wx/imaglist.h>
 #include <wx/panel.h>
@@ -51,25 +48,30 @@ enum LAYER_ICON_SIZE
 class ZONE_PREVIEW_NOTEBOOK_PAGE : public wxPanel
 {
 public:
-    ZONE_PREVIEW_NOTEBOOK_PAGE( wxWindow* aParent, BOARD* aBoard, ZONE* aZone, PCB_LAYER_ID aLayer,
-                                GAL_DISPLAY_OPTIONS_IMPL& aOpts, EDA_DRAW_PANEL_GAL::GAL_TYPE aGalType ) :
+    ZONE_PREVIEW_NOTEBOOK_PAGE( wxWindow* aParent, PCB_LAYER_ID aLayer ) :
             wxPanel( aParent ),
             m_layer( aLayer ),
             m_canvas( nullptr )
     {
         SetSizer( new wxBoxSizer( wxHORIZONTAL ) );
+    }
 
-        m_canvas = new ZONE_PREVIEW_CANVAS( aBoard, aZone->Clone( aLayer ), aLayer, this, aOpts, aGalType );
+    // Only once the page is in the notebook, as adding it reparents the page and strands an EGL surface
+    void CreateCanvas( BOARD* aBoard, ZONE* aZone, GAL_DISPLAY_OPTIONS_IMPL& aOpts,
+                       EDA_DRAW_PANEL_GAL::GAL_TYPE aGalType )
+    {
+        m_canvas = new ZONE_PREVIEW_CANVAS( aBoard, std::unique_ptr<ZONE>( aZone->Clone( m_layer ) ), m_layer, this,
+                                            aOpts, aGalType );
         GetSizer()->Add( m_canvas, 1, wxEXPAND );
         Layout();
         GetSizer()->Fit( this );
     }
 
-    int  GetLayer() const { return m_layer; }
+    PCB_LAYER_ID GetLayer() const { return m_layer; }
     ZONE_PREVIEW_CANVAS* GetCanvas() const { return m_canvas; }
 
 private:
-    int                  m_layer;
+    PCB_LAYER_ID         m_layer;
     ZONE_PREVIEW_CANVAS* m_canvas;
 };
 
@@ -127,8 +129,9 @@ void ZONE_PREVIEW_NOTEBOOK::OnZoneSelectionChanged( ZONE* aZone )
         }
     }
 
-    while( GetPageCount() )
-        RemovePage( 0 );
+    // Detaching a page destroys the native window under its GAL canvas but leaves the canvas
+    // repainting into it, so the pages have to be destroyed outright
+    DeleteAllPages();
 
     if( !aZone )
         return;
@@ -139,12 +142,11 @@ void ZONE_PREVIEW_NOTEBOOK::OnZoneSelectionChanged( ZONE* aZone )
     {
         BOARD*                      board = m_pcbFrame->GetBoard();
         wxString                    layerName = board->GetLayerName( layer );
-        ZONE_PREVIEW_NOTEBOOK_PAGE* page =
-                new ZONE_PREVIEW_NOTEBOOK_PAGE( this, board, aZone, layer,
-                                               m_pcbFrame->GetGalDisplayOptions(),
-                                               m_pcbFrame->GetCanvas()->GetBackend() );
+        ZONE_PREVIEW_NOTEBOOK_PAGE* page = new ZONE_PREVIEW_NOTEBOOK_PAGE( this, layer );
 
         AddPage( page, layerName, false, layer );
+        page->CreateCanvas( board, aZone, m_pcbFrame->GetGalDisplayOptions(),
+                            m_pcbFrame->GetCanvas()->GetBackend() );
         page->Layout();
 
         if( m_hasSavedZoom )
@@ -155,6 +157,10 @@ void ZONE_PREVIEW_NOTEBOOK::OnZoneSelectionChanged( ZONE* aZone )
         if( layer == preferredLayer )
             preferredPage = page;
     }
+
+    // A zone on a rescue layer has no UI order, so it yields no pages and nothing to select
+    if( GetPageCount() == 0 )
+        return;
 
     if( !preferredPage )
         preferredPage = static_cast<ZONE_PREVIEW_NOTEBOOK_PAGE*>( GetPage( 0 ) );
@@ -168,11 +174,21 @@ void ZONE_PREVIEW_NOTEBOOK::OnZoneSelectionChanged( ZONE* aZone )
 
 void ZONE_PREVIEW_NOTEBOOK::OnPageChanged( wxNotebookEvent& aEvent )
 {
-    SetSelection( aEvent.GetSelection() );
     aEvent.Skip();
 
     // Reinit canvas size parameters and display
     PostSizeEvent();
+}
+
+
+PCB_LAYER_ID ZONE_PREVIEW_NOTEBOOK::GetCurrentLayer() const
+{
+    const wxWindow* page = GetCurrentPage();
+
+    if( !page )
+        return UNDEFINED_LAYER;
+
+    return static_cast<const ZONE_PREVIEW_NOTEBOOK_PAGE*>( page )->GetLayer();
 }
 
 

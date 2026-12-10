@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef NOTIFICATIONS_MANAGER_H
@@ -27,14 +23,18 @@
 
 #include <kicommon.h>
 #include <functional>
+#include <list>
 #include <vector>
 
-class wxString;
+#include <wx/filename.h>
+#include <wx/gdicmn.h>
+#include <wx/string.h>
+
 class KISTATUSBAR;
 struct NOTIFICATION;
 class NOTIFICATIONS_LIST;
 class wxWindow;
-class wxCloseEvent;
+class wxWindowDestroyEvent;
 
 
 struct KICOMMON_API NOTIFICATION
@@ -74,6 +74,11 @@ public:
     void Remove( const wxString& aKey );
 
     /**
+     * Remove every notification whose key starts with aKeyPrefix.
+     */
+    void RemoveWithPrefix( const wxString& aKeyPrefix );
+
+    /**
      * Load notifications stored from disk.
      */
     void Load();
@@ -102,11 +107,11 @@ private:
     /**
      * Handle removing the shown list window from our list of shown windows.
      */
-    void onListWindowClosed( wxCloseEvent& aEvent );
+    void onListWindowDestroyed( wxWindowDestroyEvent& aEvent );
 
 private:
-    /// Current stack of notifications.
-    std::vector<NOTIFICATION>        m_notifications;
+    /// Current stack of notifications. A list, since shown panels hold pointers to its elements.
+    std::list<NOTIFICATION>          m_notifications;
 
     /// Currently shown notification lists.
     std::vector<NOTIFICATIONS_LIST*> m_shownDialogs;

@@ -14,17 +14,15 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
-#ifndef KICAD_DIALOG_IMPORT_SETTINGS_H
-#define KICAD_DIALOG_IMPORT_SETTINGS_H
+#pragma once
 
+#include <vector>
+
+#include <widgets/wx_filepickerctrl.h>
 #include "dialog_import_settings_base.h"
 
 
@@ -34,42 +32,28 @@ class PCB_EDIT_FRAME;
 class DIALOG_IMPORT_SETTINGS : public DIALOG_IMPORT_SETTINGS_BASE
 {
 public:
-    DIALOG_IMPORT_SETTINGS( wxWindow* aParent, PCB_EDIT_FRAME* aFrame );
-
-    void OnBrowseClicked( wxCommandEvent& event ) override;
-    void OnSelectAll( wxCommandEvent& event ) override;
-    void OnCheckboxClicked( wxCommandEvent& event ) override;
+    DIALOG_IMPORT_SETTINGS( wxWindow* aParent );
 
     bool TransferDataToWindow() override;
     bool TransferDataFromWindow() override;
 
-    /**
-     * Enable or disable the "Import Settings" button.
-     *
-     * This dialog defaults to all import selections cleared, and the "Import
-     * Settings" button disabled.  The user must check at least one of the import
-     * selection checkboxes for the "Import Settings" button to be enabled.
-     *
-     * @return the "Import Settings" button enable state.
-     */
-    bool UpdateImportSettingsButton();
-
-    /**
-     * Update "Select All" button label as appropriate
-     */
-    void UpdateSelectAllButton();
-
-    wxString GetFilePath() { return m_filePath; }
+    wxString GetFilePath() const { return m_filePickerCtrl->GetPath(); }
 
 protected:
-    PCB_EDIT_FRAME* m_frame;
-    static wxString m_filePath;
+    void OnSelectAll( wxCommandEvent& event ) override;
+    void OnCheckboxClicked( wxCommandEvent& event ) override;
+
+    bool anyOptionSelected() const;
+
+    /**
+     * Label the toggle for what it will actually do to the current selection.
+     */
+    void updateSelectAllButton();
 
 private:
     /**
-     * Store state used to toggle button between "Select All" and "Deselect All"
+     * Every import selection checkbox, so that the enable, select-all and deselect-all paths
+     * cannot drift apart as options are added.
      */
-    bool m_showSelectAllOnBtn;
+    std::vector<wxCheckBox*> m_options;
 };
-
-#endif //KICAD_DIALOG_IMPORT_SETTINGS_H

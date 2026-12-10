@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <update_manager.h>
@@ -48,8 +44,6 @@
 #include <wx/notifmsg.h>
 
 #include <background_jobs_monitor.h>
-
-#include <thread_pool.h>
 
 #include <build_version.h>
 
@@ -88,14 +82,11 @@ UPDATE_MANAGER::UPDATE_MANAGER() : m_working( false )
 
 UPDATE_MANAGER::~UPDATE_MANAGER()
 {
-    if( m_updateBackgroundJob )
-    {
-        if( m_updateBackgroundJob->m_reporter )
-            m_updateBackgroundJob->m_reporter->Cancel();
+    if( m_updateBackgroundJob && m_updateBackgroundJob->m_reporter )
+        m_updateBackgroundJob->m_reporter->Cancel();
 
-        if( m_updateTask.valid() )
-            m_updateTask.wait();
-    }
+    if( m_updateTask.valid() )
+        m_updateTask.wait();
 }
 
 
@@ -170,10 +161,8 @@ int UPDATE_MANAGER::PostRequest( const wxString& aUrl, std::string aRequestBody,
 
 void UPDATE_MANAGER::CheckForUpdate( wxWindow* aNoticeParent )
 {
-    if( m_working )
+    if( m_working.exchange( true ) )
         return;
-
-    m_working = false;
 
     m_updateBackgroundJob = Pgm().GetBackgroundJobMonitor().Create( _( "Update Check" ) );
 
@@ -272,11 +261,13 @@ void UPDATE_MANAGER::CheckForUpdate( wxWindow* aNoticeParent )
 
         settings->m_lastUpdateCheckTime = wxDateTime::Now().FormatISOCombined();
 
+        // Leave the handle set.  The destructor reads it to cancel the reporter, and clearing
+        // it here races that read
         Pgm().GetBackgroundJobMonitor().Remove( m_updateBackgroundJob );
-        m_updateBackgroundJob = nullptr;
         m_working = false;
     };
 
-    thread_pool& tp = GetKiCadThreadPool();
-    m_updateTask = tp.submit_task( update_check );
+    // Never the shared compute pool.  A firewall that drops packets parks this in connect() for
+    // the full curl timeout, and everything waiting on a pool worker stalls with it
+    m_updateTask = std::async( std::launch::async, update_check );
 }

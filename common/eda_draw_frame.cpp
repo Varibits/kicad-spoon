@@ -16,16 +16,13 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <api/api_plugin_manager.h>
 #include <base_screen.h>
 #include <bitmaps.h>
+#include <bitmap_store.h>
 #include <confirm.h>
 #include <core/arraydim.h>
 #include <core/kicad_algo.h>
@@ -69,9 +66,10 @@
 #include <widgets/msgpanel.h>
 #include <widgets/properties_panel.h>
 #include <widgets/net_inspector_panel.h>
+#include <widgets/git_commit_pane.h>
 #include <widgets/filedlg_hook_new_library.h>
+#include <project.h>
 #include <wx/event.h>
-#include <wx/snglinst.h>
 #include <widgets/ui_common.h>
 #include <widgets/search_pane.h>
 #include <wx/dirdlg.h>
@@ -79,7 +77,6 @@
 #include <wx/debug.h>
 #include <wx/socket.h>
 
-#include <wx/snglinst.h>
 #include <wx/fdrepdlg.h>
 #include <tool/editor_conditions.h>
 
@@ -94,7 +91,7 @@ BEGIN_EVENT_TABLE( EDA_DRAW_FRAME, KIWAY_PLAYER )
 END_EVENT_TABLE()
 
 
-bool EDA_DRAW_FRAME::m_openGLFailureOccured = false;
+std::set<EDA_DRAW_PANEL_GAL::GAL_TYPE> EDA_DRAW_FRAME::m_failedCanvases;
 
 
 EDA_DRAW_FRAME::EDA_DRAW_FRAME( KIWAY* aKiway, wxWindow* aParent, FRAME_T aFrameType,
@@ -106,6 +103,7 @@ EDA_DRAW_FRAME::EDA_DRAW_FRAME( KIWAY* aKiway, wxWindow* aParent, FRAME_T aFrame
 {
     m_gridSelectBox       = nullptr;
     m_zoomSelectBox       = nullptr;
+    m_zoomCustomEntry     = wxNOT_FOUND;
     m_overrideLocksCb     = nullptr;
     m_searchPane          = nullptr;
     m_undoRedoCountMax    = DEFAULT_MAX_UNDO_ITEMS;
@@ -125,6 +123,7 @@ EDA_DRAW_FRAME::EDA_DRAW_FRAME( KIWAY* aKiway, wxWindow* aParent, FRAME_T aFrame
     m_hotkeyPopup         = nullptr;
     m_propertiesPanel     = nullptr;
     m_netInspectorPanel   = nullptr;
+    m_gitCommitPane = nullptr;
 
     SetUserUnits( EDA_UNITS::MM );
 
@@ -132,7 +131,9 @@ EDA_DRAW_FRAME::EDA_DRAW_FRAME( KIWAY* aKiway, wxWindow* aParent, FRAME_T aFrame
 
     if( ( aStyle & wxFRAME_NO_TASKBAR ) == 0 )
     {
-        CreateStatusBar( 8 )->SetDoubleBuffered( true );
+        // Field 7 is reserved for the Design Workspace status pill. It has no width on frames that
+        // do not show the pill, and the constraint field stays last so a background job label clears it
+        CreateStatusBar( 9 )->SetDoubleBuffered( true );
 
         GetStatusBar()->SetFont( KIUI::GetStatusFont( this ) );
 
@@ -177,7 +178,7 @@ EDA_DRAW_FRAME::EDA_DRAW_FRAME( KIWAY* aKiway, wxWindow* aParent, FRAME_T aFrame
 
 EDA_DRAW_FRAME::~EDA_DRAW_FRAME()
 {
-    if( !m_openGLFailureOccured )
+    if( m_failedCanvases.empty() )
         saveCanvasTypeSetting( m_canvasType );
 
     delete m_actions;
@@ -235,7 +236,22 @@ void EDA_DRAW_FRAME::configureToolbars()
             [this]( ACTION_TOOLBAR* aToolbar )
             {
                 if( !m_overrideLocksCb )
+                {
                     m_overrideLocksCb = new wxCheckBox( aToolbar, ID_ON_OVERRIDE_LOCKS, _( "Override locks" ) );
+
+                    // Clicking the checkbox takes focus off the canvas, so return it
+                    m_overrideLocksCb->Bind( wxEVT_CHECKBOX,
+                                             [this]( wxCommandEvent& aEvent )
+                                             {
+                                                 if( m_toolManager )
+                                                     m_toolManager->PostEvent( EVENTS::SelectedEvent );
+
+                                                 if( m_canvas )
+                                                     m_canvas->SetFocus();
+
+                                                 aEvent.Skip();
+                                             } );
+                }
 
                 aToolbar->Add( m_overrideLocksCb );
             };
@@ -269,15 +285,6 @@ bool EDA_DRAW_FRAME::LockFile( const wxString& aFileName )
     m_file_checker.reset();
 
     m_file_checker = std::make_unique<LOCKFILE>( aFileName );
-
-    if( !m_file_checker->Valid() && m_file_checker->IsLockedByMe() )
-    {
-        // If we cannot acquire the lock but we appear to be the one who locked it, check to see if
-        // there is another KiCad instance running.  If there is not, then we can override the lock.
-        // This could happen if KiCad crashed or was interrupted.
-        if( !Pgm().SingleInstance()->IsAnotherRunning() )
-            m_file_checker->OverrideLock();
-    }
 
     // If the file is valid, return true.  This could mean that the file is locked or it could mean
     // that the file is read-only.
@@ -314,11 +321,7 @@ void EDA_DRAW_FRAME::ToggleUserUnits()
     }
     else
     {
-        SetUserUnits( GetUserUnits() == EDA_UNITS::INCH ? EDA_UNITS::MM : EDA_UNITS::INCH );
-        unitsChangeRefresh();
-
-        wxCommandEvent e( EDA_EVT_UNITS_CHANGED );
-        ProcessEventLocally( e );
+        ChangeUserUnits( GetUserUnits() == EDA_UNITS::INCH ? EDA_UNITS::MM : EDA_UNITS::INCH );
     }
 }
 
@@ -344,6 +347,7 @@ void EDA_DRAW_FRAME::CommonSettingsChanged( int aFlags )
     }
 
     viewControls->LoadSettings();
+    GetCanvas()->UpdateTouchpadGestureHandler();
 
     m_galDisplayOptions.ReadCommonConfig( *settings, this );
 
@@ -357,23 +361,14 @@ void EDA_DRAW_FRAME::CommonSettingsChanged( int aFlags )
         m_lastToolbarIconSize = settings->m_Appearance.toolbar_icon_size;
     }
 
-#ifndef __WXMAC__
+    // A rendering engine change in Preferences applies in place
     resolveCanvasType();
 
-    if( m_canvasType != GetCanvas()->GetBackend() )
-    {
-        // Try to switch (will automatically fallback if necessary)
-        SwitchCanvas( m_canvasType );
-        EDA_DRAW_PANEL_GAL::GAL_TYPE newGAL = GetCanvas()->GetBackend();
-        bool                         success = newGAL == m_canvasType;
+    // Version control can have just been turned on or off.
+    RefreshGitCommitPane();
 
-        if( !success )
-        {
-            m_canvasType = newGAL;
-            m_openGLFailureOccured = true; // Store failure for other EDA_DRAW_FRAMEs
-        }
-    }
-#endif
+    if( m_gitCommitPane )
+        m_gitCommitPane->ReloadAdvancedWindow();
 
     // Notify all tools the preferences have changed
     if( m_toolManager )
@@ -434,8 +429,12 @@ void EDA_DRAW_FRAME::OnUpdateSelectGrid( wxUpdateUIEvent& aEvent )
 
 void EDA_DRAW_FRAME::OnUpdateSelectZoom( wxUpdateUIEvent& aEvent )
 {
-    // No need to update the grid select box if it doesn't exist or the grid setting change
-    // was made using the select box.
+    SyncZoomSelectBox();
+}
+
+
+void EDA_DRAW_FRAME::SyncZoomSelectBox()
+{
     if( m_zoomSelectBox == nullptr )
         return;
 
@@ -444,26 +443,42 @@ void EDA_DRAW_FRAME::OnUpdateSelectZoom( wxUpdateUIEvent& aEvent )
     wxCHECK( config(), /* void */ );
 
     const std::vector<double>& zoomList = GetWindowSettings( config() )->zoom_factors;
-    int                        curr_selection = m_zoomSelectBox->GetSelection();
-    int                        new_selection = 0;      // select zoom auto
-    double                     last_approx = 1e9;      // large value to start calculation
+    int                        preset = wxNOT_FOUND;
 
-    // Search for the nearest available value to the current zoom setting, and select it
     for( size_t jj = 0; jj < zoomList.size(); ++jj )
     {
-        double rel_error = std::fabs( zoomList[jj] - zoom ) / zoom;
-
-        if( rel_error < last_approx )
+        if( zoomList[jj] == zoom )
         {
-            last_approx = rel_error;
-
-            // zoom IDs in m_zoomSelectBox start with 1 (leaving 0 for auto-zoom choice)
-            new_selection = (int) jj + 1;
+            preset = (int) jj + 1; // index 0 is Zoom Auto
+            break;
         }
     }
 
-    if( curr_selection != new_selection )
-        m_zoomSelectBox->SetSelection( new_selection );
+    if( preset != wxNOT_FOUND )
+    {
+        // Zoom is on a preset, so drop the custom entry and select the preset.
+        if( m_zoomCustomEntry != wxNOT_FOUND )
+        {
+            m_zoomSelectBox->Delete( m_zoomCustomEntry );
+            m_zoomCustomEntry = wxNOT_FOUND;
+        }
+
+        if( m_zoomSelectBox->GetSelection() != preset )
+            m_zoomSelectBox->SetSelection( preset );
+    }
+    else
+    {
+        // Off-preset zoom, show the exact value in its own entry just below Zoom Auto.
+        wxString text = wxString::Format( _( "Zoom %.2f" ), zoom );
+
+        if( m_zoomCustomEntry == wxNOT_FOUND )
+            m_zoomCustomEntry = m_zoomSelectBox->Insert( text, 1 );
+        else if( m_zoomSelectBox->GetString( m_zoomCustomEntry ) != text )
+            m_zoomSelectBox->SetString( m_zoomCustomEntry, text );
+
+        if( m_zoomSelectBox->GetSelection() != m_zoomCustomEntry )
+            m_zoomSelectBox->SetSelection( m_zoomCustomEntry );
+    }
 }
 
 
@@ -518,9 +533,12 @@ bool EDA_DRAW_FRAME::GetOverrideLocks() const
 
 bool EDA_DRAW_FRAME::IsGridVisible()
 {
-    wxCHECK( config(), true );
+    APP_SETTINGS_BASE* cfg = config();
 
-    return GetWindowSettings( config() )->grid.show;
+    if( !cfg )
+        return true;
+
+    return GetWindowSettings( cfg )->grid.show;
 }
 
 
@@ -548,9 +566,12 @@ void EDA_DRAW_FRAME::SetGridVisibility( bool aVisible )
 
 bool EDA_DRAW_FRAME::IsGridOverridden()
 {
-    wxCHECK( config(), false );
+    APP_SETTINGS_BASE* cfg = config();
 
-    return GetWindowSettings( config() )->grid.overrides_enabled;
+    if( !cfg )
+        return false;
+
+    return GetWindowSettings( cfg )->grid.overrides_enabled;
 }
 
 
@@ -578,6 +599,7 @@ void EDA_DRAW_FRAME::UpdateZoomSelectBox()
     m_zoomSelectBox->Clear();
     m_zoomSelectBox->Append( _( "Zoom Auto" ) );
     m_zoomSelectBox->SetSelection( 0 );
+    m_zoomCustomEntry = wxNOT_FOUND;
 
     wxCHECK( config(), /* void */ );
 
@@ -599,10 +621,20 @@ void EDA_DRAW_FRAME::OnSelectZoom( wxCommandEvent& event )
 
     int id = m_zoomSelectBox->GetCurrentSelection();
 
-    if( id < 0 || !( id < (int)m_zoomSelectBox->GetCount() ) )
+    if( id < 0 || id >= (int) m_zoomSelectBox->GetCount() )
         return;
 
-    m_toolManager->RunAction( ACTIONS::zoomPreset, id );
+    // Picking the custom entry means keep the current zoom, so nothing to do.
+    if( id == m_zoomCustomEntry )
+        return;
+
+    // The custom entry pushes the presets down by one, so shift back to the real preset id.
+    int preset = id;
+
+    if( m_zoomCustomEntry != wxNOT_FOUND && id > m_zoomCustomEntry )
+        preset = id - 1;
+
+    m_toolManager->RunAction( ACTIONS::zoomPreset, preset );
     UpdateStatusBar();
     m_canvas->Refresh();
 
@@ -619,9 +651,11 @@ void EDA_DRAW_FRAME::OnMove( wxMoveEvent& aEvent )
 
     if( oldFactor != m_galDisplayOptions.m_scaleFactor && m_canvas )
     {
-        wxSize clientSize = GetClientSize();
-        GetCanvas()->GetGAL()->ResizeScreen( clientSize.x, clientSize.y );
-        GetCanvas()->GetView()->MarkDirty();
+        // wx has not laid the frame out for the new DPI yet, so defer until the canvas has
+        // reached its final size
+        EDA_DRAW_PANEL_GAL* canvas = GetCanvas();
+
+        canvas->CallAfter( [canvas]() { canvas->ResizeGal( true ); } );
     }
 
     aEvent.Skip();
@@ -662,7 +696,7 @@ void EDA_DRAW_FRAME::DisplayConstraintsMsg( const wxString& msg )
     if( m_isClosing )
         return;
 
-    SetStatusText( msg, 7 );
+    SetStatusText( msg, 8 );
 }
 
 
@@ -673,8 +707,8 @@ void EDA_DRAW_FRAME::DisplayGridMsg()
 
     wxString msg;
 
-    GRID_SETTINGS& gridSettings = m_toolManager->GetSettings()->m_Window.grid;
-    int            currentIdx = m_toolManager->GetSettings()->m_Window.grid.last_size_idx;
+    GRID_SETTINGS& gridSettings = GetWindowSettings( config() )->grid;
+    int            currentIdx = gridSettings.last_size_idx;
 
     msg.Printf( _( "grid %s" ), gridSettings.grids[currentIdx].UserUnitsMessageText( this, false ) );
 
@@ -713,7 +747,7 @@ void EDA_DRAW_FRAME::OnSize( wxSizeEvent& SizeEv )
 
 void EDA_DRAW_FRAME::updateStatusBarWidths()
 {
-    constexpr int numLocalFields = 8;
+    constexpr int numLocalFields = 9;
 
     wxStatusBar* stsbar = GetStatusBar();
     int spacer = KIUI::GetTextSize( wxT( "M" ), stsbar ).x;
@@ -746,8 +780,11 @@ void EDA_DRAW_FRAME::updateStatusBarWidths()
         // Size for the "Current Tool" panel
         -1,
 
+        // Design Workspace status pill, which sizes its own field while shown
+        std::max( stsbar->GetStatusWidth( 7 ), 0 ),
+
         // constraint mode
-        KIUI::GetTextSize(  _( "Constrain to H, V, 45" ), stsbar).x + spacer
+        KIUI::GetTextSize( _( "Constrain to H, V, 45" ), stsbar ).x + spacer
     };
 
     for( int idx = numLocalFields; idx < totalFields; ++idx )
@@ -769,6 +806,10 @@ void EDA_DRAW_FRAME::UpdateStatusBar()
         return;
 
     SetStatusText( GetZoomLevelIndicator(), 1 );
+
+    // Update-UI events come at most every m_UpdateUIEventInterval, so the last step of a zoom
+    // could leave the box one step behind the status bar until the mouse moves
+    SyncZoomSelectBox();
 
     // Absolute and relative cursor positions are handled by overloading this function and
     // handling the internal to user units conversion at the appropriate level.
@@ -923,28 +964,10 @@ void EDA_DRAW_FRAME::SwitchCanvas( EDA_DRAW_PANEL_GAL::GAL_TYPE aCanvasType )
 
 EDA_DRAW_PANEL_GAL::GAL_TYPE EDA_DRAW_FRAME::loadCanvasTypeSetting()
 {
-#ifdef __WXMAC__
-    // Cairo renderer doesn't handle Retina displays so there's really only one game
-    // in town for Mac
-    return EDA_DRAW_PANEL_GAL::GAL_TYPE_OPENGL;
-#endif
+    EDA_DRAW_PANEL_GAL::GAL_TYPE canvasType = EDA_DRAW_PANEL_GAL::GAL_TYPE_OPENGL;
 
-    EDA_DRAW_PANEL_GAL::GAL_TYPE canvasType = EDA_DRAW_PANEL_GAL::GAL_TYPE_NONE;
-    COMMON_SETTINGS* cfg = Pgm().GetCommonSettings();
-
-    if( cfg )
-        canvasType = static_cast<EDA_DRAW_PANEL_GAL::GAL_TYPE>( cfg->m_Graphics.canvas_type );
-
-    if( canvasType < EDA_DRAW_PANEL_GAL::GAL_TYPE_NONE
-            || canvasType >= EDA_DRAW_PANEL_GAL::GAL_TYPE_LAST )
-    {
-        wxASSERT( false );
-        canvasType = EDA_DRAW_PANEL_GAL::GAL_TYPE_NONE;
-    }
-
-    // Legacy canvas no longer supported.  Switch to OpenGL, falls back to Cairo on failure
-    if( canvasType == EDA_DRAW_PANEL_GAL::GAL_TYPE_NONE )
-        canvasType = EDA_DRAW_PANEL_GAL::GAL_TYPE_OPENGL;
+    if( COMMON_SETTINGS* cfg = Pgm().GetCommonSettings() )
+        canvasType = EDA_DRAW_PANEL_GAL::ResolveStoredCanvasType( cfg->m_Graphics.canvas_type );
 
     wxString envCanvasType;
 
@@ -958,6 +981,12 @@ EDA_DRAW_PANEL_GAL::GAL_TYPE EDA_DRAW_FRAME::loadCanvasTypeSetting()
             canvasType = EDA_DRAW_PANEL_GAL::GAL_TYPE_CAIRO;
         }
     }
+
+#ifdef __WXMAC__
+    // Cairo doesn't handle Retina displays, so it is not a valid screen backend on Mac
+    if( canvasType == EDA_DRAW_PANEL_GAL::GAL_TYPE_CAIRO )
+        canvasType = EDA_DRAW_PANEL_GAL::GAL_TYPE_OPENGL;
+#endif
 
     return canvasType;
 }
@@ -991,7 +1020,10 @@ bool EDA_DRAW_FRAME::saveCanvasTypeSetting( EDA_DRAW_PANEL_GAL::GAL_TYPE aCanvas
     }
 
     if( COMMON_SETTINGS* cfg = Pgm().GetCommonSettings() )
+    {
         cfg->m_Graphics.canvas_type = static_cast<int>( aCanvasType );
+        return true;
+    }
 
     return false;
 }
@@ -1111,7 +1143,7 @@ void PrintDrawingSheet( const RENDER_SETTINGS* aSettings, const PAGE_INFO& aPage
                         const wxString& aPageNumber, double aMils2Iu, const PROJECT* aProject,
                         const wxString& aSheetLayer, bool aIsFirstPage )
 {
-    DS_DRAW_ITEM_LIST drawList( unityScale );
+    DS_DRAW_ITEM_LIST drawList( unityScale, FOR_CANVAS );
 
     drawList.SetDefaultPenSize( aSettings->GetDefaultPenWidth() );
     drawList.SetPlotterMilsToIUfactor( aMils2Iu );
@@ -1217,6 +1249,9 @@ bool EDA_DRAW_FRAME::LibraryFileBrowser( const wxString& aTitle, bool doOpen, wx
 
         aFilename = dlg.GetPath();
         aFilename.SetExt( ext );
+
+        if( !doOpen && !ConfirmAddedExtensionOverwrite( this, dlg.GetPath(), aFilename.GetFullPath() ) )
+            return false;
     }
 
     SetMruPath( aFilename.GetPath() );
@@ -1258,6 +1293,43 @@ void EDA_DRAW_FRAME::UpdateProperties()
 }
 
 
+bool EDA_DRAW_FRAME::IsGitCommitPaneShown()
+{
+    return m_gitCommitPane && m_auimgr.GetPane( GitCommitPaneName() ).IsShown();
+}
+
+
+void EDA_DRAW_FRAME::ToggleGitCommitPane()
+{
+    if( !m_gitCommitPane )
+        return;
+
+    wxAuiPaneInfo& pane = m_auimgr.GetPane( GitCommitPaneName() );
+    bool           show = !pane.IsShown();
+
+    pane.Show( show );
+
+    if( show )
+        RefreshGitCommitPane();
+
+    m_auimgr.Update();
+}
+
+
+void EDA_DRAW_FRAME::RefreshGitCommitPane()
+{
+    if( !IsGitCommitPaneShown() )
+        return;
+
+    // Gated on the preference so no editor binds a repository behind it.
+    if( Pgm().GetCommonSettings()->m_Git.enableGit )
+        Prj().AttachGitRepository();
+
+    // Refreshed either way, or turning the preference off never reaches the panel.
+    m_gitCommitPane->RefreshFileList();
+}
+
+
 void EDA_DRAW_FRAME::CreateHotkeyPopup()
 {
     m_hotkeyPopup = new HOTKEY_CYCLE_POPUP( this );
@@ -1283,11 +1355,54 @@ void EDA_DRAW_FRAME::setupUIConditions()
     ACTION_MANAGER*   mgr = m_toolManager->GetActionManager();
     EDITOR_CONDITIONS cond( this );
 
-    wxASSERT( mgr );
+    wxCHECK2( mgr, return );
 
     mgr->SetConditions( ACTIONS::millimetersUnits, ACTION_CONDITIONS().Check( cond.Units( EDA_UNITS::MM ) ) );
     mgr->SetConditions( ACTIONS::inchesUnits,      ACTION_CONDITIONS().Check( cond.Units( EDA_UNITS::INCH ) ) );
     mgr->SetConditions( ACTIONS::milsUnits,        ACTION_CONDITIONS().Check( cond.Units( EDA_UNITS::MILS ) ) );
+}
+
+
+void EDA_DRAW_FRAME::setArcModeConditions( const TOOL_ACTION&                                 aDrawArc,
+                                           const std::function<bool( const SELECTION& )>& aEnable )
+{
+    ACTION_MANAGER*   mgr = m_toolManager->GetActionManager();
+    const std::string arcToolPrefix = aDrawArc.GetName();
+
+    // Every arc tool action extends the plain action's name, so one compare covers them all
+    const SELECTION_CONDITION arcToolActive =
+            [this, arcToolPrefix]( const SELECTION& )
+            {
+                return CurrentToolName().starts_with( arcToolPrefix );
+            };
+
+    ARC_DRAW_MODE mode = ARC_DRAW_MODE::CENTER_START_END;
+
+    do
+    {
+        const SELECTION_CONDITION inMode =
+                [this, mode]( const SELECTION& )
+                {
+                    APP_SETTINGS_BASE* cfg = config();
+
+                    return cfg && cfg->m_ArcDrawMode == mode;
+                };
+
+        if( const TOOL_ACTION* action = drawArcAction( mode ) )
+            mgr->SetConditions( *action, ACTION_CONDITIONS().Enable( aEnable ).Check( inMode && arcToolActive ) );
+
+        mode = IncrementArcDrawMode( mode );
+    } while( mode != ARC_DRAW_MODE::CENTER_START_END );
+}
+
+
+void EDA_DRAW_FRAME::syncToolbarSelections()
+{
+    APP_SETTINGS_BASE* cfg = config();
+
+    // The arc group would otherwise start on its first entry and overwrite the saved mode
+    if( const TOOL_ACTION* action = cfg ? drawArcAction( cfg->m_ArcDrawMode ) : nullptr )
+        SelectToolbarAction( *action );
 }
 
 
@@ -1341,11 +1456,24 @@ void EDA_DRAW_FRAME::resolveCanvasType()
 {
     m_canvasType = loadCanvasTypeSetting();
 
-    // If we had an OpenGL failure this session, use the fallback GAL but don't update the
-    // user preference silently:
-
-    if( m_openGLFailureOccured && m_canvasType == EDA_DRAW_PANEL_GAL::GAL_TYPE_OPENGL )
+    // A canvas that failed this session falls back without changing the saved preference
+    if( CanvasFailed( m_canvasType ) )
         m_canvasType = EDA_DRAW_PANEL_GAL::GAL_FALLBACK;
+
+    if( m_canvasType != GetCanvas()->GetBackend() )
+    {
+        // SwitchCanvas overwrites m_canvasType with whatever backend it ended up on
+        EDA_DRAW_PANEL_GAL::GAL_TYPE requested = m_canvasType;
+
+        // Try to switch (will automatically fallback if necessary)
+        SwitchCanvas( requested );
+
+        if( GetCanvas()->GetBackend() != requested )
+        {
+            m_canvasType = GetCanvas()->GetBackend();
+            m_failedCanvases.insert( requested ); // Store failure for other EDA_DRAW_FRAMEs
+        }
+    }
 }
 
 
@@ -1420,8 +1548,6 @@ std::vector<const PLUGIN_ACTION*> EDA_DRAW_FRAME::GetOrderedPluginActions( PLUGI
     std::vector<const PLUGIN_ACTION*> actions;
     wxCHECK( aCfg, actions );
 
-#ifdef KICAD_IPC_API
-
     API_PLUGIN_MANAGER& mgr = Pgm().GetPluginManager();
     std::vector<const PLUGIN_ACTION*> unsorted = mgr.GetActionsForScope( aScope );
     std::map<wxString, const PLUGIN_ACTION*> actionMap;
@@ -1446,53 +1572,121 @@ std::vector<const PLUGIN_ACTION*> EDA_DRAW_FRAME::GetOrderedPluginActions( PLUGI
             actions.emplace_back( action );
     }
 
-#endif
-
     return actions;
+}
+
+
+size_t EDA_DRAW_FRAME::AddApiPluginMenuItems( ACTION_MENU* aMenu )
+{
+    wxCHECK( aMenu, 0 );
+
+    API_PLUGIN_MANAGER& mgr = Pgm().GetPluginManager();
+
+    mgr.MenuBindings( m_ident ).clear();
+
+    std::vector<const PLUGIN_ACTION*> actions = GetOrderedPluginActions( PluginActionScope(), config() );
+
+    size_t count = 0;
+
+    for( const PLUGIN_ACTION* action : actions )
+    {
+        const std::vector<wxImage>& images =
+                KIPLATFORM::UI::IsDarkTheme() && !action->icon_dark.empty() ? action->icon_dark : action->icon_light;
+
+        int            iconSize = Pgm().GetCommonSettings()->m_Appearance.toolbar_icon_size;
+        wxBitmapBundle icon;
+
+        if( images.empty() )
+        {
+            icon = KiBitmapBundleDef( BITMAPS::puzzle_piece, iconSize );
+        }
+        else
+        {
+            wxVector<wxBitmap> bitmaps;
+
+            for( const wxImage& img : images )
+                bitmaps.push_back( wxBitmap( img ) );
+
+            icon = BITMAP_STORE::MakeBitmapBundleDef( bitmaps, iconSize );
+        }
+
+        if( !icon.IsOk() )
+            continue;
+
+        wxMenuItem* item = KIUI::AddMenuItem( aMenu, wxID_ANY, action->name, action->description, icon );
+
+        Connect( item->GetId(), wxEVT_COMMAND_MENU_SELECTED,
+                 wxCommandEventHandler( EDA_DRAW_FRAME::OnApiPluginInvoke ) );
+
+        mgr.MenuBindings( m_ident ).insert( { item->GetId(), action->identifier } );
+
+        ++count;
+    }
+
+    return count;
 }
 
 
 void EDA_DRAW_FRAME::AddApiPluginTools( ACTION_TOOLBAR* aToolbar )
 {
-#ifdef KICAD_IPC_API
     API_PLUGIN_MANAGER& mgr = Pgm().GetPluginManager();
 
-    mgr.ButtonBindings().clear();
+    mgr.ButtonBindings( m_ident ).clear();
 
     std::vector<const PLUGIN_ACTION*> actions = GetOrderedPluginActions( PluginActionScope(), config() );
+
+    int iconSize = Pgm().GetCommonSettings()->m_Appearance.toolbar_icon_size;
 
     for( const PLUGIN_ACTION* action : actions )
     {
         if( !IsPluginActionButtonVisible( *action, config() ) )
             continue;
 
-        const wxBitmapBundle& icon = KIPLATFORM::UI::IsDarkTheme() && action->icon_dark.IsOk() ? action->icon_dark
-                                                                                               : action->icon_light;
+        const std::vector<wxImage>& images = KIPLATFORM::UI::IsDarkTheme() && !action->icon_dark.empty()
+                                                ? action->icon_dark
+                                                : action->icon_light;
+
+        if( images.empty() )
+            continue;
+
+        wxVector<wxBitmap> bitmaps;
+
+        for( const wxImage& img : images )
+            bitmaps.push_back( wxBitmap( img ) );
+
+        wxBitmapBundle icon = BITMAP_STORE::MakeBitmapBundleDef( bitmaps, iconSize );
+
+        if( !icon.IsOk() )
+            continue;
 
         wxAuiToolBarItem* button = aToolbar->AddTool( wxID_ANY, wxEmptyString, icon, action->name );
 
         Connect( button->GetId(), wxEVT_COMMAND_MENU_SELECTED,
                  wxCommandEventHandler( EDA_DRAW_FRAME::OnApiPluginInvoke ) );
 
-        mgr.ButtonBindings().insert( { button->GetId(), action->identifier } );
+        mgr.ButtonBindings( m_ident ).insert( { button->GetId(), action->identifier } );
     }
-#endif
 }
 
 
 void EDA_DRAW_FRAME::OnApiPluginInvoke( wxCommandEvent& aEvent )
 {
-#ifdef KICAD_IPC_API
     API_PLUGIN_MANAGER& mgr = Pgm().GetPluginManager();
 
-    if( mgr.ButtonBindings().count( aEvent.GetId() ) )
-    {
-        std::shared_ptr<REPORTER> reporter;
+    std::optional<wxString> identifier;
 
-        if( KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( GetStatusBar() ) )
-            reporter = std::make_shared<STATUSBAR_WARNING_REPORTER>( statusBar, wxS( "plugin" ) );
+    if( mgr.ButtonBindings( m_ident ).contains( aEvent.GetId() ) )
+        identifier = mgr.ButtonBindings( m_ident ).at( aEvent.GetId() );
+    else if( mgr.MenuBindings( m_ident ).contains( aEvent.GetId() ) )
+        identifier = mgr.MenuBindings( m_ident ).at( aEvent.GetId() );
 
-        mgr.InvokeAction( mgr.ButtonBindings().at( aEvent.GetId() ), reporter );
-    }
-#endif
+    if( !identifier )
+        return;
+
+    std::shared_ptr<REPORTER> reporter;
+
+    if( KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( GetStatusBar() ) )
+        reporter = std::make_shared<STATUSBAR_WARNING_REPORTER>( statusBar, wxS( "plugin" ) );
+
+    mgr.InvokeAction( *identifier, reporter );
 }

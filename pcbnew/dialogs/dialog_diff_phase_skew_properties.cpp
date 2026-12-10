@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "dialog_diff_phase_skew_properties.h"
@@ -63,6 +63,7 @@ bool DIALOG_DIFF_PHASE_SKEW_PROPERTIES::TransferDataFromWindow()
     m_settings->m_ZeroSkewColor = m_zeroSwatch->GetSwatchColor();
     m_settings->m_PositiveSkewColor = m_positiveSwatch->GetSwatchColor();
     m_settings->m_NegativeSkewColor = m_negativeSwatch->GetSwatchColor();
+    m_settings->m_UnknownSkewColor = m_unknownSwatch->GetSwatchColor();
     m_settings->m_UseLogScale = m_logScale->GetValue();
 
     return true;

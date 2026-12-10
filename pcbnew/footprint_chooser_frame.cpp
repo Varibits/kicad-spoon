@@ -15,17 +15,14 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <wx/button.h>
 #include <wx/checkbox.h>
 #include <wx/splitter.h>
 
+#include <bitmaps.h>
 #include <pgm_base.h>
 #include <kiface_base.h>
 #include <kiway.h>
@@ -126,7 +123,7 @@ FOOTPRINT_CHOOSER_FRAME::FOOTPRINT_CHOOSER_FRAME( KIWAY* aKiway, wxWindow* aPare
             // Escape handler
             [this]()
             {
-                DismissModal( false );
+                doCloseWindow();
             } );
 
     frameSizer->Add( m_chooserPanel, 1, wxEXPAND );
@@ -269,16 +266,16 @@ FOOTPRINT_CHOOSER_FRAME::~FOOTPRINT_CHOOSER_FRAME()
     if( m_toolManager )
         m_toolManager->ShutdownAllTools();
 
-    // Work around assertion firing when we try to LockCtx on a hidden 3D canvas during dtor
-    wxCloseEvent dummy;
-    m_preview3DCanvas->Show();
-    m_preview3DCanvas->OnCloseWindow( dummy );
-
-    // Ensure view and data used by the preview panel are cleared before deleting other items
-    static_cast<FOOTPRINT_PREVIEW_PANEL*>( m_chooserPanel->GetViewerPanel()->GetPreviewPanel() )->ClearViewAndData();
+    // Idempotent; normally already ran from OnOK() or doCloseWindow() before DismissModal.
+    quiescePreview();
 
     // Disconnect board, which is owned by FOOTPRINT_PREVIEW_PANEL.
     m_pcb = nullptr;
+
+    // The 3D canvas holds references to m_boardAdapter and m_trackBallCamera, and wx would not
+    // destroy this grandchild window until well after those members are gone
+    delete m_preview3DCanvas;
+    m_preview3DCanvas = nullptr;
 
     // clang-format off
     // Disconnect Events
@@ -313,6 +310,48 @@ FOOTPRINT_CHOOSER_FRAME::~FOOTPRINT_CHOOSER_FRAME()
 }
 
 
+void FOOTPRINT_CHOOSER_FRAME::quiescePreview()
+{
+    if( m_quiesced )
+        return;
+
+    m_quiesced = true;
+
+    // Running this teardown before DismissModal() ensures the preview cannot
+    // receive further paint or timer events during KIWAY_PLAYER::ShowModal()'s
+    // post-loop wxSafeYield() while the frame is hidden but not yet destroyed.
+
+    // Work around assertion firing when we try to LockCtx on a hidden 3D canvas
+    if( m_preview3DCanvas )
+    {
+        m_preview3DCanvas->Show();
+
+        wxCloseEvent dummy;
+        m_preview3DCanvas->OnCloseWindow( dummy );
+        m_preview3DCanvas->SetEvtHandlerEnabled( false );
+    }
+
+    if( EDA_3D_VIEWER_FRAME* our3DViewer = GetOur3DViewerFrame() )
+        our3DViewer->Close( true );
+
+    if( m_chooserPanel )
+    {
+        FOOTPRINT_PREVIEW_WIDGET* viewerPanel = m_chooserPanel->GetViewerPanel();
+
+        if( viewerPanel )
+        {
+            if( FOOTPRINT_PREVIEW_PANEL* previewPanel =
+                    static_cast<FOOTPRINT_PREVIEW_PANEL*>( viewerPanel->GetPreviewPanel() ) )
+            {
+                previewPanel->GetCanvas()->StopDrawing();
+                previewPanel->GetCanvas()->SetEvtHandlerEnabled( false );
+                previewPanel->ClearViewAndData();
+            }
+        }
+    }
+}
+
+
 void FOOTPRINT_CHOOSER_FRAME::onExternalViewer3DEnable( wxCommandEvent& aEvent )
 {
     if( aEvent.IsChecked() )
@@ -320,13 +359,10 @@ void FOOTPRINT_CHOOSER_FRAME::onExternalViewer3DEnable( wxCommandEvent& aEvent )
         if( m_grButton3DView->IsChecked() )
             Show3DViewerFrame();        // show external 3D viewer
     }
-    else
+    else if( EDA_3D_VIEWER_FRAME* viewer3D = GetOur3DViewerFrame() )
     {
         // Close the external 3D viewer frame, if it is still enabled
-        EDA_3D_VIEWER_FRAME* viewer3D = Get3DViewerFrame();
-
-        if( viewer3D )
-            viewer3D->Close( true );
+        viewer3D->Close( true );
     }
 
     updatePanelsVisibility();
@@ -339,7 +375,7 @@ void FOOTPRINT_CHOOSER_FRAME::Show3DViewerFrame()
 
     // At EDA_3D_VIEWER_FRAME creation, the current board is loaded, so disable loading
     // the current board if the 3D frame is not yet created
-    if( Get3DViewerFrame() == nullptr )
+    if( GetOur3DViewerFrame() == nullptr )
         do_reload_board = false;
 
     EDA_3D_VIEWER_FRAME* draw3DFrame = CreateAndShow3D_Frame();
@@ -441,6 +477,10 @@ bool FOOTPRINT_CHOOSER_FRAME::filterFootprint( LIB_TREE_NODE& aNode )
 
 void FOOTPRINT_CHOOSER_FRAME::doCloseWindow()
 {
+    // Tear down the preview canvases before DismissModal() so nothing can paint
+    // or timer-fire into them during the post-loop wxSafeYield().
+    quiescePreview();
+
     // Only dismiss a modal frame once, so that the return values set by
     // the prior DismissModal() are not bashed for ShowModal().
     if( !IsDismissed() )
@@ -700,7 +740,16 @@ void FOOTPRINT_CHOOSER_FRAME::OnPaint( wxPaintEvent& aEvent )
 
 void FOOTPRINT_CHOOSER_FRAME::OnOK( wxCommandEvent& aEvent )
 {
+    // A queued accept event can still fire during the post-loop wxSafeYield()
+    // after Escape/Cancel already dismissed the frame; don't bash that result.
+    if( IsDismissed() )
+        return;
+
     LIB_ID fpID = m_chooserPanel->GetSelectedLibId();
+
+    // Tear down the preview canvases before DismissModal() so nothing can paint
+    // or timer-fire into them during the post-loop wxSafeYield().
+    quiescePreview();
 
     if( fpID.IsValid() )
     {
@@ -749,12 +798,12 @@ void FOOTPRINT_CHOOSER_FRAME::build3DCanvas()
     m_chooserPanel->m_RightPanelSizer->Add( m_preview3DCanvas, 1, wxEXPAND, 5 );
     m_chooserPanel->m_RightPanel->Layout();
 
-    BOARD_DESIGN_SETTINGS& dummy_bds = dummyBoard->GetDesignSettings();
-    dummy_bds.SetBoardThickness( pcbIUScale.mmToIU( 1.6 ) );
-    dummy_bds.SetEnabledLayers( LSET::FrontMask() | LSET::BackMask() );
+    BOARD_DESIGN_SETTINGS& dummyBoard_bds = dummyBoard->GetDesignSettings();
+    dummyBoard_bds.SetBoardThickness( pcbIUScale.mmToIU( 1.6 ) );
+    dummyBoard_bds.SetEnabledLayers( LSET::FrontMask() | LSET::BackMask() );
     BOARD_STACKUP& dummy_board_stackup = dummyBoard->GetDesignSettings().GetStackupDescriptor();
     dummy_board_stackup.RemoveAll();
-    dummy_board_stackup.BuildDefaultStackupList( &dummy_bds, 2 );
+    dummy_board_stackup.BuildDefaultStackupList( &dummyBoard_bds, 2 );
 }
 
 
@@ -810,13 +859,10 @@ void FOOTPRINT_CHOOSER_FRAME::on3DviewReq( wxCommandEvent& event )
         {
             Show3DViewerFrame();
         }
-        else
+        else if( EDA_3D_VIEWER_FRAME* viewer3D = GetOur3DViewerFrame() )
         {
             // Close 3D viewer frame, if it is still enabled
-            EDA_3D_VIEWER_FRAME* viewer3D = Get3DViewerFrame();
-
-            if( viewer3D )
-                viewer3D->Close( true );
+            viewer3D->Close( true );
         }
 
         m_show3DMode = true;
@@ -848,7 +894,13 @@ void FOOTPRINT_CHOOSER_FRAME::onFpViewReq( wxCommandEvent& event )
 
 void FOOTPRINT_CHOOSER_FRAME::updateViews()
 {
-    EDA_3D_VIEWER_FRAME* viewer3D = Get3DViewerFrame();
+    // A selection event queued before dismissal can still dispatch during the
+    // post-loop wxSafeYield().  The 3D canvas stays IsShown() after quiescePreview()
+    // released its GL context, so reloading it here would touch torn-down state.
+    if( m_quiesced )
+        return;
+
+    EDA_3D_VIEWER_FRAME* viewer3D = GetOur3DViewerFrame();
 
     if( m_preview3DCanvas->IsShown() )
     {
@@ -883,7 +935,7 @@ void FOOTPRINT_CHOOSER_FRAME::setupUIConditions()
     ACTION_MANAGER*       mgr = m_toolManager->GetActionManager();
     PCB_EDITOR_CONDITIONS cond( this );
 
-    wxASSERT( mgr );
+    wxCHECK2( mgr, return );
 
     // clang-format off
 #define CHECK( x )  ACTION_CONDITIONS().Check( x )

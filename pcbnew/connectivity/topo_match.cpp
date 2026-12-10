@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <cstdio>
@@ -264,6 +260,7 @@ bool checkCandidateNetConsistency( const std::unordered_map<int, int>& aBaseMapp
 std::vector<COMPONENT*>
 CONNECTION_GRAPH::findMatchingComponents( COMPONENT*                             aRef,
                                           const std::vector<COMPONENT*>&         aStructuralMatches,
+                                          const TOPOLOGY_MISMATCH_REASON&        aStructuralReason,
                                           const BACKTRACK_STAGE&                 partialMatches,
                                           std::vector<TOPOLOGY_MISMATCH_REASON>& aMismatchReasons,
                                           const std::atomic<bool>*               aCancelled )
@@ -348,14 +345,24 @@ CONNECTION_GRAPH::findMatchingComponents( COMPONENT*                            
 
     timerScore.Stop();
 
-    if( matches.empty() )
+    if( matches.empty() && aMismatchReasons.empty() )
     {
-        TOPOLOGY_MISMATCH_REASON reason;
-        reason.m_reference = aRef->GetParent()->GetReferenceAsString();
-        reason.m_reason = _( "No compatible component found in the target area." );
-
-        if( aMismatchReasons.empty() )
+        // No net-consistency reasons were recorded above, which means there were no structural
+        // candidates to test in the first place.  Surface the structural reason captured during
+        // precomputation so the user sees the actual connectivity difference (e.g. a pad that
+        // connects to a different number of pads because of an external loop between channels)
+        // rather than a generic "no compatible component" message.
+        if( !aStructuralReason.m_reason.IsEmpty() )
+        {
+            aMismatchReasons.push_back( aStructuralReason );
+        }
+        else
+        {
+            TOPOLOGY_MISMATCH_REASON reason;
+            reason.m_reference = aRef->GetParent()->GetReferenceAsString();
+            reason.m_reason = _( "No compatible component found in the target area." );
             aMismatchReasons.push_back( reason );
+        }
     }
 
     timerFmc.Stop();
@@ -390,9 +397,14 @@ void CONNECTION_GRAPH::breakTie( COMPONENT* aRef, std::vector<COMPONENT*>& aMatc
     wxLogTrace( traceTopoMatch, wxT( "Topology tie for %s: %s" ),
                 aRef->GetParent()->GetReferenceAsString(), candidateRefs );
 
-    if( breakTieBySymbolUuid( aRef, aMatches ) )
+    if( breakTieBySymbolPath( aRef, aMatches ) )
     {
-        wxLogTrace( traceTopoMatchDetail, wxT( "Broke tie with symbol UUID match for %s" ),
+        wxLogTrace( traceTopoMatchDetail, wxT( "Broke tie with symbol path match for %s" ),
+                    aRef->GetParent()->GetReferenceAsString() );
+    }
+    else if( breakTieByValue( aRef, aMatches ) )
+    {
+        wxLogTrace( traceTopoMatchDetail, wxT( "Broke tie with footprint value match for %s" ),
                     aRef->GetParent()->GetReferenceAsString() );
     }
     // TODO: other tie breakers can be added, e.g. based on position or reference designators,
@@ -405,102 +417,107 @@ void CONNECTION_GRAPH::breakTie( COMPONENT* aRef, std::vector<COMPONENT*>& aMatc
 }
 
 
-bool CONNECTION_GRAPH::breakTieBySymbolUuid( COMPONENT* aRef, std::vector<COMPONENT*>& aMatches ) const
+bool CONNECTION_GRAPH::breakTieByValue( COMPONENT* aRef, std::vector<COMPONENT*>& aMatches ) const
 {
-    auto getSymbolInstanceUuid =
-            []( const FOOTPRINT* aFootprint ) -> KIID
-            {
-                if( !aFootprint )
-                    return niluuid;
-
-                const KIID_PATH& path = aFootprint->GetPath();
-
-                if( path.empty() )
-                    return niluuid;
-
-                const KIID& symbolUuid = path.back();
-
-                return symbolUuid;
-            };
-
     FOOTPRINT* refFp = aRef ? aRef->GetParent() : nullptr;
-    const KIID refSymbolUuid = getSymbolInstanceUuid( refFp );
-    wxString   candidateSymbolUuids;
-    wxString   matchingSymbolCandidates;
-    int        symbolUuidHitCount = 0;
-    int        uniqueMatchIdx = -1;
 
-    if( refSymbolUuid == niluuid )
-    {
-        wxLogTrace( traceTopoMatchDetail, wxT( "Tie symbol UUID unavailable for %s" ),
-                    refFp ? refFp->GetReferenceAsString() : wxString( wxT( "<null>" ) ) );
+    if( !refFp )
         return false;
-    }
 
-    // Inspect every tied candidate and collect:
-    // 1) a detailed ref->symbol UUID mapping string for traces, and
-    // 2) the subset of candidates whose symbol-path tail UUID matches the reference.
+    const wxString refValue = refFp->GetValue();
+
+    if( refValue.IsEmpty() )
+        return false;
+
+    int valueHitCount = 0;
+    int uniqueMatchIdx = -1;
+
     for( size_t i = 0; i < aMatches.size(); i++ )
     {
-        FOOTPRINT*     candidateFp = aMatches[i]->GetParent();
-        const wxString candidateRef = candidateFp->GetReferenceAsString();
-        const KIID     candidateSymbolUuid = getSymbolInstanceUuid( candidateFp );
-
-        if( i > 0 )
-            candidateSymbolUuids += wxT( ", " );
-
-        if( candidateSymbolUuid == niluuid )
-            candidateSymbolUuids += candidateRef + wxT( "=<none>" );
-        else
-            candidateSymbolUuids += candidateRef + wxT( "=" ) + candidateSymbolUuid.AsString();
-
-        if( candidateSymbolUuid == refSymbolUuid )
+        if( aMatches[i]->GetParent()->GetValue() == refValue )
         {
             if( uniqueMatchIdx < 0 )
                 uniqueMatchIdx = static_cast<int>( i );
 
-            symbolUuidHitCount++;
-
-            if( !matchingSymbolCandidates.IsEmpty() )
-                matchingSymbolCandidates += wxT( ", " );
-
-            matchingSymbolCandidates += candidateRef;
+            valueHitCount++;
         }
     }
 
-    wxLogTrace( traceTopoMatchDetail, wxT( "Tie reference symbol UUID for %s: %s (hits=%d)" ),
-                refFp->GetReferenceAsString(), refSymbolUuid.AsString(), symbolUuidHitCount );
-
-    wxLogTrace( traceTopoMatchDetail, wxT( "Tie candidate symbol UUIDs: %s" ), candidateSymbolUuids );
-
-    // One match is what we want, we should have one match between the source symbol instance
-    // and the destination only since in theory we are repeating across two instances of the same sheet
-    if( symbolUuidHitCount == 1 )
+    // Only one candidate may share the value for it to disambiguate the tie. Several same-value
+    // candidates (e.g. a bank of identical decoupling caps) tell us nothing.
+    if( valueHitCount == 1 )
     {
-        wxLogTrace( traceTopoMatchDetail, wxT( "Symbol UUID unique match (usable) for %s: %s" ),
-                    refFp->GetReferenceAsString(), matchingSymbolCandidates );
-
         std::rotate( aMatches.begin(), aMatches.begin() + uniqueMatchIdx, aMatches.begin() + uniqueMatchIdx + 1 );
-
-        wxLogTrace( traceTopoMatchDetail, wxT( "Applied symbol UUID tie-break for %s: selected %s" ),
-                    refFp->GetReferenceAsString(), aMatches.front()->GetParent()->GetReferenceAsString() );
-
         return true;
     }
-    // Copy and pasting footprints can result in multiple matches
-    else if( symbolUuidHitCount > 1 )
+
+    return false;
+}
+
+
+size_t CommonPathTailLength( const KIID_PATH& aA, const KIID_PATH& aB )
+{
+    // A nil symbol UUID is no instance link, so two of them must not count as a match
+    if( aA.empty() || aB.empty() || aA.back() == niluuid || aB.back() == niluuid )
+        return 0;
+
+    size_t n = 0;
+
+    while( n < aA.size() && n < aB.size() && aA[aA.size() - 1 - n] == aB[aB.size() - 1 - n] )
+        n++;
+
+    return n;
+}
+
+
+bool CONNECTION_GRAPH::breakTieBySymbolPath( COMPONENT* aRef, std::vector<COMPONENT*>& aMatches ) const
+{
+    FOOTPRINT* refFp = aRef ? aRef->GetParent() : nullptr;
+
+    if( !refFp || refFp->GetPath().empty() )
     {
-        wxLogTrace( traceTopoMatchDetail, wxT( "Symbol UUID multiple matches (not usable) for %s: %s" ),
-                    refFp->GetReferenceAsString(), matchingSymbolCandidates );
+        wxLogTrace( traceTopoMatchDetail, wxT( "Tie symbol path unavailable for %s" ),
+                    refFp ? refFp->GetReferenceAsString() : wxString( wxT( "<null>" ) ) );
         return false;
     }
-    // Probably not sheet instances, break the tie some other way
-    else
+
+    size_t bestLength = 0;
+    int    bestCount = 0;
+    int    bestIdx = -1;
+
+    for( size_t i = 0; i < aMatches.size(); i++ )
     {
-        wxLogTrace( traceTopoMatchDetail, wxT( "No symbol UUID candidate match (not usable) for %s" ),
-                    refFp->GetReferenceAsString() );
+        size_t length = CommonPathTailLength( refFp->GetPath(), aMatches[i]->GetParent()->GetPath() );
+
+        wxLogTrace( traceTopoMatchDetail, wxT( "Tie candidate %s shares %zu path elements with %s" ),
+                    aMatches[i]->GetParent()->GetReferenceAsString(), length, refFp->GetReferenceAsString() );
+
+        if( length > bestLength )
+        {
+            bestLength = length;
+            bestCount = 1;
+            bestIdx = static_cast<int>( i );
+        }
+        else if( length == bestLength && length > 0 )
+        {
+            bestCount++;
+        }
+    }
+
+    // Copy and pasted footprints share a whole path, so only a unique longest tail is usable
+    if( bestLength == 0 || bestCount != 1 )
+    {
+        wxLogTrace( traceTopoMatchDetail, wxT( "No unique symbol path match for %s (tail %zu, hits %d)" ),
+                    refFp->GetReferenceAsString(), bestLength, bestCount );
         return false;
     }
+
+    std::rotate( aMatches.begin(), aMatches.begin() + bestIdx, aMatches.begin() + bestIdx + 1 );
+
+    wxLogTrace( traceTopoMatchDetail, wxT( "Applied symbol path tie-break for %s: selected %s" ),
+                refFp->GetReferenceAsString(), aMatches.front()->GetParent()->GetReferenceAsString() );
+
+    return true;
 }
 
 
@@ -583,6 +600,184 @@ void CONNECTION_GRAPH::BuildConnectivity( const std::unordered_set<int>& aExtern
 }
 
 
+struct SIDE_INVENTORY
+{
+    std::map<wxString, int>                   counts;
+    std::map<wxString, wxString>              footprintOf;
+    std::map<wxString, std::vector<wxString>> partsUsing;
+    std::set<wxString>                        repeatedRefs;
+};
+
+
+static SIDE_INVENTORY takeInventory( const std::vector<COMPONENT*>& aComponents )
+{
+    SIDE_INVENTORY inventory;
+
+    for( COMPONENT* cmp : aComponents )
+    {
+        const wxString reference = cmp->GetParent()->GetReferenceAsString();
+        wxString       footprint = cmp->GetParent()->GetFPIDAsString();
+
+        if( footprint.IsEmpty() )
+            footprint = _( "(no library ID)" );
+
+        inventory.counts[footprint]++;
+        inventory.partsUsing[footprint].push_back( reference );
+
+        if( !inventory.footprintOf.emplace( reference, footprint ).second )
+            inventory.repeatedRefs.insert( reference );
+    }
+
+    for( auto& [footprint, parts] : inventory.partsUsing )
+        std::sort( parts.begin(), parts.end() );
+
+    return inventory;
+}
+
+
+static bool sameFootprintInventory( const std::vector<COMPONENT*>&         aRefComponents,
+                                    const std::vector<COMPONENT*>&         aTargetComponents,
+                                    std::vector<TOPOLOGY_MISMATCH_REASON>& aMismatchReasons )
+{
+    const SIDE_INVENTORY ref = takeInventory( aRefComponents );
+    const SIDE_INVENTORY target = takeInventory( aTargetComponents );
+
+    if( ref.counts == target.counts )
+        return true;
+
+    // Same name on both sides but a different footprint. That is the part someone changed.
+    for( const auto& [reference, footprint] : ref.footprintOf )
+    {
+        auto other = target.footprintOf.find( reference );
+
+        if( other == target.footprintOf.end() || other->second == footprint || ref.repeatedRefs.count( reference )
+            || target.repeatedRefs.count( reference ) )
+            continue;
+
+        TOPOLOGY_MISMATCH_REASON reason;
+        reason.m_reference = reference;
+        reason.m_candidate = reference;
+        reason.m_reason = wxString::Format( _( "%s uses footprint '%s' in the reference area but "
+                                               "'%s' in the target area." ),
+                                            reference, footprint, other->second );
+        aMismatchReasons.push_back( reason );
+    }
+
+    // Lines that name parts go before bare counts. The caller shows the first line as the headline.
+    std::vector<TOPOLOGY_MISMATCH_REASON> namedParts;
+    std::vector<TOPOLOGY_MISMATCH_REASON> countsOnly;
+    std::vector<wxString>                 refOnly;
+    std::vector<wxString>                 targetOnly;
+
+    const size_t maxNamed = 12;
+
+    auto joinParts = []( const std::vector<wxString>& aParts )
+    {
+        wxString joined;
+
+        for( const wxString& part : aParts )
+        {
+            if( !joined.IsEmpty() )
+                joined += wxT( ", " );
+
+            joined += part;
+        }
+
+        return joined;
+    };
+
+    for( const auto& [footprint, count] : ref.counts )
+    {
+        if( !target.counts.count( footprint ) )
+            refOnly.push_back( footprint );
+    }
+
+    for( const auto& [footprint, count] : target.counts )
+    {
+        if( !ref.counts.count( footprint ) )
+            targetOnly.push_back( footprint );
+    }
+
+    // One footprint swapped for one other. Put both names in one line so a small spelling
+    // difference is easy to see.
+    const bool pairedSwap = refOnly.size() == 1 && targetOnly.size() == 1
+                            && ref.partsUsing.at( refOnly.front() ).size() <= maxNamed
+                            && target.partsUsing.at( targetOnly.front() ).size() <= maxNamed;
+
+    if( pairedSwap )
+    {
+        TOPOLOGY_MISMATCH_REASON reason;
+        reason.m_reason =
+                wxString::Format( _( "Footprint '%s' in the reference area (%s) appears as "
+                                     "'%s' in the target area (%s)." ),
+                                  refOnly.front(), joinParts( ref.partsUsing.at( refOnly.front() ) ),
+                                  targetOnly.front(), joinParts( target.partsUsing.at( targetOnly.front() ) ) );
+        namedParts.push_back( reason );
+    }
+
+    auto reportUsage = [&]( const wxString& aFootprint, int aRefUses, int aTargetUses )
+    {
+        if( aRefUses == aTargetUses )
+            return;
+
+        if( pairedSwap && ( aFootprint == refOnly.front() || aFootprint == targetOnly.front() ) )
+            return;
+
+        // Only one side uses this footprint, so name the parts that do. Their numbering does not
+        // have to match the other side. A long list is left as counts.
+        const std::vector<wxString>& parts =
+                aRefUses == 0 ? target.partsUsing.at( aFootprint ) : ref.partsUsing.at( aFootprint );
+        TOPOLOGY_MISMATCH_REASON reason;
+
+        if( ( aRefUses == 0 || aTargetUses == 0 ) && parts.size() <= maxNamed )
+        {
+            const wxString named = joinParts( parts );
+
+            if( aRefUses == 0 )
+            {
+                reason.m_reason = wxString::Format( _( "Footprint '%s' is used by %s in the target "
+                                                       "area but by nothing in the reference area." ),
+                                                    aFootprint, named );
+            }
+            else
+            {
+                reason.m_reason = wxString::Format( _( "Footprint '%s' is used by %s in the "
+                                                       "reference area but by nothing in the "
+                                                       "target area." ),
+                                                    aFootprint, named );
+            }
+
+            namedParts.push_back( reason );
+        }
+        else
+        {
+            reason.m_reason = wxString::Format( _( "Footprint '%s': %d in the reference area, %d in "
+                                                   "the target area." ),
+                                                aFootprint, aRefUses, aTargetUses );
+            countsOnly.push_back( reason );
+        }
+    };
+
+    for( const auto& [footprint, refUses] : ref.counts )
+    {
+        auto used = target.counts.find( footprint );
+
+        reportUsage( footprint, refUses, used == target.counts.end() ? 0 : used->second );
+    }
+
+    for( const auto& [footprint, targetUses] : target.counts )
+    {
+        if( !ref.counts.count( footprint ) )
+            reportUsage( footprint, 0, targetUses );
+    }
+
+    aMismatchReasons.insert( aMismatchReasons.end(), namedParts.begin(), namedParts.end() );
+    aMismatchReasons.insert( aMismatchReasons.end(), countsOnly.begin(), countsOnly.end() );
+
+    return false;
+}
+
+
 bool CONNECTION_GRAPH::FindIsomorphism( CONNECTION_GRAPH* aTarget, COMPONENT_MATCHES& aResult,
                                         std::vector<TOPOLOGY_MISMATCH_REASON>& aMismatchReasons,
                                         const ISOMORPHISM_PARAMS& aParams )
@@ -604,7 +799,14 @@ bool CONNECTION_GRAPH::FindIsomorphism( CONNECTION_GRAPH* aTarget, COMPONENT_MAT
     if( m_components.empty()|| aTarget->m_components.empty() )
     {
         TOPOLOGY_MISMATCH_REASON reason;
-        reason.m_reason = _( "One or both of the areas has no components assigned." );
+
+        if( m_components.empty() && aTarget->m_components.empty() )
+            reason.m_reason = _( "Neither area has any footprints to match." );
+        else if( m_components.empty() )
+            reason.m_reason = _( "The reference area has no footprints to match." );
+        else
+            reason.m_reason = _( "The target area has no footprints to match." );
+
         aMismatchReasons.push_back( reason );
         return false;
     }
@@ -612,16 +814,26 @@ bool CONNECTION_GRAPH::FindIsomorphism( CONNECTION_GRAPH* aTarget, COMPONENT_MAT
     if( m_components.size() != aTarget->m_components.size() )
     {
         TOPOLOGY_MISMATCH_REASON reason;
-        reason.m_reason = _( "Component count mismatch" );
+        reason.m_reason = wxString::Format( _( "The reference area has %d components and the "
+                                               "target area has %d." ),
+                                            (int) m_components.size(), (int) aTarget->m_components.size() );
         aMismatchReasons.push_back( reason );
         return false;
     }
+
+    if( !sameFootprintInventory( m_components, aTarget->m_components, aMismatchReasons ) )
+        return false;
 
     // Structural compatibility (MatchesWith) depends only on pin count, footprint ID, and
     // pin connection topology -- all immutable graph properties.  Precompute it once per
     // source component so the backtracking loop never repeats these comparisons.
     size_t numRef = m_components.size();
     std::vector<std::vector<COMPONENT*>> structuralMatches( numRef );
+
+    // When a source component has no structural match at all, keep a representative reason so we
+    // can explain the actual connectivity difference rather than a generic "no compatible
+    // component" message.
+    std::vector<TOPOLOGY_MISMATCH_REASON> structuralReasons( numRef );
 
     PROF_TIMER timerPrecompute;
     {
@@ -634,19 +846,43 @@ bool CONNECTION_GRAPH::FindIsomorphism( CONNECTION_GRAPH* aTarget, COMPONENT_MAT
         for( size_t i = 0; i < numRef; i++ )
         {
             futures.emplace_back( tp.submit_task(
-                    [this, i, aTarget, &structuralMatches, cancelled]()
+                    [this, i, aTarget, &structuralMatches, &structuralReasons, cancelled]()
                     {
                         if( cancelled && cancelled->load( std::memory_order_relaxed ) )
                             return;
 
                         COMPONENT* ref = m_components[i];
                         TOPOLOGY_MISMATCH_REASON reason;
+                        TOPOLOGY_MISMATCH_REASON bestReason;
+                        int                      bestRank = -1;
 
                         for( COMPONENT* tgt : aTarget->m_components )
                         {
                             if( ref->MatchesWith( tgt, reason ) )
+                            {
                                 structuralMatches[i].push_back( tgt );
+                                continue;
+                            }
+
+                            // Report against the counterpart the user expects to match.
+                            int rank = 0;
+
+                            if( tgt->m_reference == ref->m_reference )
+                                rank = 3;
+                            else if( ref->IsSameKind( *tgt ) )
+                                rank = 2;
+                            else if( COMPONENT::prefixesShareCommonBase( ref->m_prefix, tgt->m_prefix ) )
+                                rank = 1;
+
+                            if( rank >= bestRank )
+                            {
+                                bestRank = rank;
+                                bestReason = reason;
+                            }
                         }
+
+                        if( structuralMatches[i].empty() )
+                            structuralReasons[i] = bestReason;
                     } ) );
         }
 
@@ -694,7 +930,11 @@ bool CONNECTION_GRAPH::FindIsomorphism( CONNECTION_GRAPH* aTarget, COMPONENT_MAT
             wxLogTrace( traceTopoMatch, wxT( "stk: Iter cnt exceeded\n" ) );
 
             TOPOLOGY_MISMATCH_REASON reason;
-            reason.m_reason = _( "Iteration count exceeded (timeout)" );
+            reason.m_reason = wxString::Format( _( "Gave up after %d attempts to pair up the two "
+                                                   "areas. Either their connections differ, or too "
+                                                   "many components are interchangeable to tell "
+                                                   "apart." ),
+                                                c_ITER_LIMIT );
 
             if( aMismatchReasons.empty() )
                 aMismatchReasons.push_back( reason );
@@ -711,7 +951,8 @@ bool CONNECTION_GRAPH::FindIsomorphism( CONNECTION_GRAPH* aTarget, COMPONENT_MAT
             localReasons.clear();
             current.m_matches = aTarget->findMatchingComponents(
                     current.m_ref, structuralMatches[current.m_refIndex],
-                    current, localReasons, aParams.m_cancelled );
+                    structuralReasons[current.m_refIndex], current, localReasons,
+                    aParams.m_cancelled );
 
             timerInitMatch.Stop();
 
@@ -837,11 +1078,12 @@ bool CONNECTION_GRAPH::FindIsomorphism( CONNECTION_GRAPH* aTarget, COMPONENT_MAT
             for( MRV_CANDIDATE& c : mrvCandidates )
             {
                 futures.emplace_back( tp.submit_task(
-                        [&c, aTarget, &current, &structuralMatches, cancelled]()
+                        [&c, aTarget, &current, &structuralMatches, &structuralReasons, cancelled]()
                         {
                             c.m_matches = aTarget->findMatchingComponents(
                                     c.m_cmp, structuralMatches[c.m_index],
-                                    current, c.m_reasons, cancelled );
+                                    structuralReasons[c.m_index], current, c.m_reasons,
+                                    cancelled );
                         } ) );
             }
 
@@ -854,7 +1096,8 @@ bool CONNECTION_GRAPH::FindIsomorphism( CONNECTION_GRAPH* aTarget, COMPONENT_MAT
             {
                 c.m_matches = aTarget->findMatchingComponents(
                         c.m_cmp, structuralMatches[c.m_index],
-                        current, c.m_reasons, aParams.m_cancelled );
+                        structuralReasons[c.m_index], current, c.m_reasons,
+                        aParams.m_cancelled );
             }
         }
 
@@ -1049,10 +1292,23 @@ bool COMPONENT::prefixesShareCommonBase( const wxString& aPrefixA, const wxStrin
 }
 
 
+bool COMPONENT::isUnannotatedRef( const wxString& aRef )
+{
+    // REF** placeholder prefix ends in wildcard glyph so shares no base with annotated dest
+    // clean-prefix placeholders like SW? already match via prefixesShareCommonBase
+    wxString prefix = UTIL::GetRefDesPrefix( aRef );
+
+    return !prefix.IsEmpty() && ( prefix.Last() == '*' || prefix.Last() == '?' );
+}
+
+
 bool COMPONENT::IsSameKind( const COMPONENT& b ) const
 {
-    if( !prefixesShareCommonBase( m_prefix, b.m_prefix ) )
+    if( !isUnannotatedRef( m_reference ) && !isUnannotatedRef( b.m_reference )
+        && !prefixesShareCommonBase( m_prefix, b.m_prefix ) )
+    {
         return false;
+    }
 
     return ( m_parentFootprint->GetFPID() == b.m_parentFootprint->GetFPID() )
            || ( m_parentFootprint->GetFPID().empty() && b.m_parentFootprint->GetFPID().empty() );
@@ -1083,7 +1339,8 @@ bool COMPONENT::MatchesWith( COMPONENT* b, TOPOLOGY_MISMATCH_REASON& aReason )
         aReason.m_reference = GetParent()->GetReferenceAsString();
         aReason.m_candidate = b->GetParent()->GetReferenceAsString();
 
-        if( !prefixesShareCommonBase( m_prefix, b->m_prefix ) )
+        if( !isUnannotatedRef( m_reference ) && !isUnannotatedRef( b->m_reference )
+            && !prefixesShareCommonBase( m_prefix, b->m_prefix ) )
         {
             aReason.m_reason = wxString::Format(
                     _( "Reference prefix mismatch: %s uses prefix '%s' but candidate %s uses '%s'." ),
@@ -1110,7 +1367,9 @@ bool COMPONENT::MatchesWith( COMPONENT* b, TOPOLOGY_MISMATCH_REASON& aReason )
 
     for( int pin = 0; pin < b->GetPinCount(); pin++ )
     {
-        if( !b->m_pins[pin]->IsIsomorphic( *m_pins[pin], aReason ) )
+        // Call with the reference pin as the subject so the reason's reference/candidate match
+        // MatchesWith's own orientation (this == reference, b == candidate).
+        if( !m_pins[pin]->IsIsomorphic( *b->m_pins[pin], aReason ) )
         {
             if( aReason.m_reason.IsEmpty() )
             {
@@ -1147,7 +1406,8 @@ void CONNECTION_GRAPH::AddFootprint( FOOTPRINT* aFp, const VECTOR2I& aOffset )
 
 std::unique_ptr<CONNECTION_GRAPH>
 CONNECTION_GRAPH::BuildFromFootprintSet( const std::set<FOOTPRINT*>& aFps,
-                                         const std::set<FOOTPRINT*>& aOtherChannelFps )
+                                         const std::set<FOOTPRINT*>& aOtherChannelFps,
+                                         const std::unordered_set<int>& aGlobalNets )
 {
     auto cgraph = std::make_unique<CONNECTION_GRAPH>();
     VECTOR2I ref(0, 0);
@@ -1158,42 +1418,37 @@ CONNECTION_GRAPH::BuildFromFootprintSet( const std::set<FOOTPRINT*>& aFps,
     for( auto fp : aFps )
         cgraph->AddFootprint( fp, fp->GetPosition() - ref );
 
-    // Collect all net codes present in this footprint set.
-    std::unordered_set<int> localNets;
+    std::unordered_map<int, int> localNetPadCounts;
 
     for( const FOOTPRINT* fp : aFps )
     {
         for( const PAD* pad : fp->Pads() )
         {
             if( pad->GetNetCode() > 0 )
-                localNets.insert( pad->GetNetCode() );
+                localNetPadCounts[pad->GetNetCode()]++;
         }
     }
 
-    // Collect all net codes present in the comparison channel's footprint set.
-    std::unordered_set<int> otherChannelNets;
+    std::unordered_map<int, int> otherChannelNetPadCounts;
 
     for( const FOOTPRINT* fp : aOtherChannelFps )
     {
         for( const PAD* pad : fp->Pads() )
         {
             if( pad->GetNetCode() > 0 )
-                otherChannelNets.insert( pad->GetNetCode() );
+                otherChannelNetPadCounts[pad->GetNetCode()]++;
         }
     }
 
-    // A net is "external" (cross-channel) only if it appears in both this channel and the
-    // other channel.  Power/global rails (GND, VCC, etc.) appear in every channel and must
-    // be excluded from intra-channel topology comparison because configuration pins may
-    // legitimately be tied to different rails in different channels (e.g. I2C address
-    // selection via pull-up to different supplies).  Signal nets that escape to a board
-    // connector are NOT excluded here; those signals are part of the topology and both
-    // channels should route them identically.
-    std::unordered_set<int> externalNets;
+    // Caller-supplied global rails, plus the pairwise fallback: nets with >=2 pads in both channels.
+    // Single-pad boundary nets stay in the comparison; excluding them asymmetrically breaks the match.
+    std::unordered_set<int> externalNets = aGlobalNets;
 
-    for( int netCode : localNets )
+    for( const auto& [netCode, localCount] : localNetPadCounts )
     {
-        if( otherChannelNets.count( netCode ) )
+        auto otherIt = otherChannelNetPadCounts.find( netCode );
+
+        if( localCount >= 2 && otherIt != otherChannelNetPadCounts.end() && otherIt->second >= 2 )
             externalNets.insert( netCode );
     }
 

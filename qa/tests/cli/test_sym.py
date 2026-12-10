@@ -14,9 +14,7 @@
 #  GNU General Public License for more details.
 #
 #  You should have received a copy of the GNU General Public License
-#  along with this program; if not, write to the Free Software
-#  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
-#  MA 02110-1301, USA.
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
 from pathlib import Path
@@ -249,3 +247,152 @@ def test_sym_export_svg(
     # Check the number of footprints in the exported directory
     fp_files = list(Path(output_path).glob("*.svg"))
     assert len(fp_files) == num_units
+
+
+def test_sym_export_svg_from_symdir(
+    kitest: KiTestFixture,
+) -> None:
+    """
+    Regression test for https://gitlab.com/kicad/code/kicad/-/work_items/24720
+
+    "sym export svg" must accept a directory-format (.kicad_symdir) library,
+    not just a single-file .kicad_sym. The CLI's file-existence gate used to
+    reject directories outright.
+    """
+
+    input_file = kitest.get_data_file_path("cli/sym_lib_test/Amplifier_Video.v9.kicad_sym")
+    output_path = kitest.get_output_path("cli/sym_lib_test/")
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    # Build a real .kicad_symdir from the flat library via "sym upgrade".
+    symdir_path = Path(output_path) / "Amplifier_Video.export.kicad_symdir"
+    stdout, stderr, exitcode = utils.run_and_capture(
+        get_sym_upgrade_cmd(str(input_file), str(symdir_path) + "/")
+    )
+    assert exitcode == 0
+    assert symdir_path.is_dir()
+
+    # Export SVG from the DIRECTORY library. This is what the bug rejected.
+    svg_output_path = Path(output_path) / "svg_from_symdir/"
+    svg_output_path.mkdir(parents=True, exist_ok=True)
+
+    export_cmd = [
+        utils.kicad_cli(),
+        "sym",
+        "export",
+        "svg",
+        str(symdir_path),
+        "--output",
+        str(svg_output_path),
+    ]
+    stdout, stderr, exitcode = utils.run_and_capture(export_cmd)
+
+    assert exitcode == 0
+    assert stderr == ""
+    assert stdout is not None
+
+    # Same 6 unit-SVGs as the single-file export.
+    svg_files = list(svg_output_path.glob("*.svg"))
+    assert len(svg_files) == 4 + 1 + 1
+
+
+def test_sym_export_svg_single_derived_file_from_symdir(
+    kitest: KiTestFixture,
+) -> None:
+    """
+    Regression test for the second half of
+    https://gitlab.com/kicad/code/kicad/-/work_items/24720
+
+    In a directory-format library a derived symbol is stored in its own file,
+    while its parent root symbol lives in a sibling file. Pointing "sym export
+    svg" at the lone derived file used to fail with "Unable to load library"
+    because the parent could not be resolved.
+
+    The export must succeed by resolving the parent from the enclosing
+    directory, and must plot only the symbol(s) defined in the requested file.
+    """
+
+    # This library contains "C", which extends "CAP".
+    input_file = kitest.get_data_file_path(
+        "eeschema/spice_netlists/legacy_pspice/schematic_libspice.kicad_sym"
+    )
+    output_path = kitest.get_output_path("cli/sym_derived_test/")
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    # Build a real .kicad_symdir, which splits each symbol into its own file.
+    symdir_path = Path(output_path) / "schematic_libspice.export.kicad_symdir"
+    stdout, stderr, exitcode = utils.run_and_capture(
+        get_sym_upgrade_cmd(str(input_file), str(symdir_path) + "/")
+    )
+    assert exitcode == 0
+    assert symdir_path.is_dir()
+
+    # The derived symbol lives in its own file with the parent in a sibling file.
+    derived_file = symdir_path / "C.kicad_sym"
+    assert derived_file.is_file()
+    assert "(extends" in derived_file.read_text(encoding="utf-8")
+    assert not (symdir_path / "C.kicad_sym").samefile(symdir_path / "CAP.kicad_sym")
+
+    # Export SVG from the lone derived file. This is what the bug rejected.
+    svg_output_path = Path(output_path) / "svg_from_derived_file/"
+    svg_output_path.mkdir(parents=True, exist_ok=True)
+
+    export_cmd = [
+        utils.kicad_cli(),
+        "sym",
+        "export",
+        "svg",
+        str(derived_file),
+        "--output",
+        str(svg_output_path),
+    ]
+    stdout, stderr, exitcode = utils.run_and_capture(export_cmd)
+
+    assert exitcode == 0
+    assert stderr == ""
+    assert stdout is not None
+
+    # Only "C" is plotted, not the parent or any other sibling symbol.
+    svg_files = sorted(p.name for p in svg_output_path.glob("*.svg"))
+    assert svg_files == ["C_unit1.svg"]
+
+
+def test_sym_merge_driver_combines_field_and_pin_edits(kitest: KiTestFixture) -> None:
+    """
+    One side edits a field of a symbol and the other moves one of its pins. The merge combines
+    both edits, which must count as a clean merge rather than a dropped edit.
+    """
+
+    ancestor = kitest.get_data_file_path("eeschema/variants/pic_programmer.kicad_sym")
+    output_path = kitest.get_output_path("cli/sym_merge_combine/")
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    text = ancestor.read_text(encoding="utf-8")
+    datasheet = "https://example.com/24c16.pdf"
+    ours = output_path / "ours.kicad_sym"
+    theirs = output_path / "theirs.kicad_sym"
+    merged = output_path / "merged.kicad_sym"
+
+    ours.write_text(text.replace('(property "Datasheet" ""', f'(property "Datasheet" "{datasheet}"', 1),
+                    encoding="utf-8")
+    theirs.write_text(text.replace("(at -17.78 5.08 0)", "(at -17.78 2.54 0)", 1), encoding="utf-8")
+
+    merge_cmd = [
+        utils.kicad_cli(),
+        "git-mergedriver",
+        "--kind",
+        "sym",
+        str(ancestor),
+        str(ours),
+        str(theirs),
+        "-o",
+        str(merged),
+    ]
+    stdout, stderr, exitcode = utils.run_and_capture(merge_cmd)
+
+    assert exitcode == 0, stdout + stderr
+
+    result = merged.read_text(encoding="utf-8")
+    assert datasheet in result
+    assert result.count("(at -17.78 2.54 0)") == text.count("(at -17.78 2.54 0)") + 1
+

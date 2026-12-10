@@ -15,22 +15,22 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
 #ifndef SCH_EDITOR_CONTROL_H
 #define SCH_EDITOR_CONTROL_H
 
-#include <sch_base_frame.h>
+#include <sch_edit_frame.h>
 #include <tools/sch_tool_base.h>
 #include <status_popup.h>
 
 class SCH_EDIT_FRAME;
+class SCH_SCREEN;
+class LIB_SYMBOL;
+class SCH_RULE_AREA;
+struct SCH_RULE_AREA_INSTANCE;
 
 /**
  * Handle actions specific to the schematic editor.
@@ -47,6 +47,9 @@ public:
     { }
 
     ~SCH_EDITOR_CONTROL() { }
+
+    /// Drop the clipboard's sheet screens when the whole schematic is replaced.
+    void Reset( RESET_REASON aReason ) override;
 
     int New( const TOOL_EVENT& aEvent );
     int Open( const TOOL_EVENT& aEvent );
@@ -77,34 +80,35 @@ public:
     bool RescueLegacyProject( bool aRunningOnDemand );
     bool RescueSymbolLibTableProject( bool aRunningOnDemand );
 
-    ///< Notifies pcbnew about the selected item.
+    /// Notifies pcbnew about the selected item.
     int CrossProbeToPcb( const TOOL_EVENT& aEvent );
 
-    ///< Equivalent to the above, but initiated by the user.
+    /// Equivalent to the above, but initiated by the user.
     int ExplicitCrossProbeToPcb( const TOOL_EVENT& aEvent );
 
     int ExportSymbolsToLibrary( const TOOL_EVENT& aEvent );
+    int ExportForOlderVersion( const TOOL_EVENT& aEvent );
 
     int SimProbe( const TOOL_EVENT& aEvent );
     int SimTune( const TOOL_EVENT& aEvent );
 
-    ///< Highlight net under the cursor.
+    /// Highlight net under the cursor.
     int HighlightNet( const TOOL_EVENT& aEvent );
 
-    ///< Highlight net chain under the cursor.
+    /// Highlight net chain under the cursor.
     int HighlightNetChain( const TOOL_EVENT& aEvent );
     int RemoveFromNetChain( const TOOL_EVENT& aEvent );
 
-    ///< Remove any net highlighting
+    /// Remove any net highlighting
     int ClearHighlight( const TOOL_EVENT& aEvent );
 
-    ///< Update net highlighting after an edit
+    /// Update net highlighting after an edit
     int UpdateNetHighlighting( const TOOL_EVENT& aEvent );
 
-    ///< Launch a tool to highlight nets.
+    /// Launch a tool to highlight nets.
     int HighlightNetCursor( const TOOL_EVENT& aEvent );
 
-    ///< Replace one of a net chain's terminal pins.
+    /// Replace one of a net chain's terminal pins.
     int ReplaceTerminalPin( const TOOL_EVENT& aEvent );
     int NameNetChain( const TOOL_EVENT& aEvent );
     int CreateNetChainBetweenPins( const TOOL_EVENT& aEvent );
@@ -121,17 +125,35 @@ public:
     const wxString& GetLinkSourceName() const { return m_linkFromNetName; }
 
     int AssignNetclass( const TOOL_EVENT& aEvent );
+    int CreateBusAlias( const TOOL_EVENT& aEvent );
     int FindNetInInspector( const TOOL_EVENT& aEvent );
 
     int Undo( const TOOL_EVENT& aEvent );
     int Redo( const TOOL_EVENT& aEvent );
 
-    ///< Clipboard support.
+    /// Clipboard support.
     int Cut( const TOOL_EVENT& aEvent );
     int Copy( const TOOL_EVENT& aEvent );
     int CopyAsText( const TOOL_EVENT& aEvent );
     int Paste( const TOOL_EVENT& aEvent );
     int Duplicate( const TOOL_EVENT& aEvent );
+
+    /**
+     * Choose which cached library symbol a pasted instance should adopt.
+     *
+     * The clipboard and destination screens may both cache a same-named library symbol that
+     * differs (e.g. pins renumbered or power type changed in place). The clipboard copy is a
+     * matched pair with the pasted instance, so it must win to preserve the copied edits; the
+     * destination cache is only a fallback when the clipboard carries no copy.
+     *
+     * @param aClipboardScreen Screen holding the clipboard's cached library symbols.
+     * @param aDestScreen      Destination schematic screen.
+     * @param aLibSymbolName   Cached library symbol name to look up in both screens.
+     * @return Non-owning pointer to the chosen source symbol, or nullptr if neither has it.
+     */
+    static const LIB_SYMBOL* ChoosePasteLibSymbol( const SCH_SCREEN* aClipboardScreen,
+                                                   const SCH_SCREEN* aDestScreen,
+                                                   const wxString&   aLibSymbolName );
 
     int EditWithSymbolEditor( const TOOL_EVENT& aEvent );
     int ShowCvpcb( const TOOL_EVENT& aEvent );
@@ -163,6 +185,7 @@ public:
     int ShowHierarchy( const TOOL_EVENT& aEvent );
     int ShowNetNavigator( const TOOL_EVENT& aEvent );
     int ToggleProperties( const TOOL_EVENT& aEvent );
+    int ToggleGitCommitPane( const TOOL_EVENT& aEvent );
     int ToggleLibraryTree( const TOOL_EVENT& aEvent );
     int ToggleRemoteSymbolPanel( const TOOL_EVENT& aEvent );
 
@@ -213,9 +236,11 @@ public:
     int AddVariant( const TOOL_EVENT& aEvent );
     int RemoveVariant( const TOOL_EVENT& aEvent );
     int EditVariantDescription( const TOOL_EVENT& aEvent );
+    int RenameVariant( const TOOL_EVENT& aEvent );
+    int CopyVariant( const TOOL_EVENT& aEvent );
 
 private:
-    ///< copy selection to clipboard or to m_duplicateClipboard
+    /// copy selection to clipboard or to m_duplicateClipboard
     bool doCopy( bool aUseDuplicateClipboard = false );
 
     bool rescueProject( RESCUER& aRescuer, bool aRunningOnDemand );
@@ -232,15 +257,13 @@ private:
                                       SCH_SHEET_LIST* aPastedSheets,
                                       std::map<SCH_SHEET_PATH, SCH_REFERENCE_LIST>& aPastedSymbols );
 
-    void setPastedSymbolInstances( const SCH_SCREEN* aScreen );
+    void updatePastedRuleArea( SCH_RULE_AREA* aRuleArea, const std::vector<SCH_RULE_AREA_INSTANCE>& aClipInstances,
+                               const SCH_SHEET_PATH& aPastePath, const KIID_PATH& aClipPath );
 
     /**
-     * Remove all pasted symbol instances that do not belong to the current project.
+     * Reconcile every pasted symbol's instances against the current project.
      *
-     * @warning This should **only** be called when cleaning up after a paste.  Otherwise it
-     *          could clobber symbol instances for schematics shared across projects.  Use
-     *          SCH_SCREENS::PruneOrphanedSymbolInstances() to clean up invalid instance for
-     *          the current project.
+     * @see PrunePastedSymbolInstances() for the rules and for when it is safe to call this.
      */
     void prunePastedSymbolInstances();
 
@@ -267,7 +290,7 @@ private:
     bool processCmpToFootprintLinkFile( const wxString& aFullFilename, bool aForceVisibilityState,
                                         bool aVisibilityState );
 
-    ///< Set up handlers for various events.
+    /// Set up handlers for various events.
     void setTransitions() override;
 
 private:
@@ -282,9 +305,6 @@ private:
     // A map of sheet filename --> screens for the clipboard contents.  We use these to hook up
     // cut/paste operations for unsaved sheet content.
     std::map<wxString, SCH_SCREEN*>          m_supplementaryClipboard;
-
-    // A map of KIID_PATH --> symbol instances for the clipboard contents.
-    std::map<KIID_PATH, SCH_SYMBOL_INSTANCE> m_clipboardSymbolInstances;
 
     std::set<SCH_SYMBOL*>                    m_pastedSymbols;
 

@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef TEST_DIPTRACE_BENCHMARKS_FIXTURE_H
@@ -78,15 +74,13 @@ struct DIPTRACE_BENCHMARK_FIXTURE
 
     std::unique_ptr<BOARD> LoadBoard( const std::string& aFileName )
     {
-        std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
-        m_plugin.LoadBoard( GetTestDataDir() + aFileName, board.get() );
+        std::unique_ptr<BOARD> board = m_plugin.LoadBoard( GetTestDataDir() + aFileName );
         return board;
     }
 
     std::unique_ptr<BOARD> LoadBoardFromPath( const std::string& aPath )
     {
-        std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
-        m_plugin.LoadBoard( aPath, board.get() );
+        std::unique_ptr<BOARD> board = m_plugin.LoadBoard( aPath );
         return board;
     }
 };

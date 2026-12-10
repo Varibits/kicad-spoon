@@ -15,11 +15,12 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <algorithm>
+#include <tuple>
 #include <erc/erc_item.h>
 #include <erc/erc_settings.h>
 #include <schematic.h>
@@ -28,8 +29,7 @@
 #include <settings/json_settings_internals.h>
 #include <settings/parameters.h>
 
-
-const int ercSettingsSchemaVersion = 0;
+const int ercSettingsSchemaVersion = 1;
 
 
 
@@ -87,7 +87,7 @@ int ERC_SETTINGS::m_PinMinDrive[ELECTRICAL_PINTYPES_TOTAL][ELECTRICAL_PINTYPES_T
 
 
 ERC_SETTINGS::ERC_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
-        NESTED_SETTINGS( "erc", ercSettingsSchemaVersion, aParent, aPath )
+        NESTED_SETTINGS( "erc", ercSettingsSchemaVersion, aParent, aPath, false )
 {
     ResetPinMap();
 
@@ -106,6 +106,7 @@ ERC_SETTINGS::ERC_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
     m_ERCSeverities[ERCE_SAME_LOCAL_GLOBAL_LABEL] = RPT_SEVERITY_WARNING;
     m_ERCSeverities[ERCE_SAME_LOCAL_GLOBAL_POWER] = RPT_SEVERITY_WARNING;
     m_ERCSeverities[ERCE_GROUND_PIN_NOT_GROUND]   = RPT_SEVERITY_WARNING;
+    m_ERCSeverities[ERCE_WIRED_IMPLICIT_POWER]    = RPT_SEVERITY_WARNING;
     m_ERCSeverities[ERCE_LABEL_SINGLE_PIN]        = RPT_SEVERITY_WARNING;
     m_ERCSeverities[ERCE_DRIVER_CONFLICT]         = RPT_SEVERITY_WARNING;
     m_ERCSeverities[ERCE_BUS_ENTRY_CONFLICT]      = RPT_SEVERITY_WARNING;
@@ -124,6 +125,15 @@ ERC_SETTINGS::ERC_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
     m_ERCSeverities[ERCE_UNCONNECTED_WIRE_ENDPOINT] = RPT_SEVERITY_WARNING;
     m_ERCSeverities[ERCE_STACKED_PIN_SYNTAX]      = RPT_SEVERITY_WARNING;
     m_ERCSeverities[ERCE_FIELD_NAME_WHITESPACE]   = RPT_SEVERITY_WARNING;
+    m_ERCSeverities[ERCE_EMPTY_LABEL_NAME] = RPT_SEVERITY_ERROR;
+    m_ERCSeverities[ERCE_EMPTY_POWER_VALUE] = RPT_SEVERITY_ERROR;
+    m_ERCSeverities[ERCE_DUPLICATE_SHEET_SUFFIX] = RPT_SEVERITY_ERROR;
+    m_ERCSeverities[ERCE_REF_SUFFIX_MISMATCH] = RPT_SEVERITY_WARNING;
+    m_ERCSeverities[ERCE_LIB_PART_NOT_RELEASED] = RPT_SEVERITY_WARNING;
+    m_ERCSeverities[ERCE_PIN_MAP_UNMAPPED_PIN] = RPT_SEVERITY_WARNING;
+    m_ERCSeverities[ERCE_PIN_MAP_STALE_PIN] = RPT_SEVERITY_WARNING;
+    m_ERCSeverities[ERCE_VARIANT_SYMBOL_INVALID]  = RPT_SEVERITY_ERROR;
+    m_ERCSeverities[ERCE_VARIANT_SYMBOL_INCOMPATIBLE] = RPT_SEVERITY_WARNING;
 
     m_params.emplace_back( new PARAM_LAMBDA<nlohmann::json>( "rule_severities",
             [&]() -> nlohmann::json
@@ -166,8 +176,8 @@ ERC_SETTINGS::ERC_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
             {
                 nlohmann::json js = nlohmann::json::array();
 
-                for( const wxString& entry : m_ErcExclusions )
-                    js.push_back( { entry, m_ErcExclusionComments[ entry ] } );
+                for( const ERC_EXCLUSION& exclusion : m_ErcExclusions )
+                    js.push_back( exclusion );
 
                 return js;
             },
@@ -180,16 +190,13 @@ ERC_SETTINGS::ERC_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
 
                 for( const nlohmann::json& entry : aObj )
                 {
-                    if( entry.is_array() )
-                    {
-                        wxString serialized = entry[0].get<wxString>();
-                        m_ErcExclusions.insert( serialized );
-                        m_ErcExclusionComments[ serialized ] = entry[1].get<wxString>();
-                    }
-                    else if( entry.is_string() )
-                    {
-                        m_ErcExclusions.insert( entry.get<wxString>() );
-                    }
+                    if( !entry.is_object() )
+                        continue;
+
+                    ERC_EXCLUSION exclusion = entry.get<ERC_EXCLUSION>();
+
+                    if( !exclusion.GetSortKey().empty() )
+                        m_ErcExclusions.insert( exclusion );
                 }
             },
             {} ) );
@@ -240,6 +247,8 @@ ERC_SETTINGS::ERC_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
             },
             {} ) );
 
+    registerMigration( 0, 1, std::bind( &ERC_SETTINGS::migrateSchema0to1, this ) );
+
     // Pin weights used for sorting. Take care, sorting is descending!
     m_PinTypeWeights.emplace( ELECTRICAL_PINTYPE::PT_NIC,           11 );
     m_PinTypeWeights.emplace( ELECTRICAL_PINTYPE::PT_UNSPECIFIED,   10 );
@@ -255,6 +264,41 @@ ERC_SETTINGS::ERC_SETTINGS( JSON_SETTINGS* aParent, const std::string& aPath ) :
     m_PinTypeWeights.emplace( ELECTRICAL_PINTYPE::PT_NC,            0 );
 
     m_ERCSortingMetric = ERC_PIN_SORTING_METRIC::SM_HEURISTICS;
+}
+
+
+bool ERC_SETTINGS::migrateSchema0to1()
+{
+    // Schema 0 to 1: convert ERC exclusions from legacy pipe-delimited strings to ProtoJSON
+    std::optional<nlohmann::json> opt = Get<nlohmann::json>( "erc_exclusions" );
+
+    if( !opt )
+        return true;
+
+    m_ErcExclusionsLegacy.clear();
+
+    for( const nlohmann::json& entry : *opt )
+    {
+        if( entry.is_array() && entry.size() > 0 )
+        {
+            wxString markerData = entry[0].get<wxString>();
+            wxString comment    = entry.size() > 1 ? entry[1].get<wxString>() : wxString();
+
+            if( !markerData.IsEmpty() )
+                m_ErcExclusionsLegacy.emplace( markerData, comment );
+        }
+        else if( entry.is_string() )
+        {
+            wxString markerData = entry.get<wxString>();
+
+            if( !markerData.IsEmpty() )
+                m_ErcExclusionsLegacy.emplace( markerData, wxString() );
+        }
+    }
+
+    Set( "erc_exclusions", nlohmann::json::array() );
+
+    return true;
 }
 
 
@@ -325,26 +369,6 @@ void ERC_SETTINGS::ResetPinMap()
 }
 
 
-struct CompareMarkers
-{
-    bool operator()( const SCH_MARKER* item1, const SCH_MARKER* item2 ) const
-    {
-        wxCHECK( item1 && item2, false );
-
-        const VECTOR2I& p1 = item1->GetPosition();
-        const VECTOR2I& p2 = item2->GetPosition();
-
-        if( p1 == p2 )
-            return item1->SerializeToString() < item2->SerializeToString();
-
-        // VECTOR2::operator< orders by squared magnitude, which is not a strict
-        // weak ordering: mirrored points like (a, b) and (b, a) compare equal
-        // and collide in the std::set below, silently dropping one marker.
-        return p1.x < p2.x || ( p1.x == p2.x && p1.y < p2.y );
-    }
-};
-
-
 void SHEETLIST_ERC_ITEMS_PROVIDER::visitMarkers( std::function<void( SCH_MARKER* )> aVisitor ) const
 {
     std::set<SCH_SCREEN*> seenScreens;
@@ -356,18 +380,25 @@ void SHEETLIST_ERC_ITEMS_PROVIDER::visitMarkers( std::function<void( SCH_MARKER*
         if( firstTime )
             seenScreens.insert( sheet.LastScreen() );
 
-        std::set<SCH_MARKER*, CompareMarkers> orderedMarkers;
+        std::map<std::tuple<int, int, std::string, wxString>, SCH_MARKER*> orderedMarkers;
 
         for( SCH_ITEM* item : sheet.LastScreen()->Items().OfType( SCH_MARKER_T ) )
-            orderedMarkers.insert( static_cast<SCH_MARKER*>( item ) );
-
-        for( SCH_ITEM* item : orderedMarkers )
         {
             SCH_MARKER* marker = static_cast<SCH_MARKER*>( item );
 
             if( marker->GetMarkerType() != MARKER_BASE::MARKER_ERC )
                 continue;
 
+            const VECTOR2I& position = marker->GetPosition();
+            orderedMarkers.emplace( std::make_tuple( position.x,
+                                                     position.y,
+                                                     ERC_EXCLUSION::FromMarker( *marker ).GetSortKey(),
+                                                     marker->GetRCItem()->GetErrorMessage( false ) ),
+                                    marker );
+        }
+
+        for( const auto& [key, marker] : orderedMarkers )
+        {
             std::shared_ptr<const ERC_ITEM> ercItem =
                     std::static_pointer_cast<const ERC_ITEM>( marker->GetRCItem() );
 
@@ -388,25 +419,44 @@ void SHEETLIST_ERC_ITEMS_PROVIDER::visitMarkers( std::function<void( SCH_MARKER*
 }
 
 
+SEVERITY SHEETLIST_ERC_ITEMS_PROVIDER::markerSeverity( SCH_MARKER* aMarker ) const
+{
+    if( aMarker->IsExcluded() )
+        return RPT_SEVERITY_EXCLUSION;
+
+    return m_schematic->ErcSettings().GetSeverity( aMarker->GetRCItem()->GetErrorCode() );
+}
+
+
+void SHEETLIST_ERC_ITEMS_PROVIDER::adjustCount( SEVERITY aSeverity, int aDelta )
+{
+    switch( aSeverity )
+    {
+    case RPT_SEVERITY_ERROR:     m_errorCount += aDelta;     break;
+    case RPT_SEVERITY_WARNING:   m_warningCount += aDelta;   break;
+    case RPT_SEVERITY_EXCLUSION: m_exclusionCount += aDelta; break;
+    default:                                                 break;
+    }
+}
+
+
 void SHEETLIST_ERC_ITEMS_PROVIDER::SetSeverities( int aSeverities )
 {
     m_severities = aSeverities;
 
     m_filteredMarkers.clear();
-
-    ERC_SETTINGS& settings = m_schematic->ErcSettings();
+    m_errorCount = 0;
+    m_warningCount = 0;
+    m_exclusionCount = 0;
 
     visitMarkers(
             [&]( SCH_MARKER* aMarker )
             {
-                SEVERITY markerSeverity;
+                SEVERITY severity = markerSeverity( aMarker );
 
-                if( aMarker->IsExcluded() )
-                    markerSeverity = RPT_SEVERITY_EXCLUSION;
-                else
-                    markerSeverity = settings.GetSeverity( aMarker->GetRCItem()->GetErrorCode() );
+                adjustCount( severity, 1 );
 
-                if( markerSeverity & m_severities )
+                if( severity & m_severities )
                     m_filteredMarkers.push_back( aMarker );
             } );
 
@@ -432,21 +482,14 @@ int SHEETLIST_ERC_ITEMS_PROVIDER::GetCount( int aSeverity ) const
 
     int count = 0;
 
-    const ERC_SETTINGS& settings = m_schematic->ErcSettings();
+    if( aSeverity & RPT_SEVERITY_ERROR )
+        count += m_errorCount;
 
-    visitMarkers(
-            [&]( SCH_MARKER* aMarker )
-            {
-                SEVERITY markerSeverity;
+    if( aSeverity & RPT_SEVERITY_WARNING )
+        count += m_warningCount;
 
-                if( aMarker->IsExcluded() )
-                    markerSeverity = RPT_SEVERITY_EXCLUSION;
-                else
-                    markerSeverity = settings.GetSeverity( aMarker->GetRCItem()->GetErrorCode() );
-
-                if( ( markerSeverity & aSeverity ) > 0 )
-                    count++;
-            } );
+    if( aSeverity & RPT_SEVERITY_EXCLUSION )
+        count += m_exclusionCount;
 
     return count;
 }
@@ -466,10 +509,30 @@ std::shared_ptr<RC_ITEM> SHEETLIST_ERC_ITEMS_PROVIDER::GetItem( int aIndex ) con
 }
 
 
+void SHEETLIST_ERC_ITEMS_PROVIDER::SetMarkerExcluded( SCH_MARKER* aMarker, bool aExcluded,
+                                                     const wxString& aComment )
+{
+    // Toggling the exclusion moves the marker between the exclusion bucket and its error/warning
+    // bucket, so the cached counts must follow the transition. Route the mutation through here so
+    // the old severity is captured before the marker flips.
+    if( aMarker->IsExcluded() == aExcluded )
+    {
+        aMarker->SetExcluded( aExcluded, aComment );
+        return;
+    }
+
+    adjustCount( markerSeverity( aMarker ), -1 );
+    aMarker->SetExcluded( aExcluded, aComment );
+    adjustCount( markerSeverity( aMarker ), 1 );
+}
+
+
 void SHEETLIST_ERC_ITEMS_PROVIDER::DeleteItem( int aIndex, bool aDeep )
 {
     SCH_MARKER* marker = m_filteredMarkers[ aIndex ];
     m_filteredMarkers.erase( m_filteredMarkers.begin() + aIndex );
+
+    adjustCount( markerSeverity( marker ), -1 );
 
     if( aDeep )
     {

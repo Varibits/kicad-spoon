@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef KICAD_BITMAP_STORE_H
@@ -48,7 +48,8 @@ class KICOMMON_API BITMAP_STORE
 public:
     BITMAP_STORE();
 
-    ~BITMAP_STORE() = default;
+    // Out of line, since MSVC builds an exported class's destructor wherever the header is included
+    ~BITMAP_STORE();
 
     /**
      * Retrieves a bitmap from the given bitmap id
@@ -93,6 +94,13 @@ public:
      * @param aDefHeight is the desired height of the default bitmap in the bundle.
      */
     wxBitmapBundle GetDisabledBitmapBundleDef( BITMAPS aBitmapId, int aDefHeight );
+
+    /**
+     * Constructs a bitmap bundle from the given bitmaps
+     * @param aBitmaps are the source bitmaps, in any order.
+     * @param aDefHeight is the desired height of the default bitmap in the bundle.
+     */
+    static wxBitmapBundle MakeBitmapBundleDef( const wxVector<wxBitmap>& aBitmaps, int aDefHeight );
 
     /**
      * Retrieves a bitmap from the given bitmap id, scaled to a given factor.

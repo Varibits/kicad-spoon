@@ -14,28 +14,23 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <build_version.h>
 #include <confirm.h>
 
-#include <connection_graph.h>
 #include <string_utils.h>
 #include <sch_edit_frame.h>
 #include <sch_reference_list.h>
 #include <fmt.h>
 #include <system_error>
+#include <map>
 
 #include "netlist_exporter_pads.h"
 
-bool NETLIST_EXPORTER_PADS::WriteNetlist( const wxString& aOutFileName,
-                                             unsigned /* aNetlistOptions */,
-                                             REPORTER& aReporter )
+bool NETLIST_EXPORTER_PADS::writeNetlist( const wxString& aOutFileName, unsigned /* aNetlistOptions */,
+                                          REPORTER& aReporter )
 {
     int ret = 0;
     FILE* f = nullptr;
@@ -59,7 +54,9 @@ bool NETLIST_EXPORTER_PADS::WriteNetlist( const wxString& aOutFileName,
         // Create netlist footprints section
         m_referencesAlreadyFound.Clear();
 
-        for( const SCH_SHEET_PATH& sheet : m_schematic->Hierarchy() )
+        const EXPORT_EXCLUSION excluded = boardExclusion();
+
+        for( const SCH_SHEET_PATH& sheet : m_exportSheets )
         {
             // The rtree returns items in a non-deterministic order (platform-dependent)
             // Therefore we need to sort them before outputting to ensure file stability for version
@@ -69,24 +66,22 @@ bool NETLIST_EXPORTER_PADS::WriteNetlist( const wxString& aOutFileName,
             for( EDA_ITEM* item : sheet.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
                 sheetItems.push_back( item );
 
-            auto pred = []( const EDA_ITEM* item1, const EDA_ITEM* item2 )
-            {
-                return item1->m_Uuid < item2->m_Uuid;
-            };
+            auto pred =
+                    []( const EDA_ITEM* item1, const EDA_ITEM* item2 )
+                    {
+                        return item1->m_Uuid < item2->m_Uuid;
+                    };
 
             std::sort( sheetItems.begin(), sheetItems.end(), pred );
 
             for( EDA_ITEM* item : sheetItems )
             {
-                symbol = findNextSymbol( item, sheet );
+                symbol = findNextSymbol( item, sheet, excluded );
 
                 if( !symbol )
                     continue;
 
-                if( symbol->GetExcludedFromBoard() )
-                    continue;
-
-                footprint = symbol->GetFootprintFieldText( true, &sheet, false );
+                footprint = symbol->GetFootprintFieldText( &sheet, RESOLVED, m_exportVariant );
 
                 footprint = footprint.Trim( true );
                 footprint = footprint.Trim( false );
@@ -95,7 +90,7 @@ bool NETLIST_EXPORTER_PADS::WriteNetlist( const wxString& aOutFileName,
                 if( footprint.IsEmpty() )
                 {
                     // fall back to value field
-                    footprint = symbol->GetValue( true, &sheet, false );
+                    footprint = symbol->GetValue( &sheet, RESOLVED, m_exportVariant );
                     footprint.Replace( wxT( " " ), wxT( "_" ) );
                     footprint = footprint.Trim( true );
                     footprint = footprint.Trim( false );
@@ -121,7 +116,8 @@ bool NETLIST_EXPORTER_PADS::WriteNetlist( const wxString& aOutFileName,
     }
     catch( const fmt::format_error& e )
     {
-        aReporter.Report( wxString::Format( _( "Formatting error writing netlist: %s" ), e.what() ), RPT_SEVERITY_ERROR );
+        aReporter.Report( wxString::Format( _( "Formatting error writing netlist: %s" ), e.what() ),
+                          RPT_SEVERITY_ERROR );
         ret = -1;
     }
 
@@ -135,56 +131,16 @@ bool NETLIST_EXPORTER_PADS::writeListOfNets( FILE* f )
 {
     try
     {
-        wxString netName;
-
         fmt::print( f, "*NET*\n" );
 
         // Collect all nets and sort them by name to ensure stable ordering
         std::vector<std::pair<wxString, std::vector<std::pair<SCH_PIN*, SCH_SHEET_PATH>>>> allNets;
 
-        for( const auto& [ key, subgraphs ] : m_schematic->ConnectionGraph()->GetNetMap() )
-        {
-            netName = key.Name;
+        for( const EXPORT_NET& net : m_exportNets )
+            allNets.emplace_back( net.name, net.pins );
 
-            std::vector<std::pair<SCH_PIN*, SCH_SHEET_PATH>> sortedItems;
-
-            for( CONNECTION_SUBGRAPH* subgraph : subgraphs )
-            {
-                SCH_SHEET_PATH sheet = subgraph->GetSheet();
-
-                for( SCH_ITEM* item : subgraph->GetItems() )
-                {
-                    if( item->Type() == SCH_PIN_T )
-                        sortedItems.emplace_back( static_cast<SCH_PIN*>( item ), sheet );
-                }
-            }
-
-            // Netlist ordering: Net name, then ref des, then pin name (intra-net)
-            std::sort( sortedItems.begin(), sortedItems.end(),
-                    []( const std::pair<SCH_PIN*, SCH_SHEET_PATH>& a, const std::pair<SCH_PIN*, SCH_SHEET_PATH>& b )
-                    {
-                        wxString ref_a = a.first->GetParentSymbol()->GetRef( &a.second );
-                        wxString ref_b = b.first->GetParentSymbol()->GetRef( &b.second );
-
-                        if( ref_a == ref_b )
-                            return a.first->GetShownNumber() < b.first->GetShownNumber();
-
-                        return ref_a < ref_b;
-                    } );
-
-            // Remove duplicates across subgraphs for multi-unit parts
-            sortedItems.erase( std::unique( sortedItems.begin(), sortedItems.end(),
-                    []( const std::pair<SCH_PIN*, SCH_SHEET_PATH>& a, const std::pair<SCH_PIN*, SCH_SHEET_PATH>& b )
-                    {
-                        wxString ref_a = a.first->GetParentSymbol()->GetRef( &a.second );
-                        wxString ref_b = b.first->GetParentSymbol()->GetRef( &b.second );
-
-                        return ref_a == ref_b && a.first->GetShownNumber() == b.first->GetShownNumber();
-                    } ),
-                    sortedItems.end() );
-
-            allNets.emplace_back( netName, std::move( sortedItems ) );
-        }
+        for( auto& net : allNets )
+            prepareBoardNetNodes( net.second );
 
         // Sort nets by name (inter-net ordering) for deterministic output
         std::sort( allNets.begin(), allNets.end(),

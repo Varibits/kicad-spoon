@@ -18,11 +18,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <core/typeinfo.h>
@@ -135,17 +131,8 @@ void SCH_VIEW::DisplaySheet( const SCH_SCREEN *aScreen )
                                                   &aScreen->Schematic()->Project(),
                                                   &aScreen->GetTitleBlock(),
                                                   aScreen->Schematic()->GetProperties() ) );
-    m_drawingSheet->SetPageNumber( TO_UTF8( aScreen->GetPageNumber() ) );
-    m_drawingSheet->SetSheetCount( aScreen->GetPageCount() );
-    m_drawingSheet->SetFileName( TO_UTF8( aScreen->GetFileName() ) );
     m_drawingSheet->SetColorLayer( LAYER_SCHEMATIC_DRAWINGSHEET );
     m_drawingSheet->SetPageBorderColorLayer( LAYER_SCHEMATIC_PAGE_LIMITS );
-    m_drawingSheet->SetIsFirstPage( aScreen->GetVirtualPageNumber() == 1 );
-
-    wxString currentVariant = aScreen->Schematic()->GetCurrentVariant();
-    wxString variantDesc = aScreen->Schematic()->GetVariantDescription( currentVariant );
-    m_drawingSheet->SetVariantName( TO_UTF8( currentVariant ) );
-    m_drawingSheet->SetVariantDesc( TO_UTF8( variantDesc ) );
 
     if( m_frame && m_frame->IsType( FRAME_SCH ) )
     {
@@ -153,13 +140,22 @@ void SCH_VIEW::DisplaySheet( const SCH_SCREEN *aScreen )
 
         wxCHECK( editFrame, /* void */ );
 
-        m_drawingSheet->SetSheetName( TO_UTF8( editFrame->GetScreenDesc() ) );
-        m_drawingSheet->SetSheetPath( TO_UTF8( editFrame->GetFullScreenDesc() ) );
+        // The title block metadata (sheet name/path, first-page flag) is derived from the
+        // current sheet, so the screen being displayed must be the current sheet's screen.
+        wxCHECK( editFrame->GetCurrentSheet().LastScreen() == aScreen, /* void */ );
+
+        syncDrawingSheetToCurrentSheet( editFrame );
     }
     else
     {
+        m_drawingSheet->SetPageNumber( TO_UTF8( aScreen->GetPageNumber() ) );
+        m_drawingSheet->SetSheetCount( aScreen->GetPageCount() );
+        m_drawingSheet->SetFileName( TO_UTF8( aScreen->GetFileName() ) );
+        m_drawingSheet->SetIsFirstPage( aScreen->GetVirtualPageNumber() == 1 );
         m_drawingSheet->SetSheetName( "" );
         m_drawingSheet->SetSheetPath( "" );
+        m_drawingSheet->SetVariantName( "" );
+        m_drawingSheet->SetVariantDesc( "" );
     }
 
     Add( m_drawingSheet.get() );
@@ -195,12 +191,20 @@ void SCH_VIEW::DisplaySheet( const SCH_SCREEN *aScreen )
 
                             if( m_drawingSheet && aDep == m_drawingSheet.get() )
                             {
-                                Update( m_drawingSheet.get(), KIGFX::REPAINT );
+                                RefreshDrawingSheetPageInfo();
                                 return;
                             }
 
                             if( aDep->IsSCH_ITEM() )
-                                Update( aDep, KIGFX::REPAINT );
+                            {
+                                if( SCH_TEXT* text = dynamic_cast<SCH_TEXT*>( aDep ) )
+                                {
+                                    text->ClearRenderCache();
+                                    text->ClearBoundingBoxCache();
+                                }
+
+                                Update( aDep, KIGFX::GEOMETRY | KIGFX::REPAINT );
+                            }
                         } );
             }
         }
@@ -211,6 +215,49 @@ void SCH_VIEW::DisplaySheet( const SCH_SCREEN *aScreen )
     // Allow tools to add anything they require to the view (such as the selection VIEW_GROUP)
     if( m_frame && m_frame->GetToolManager() )
         m_frame->GetToolManager()->ResetTools( TOOL_BASE::REDRAW );
+}
+
+
+void SCH_VIEW::syncDrawingSheetToCurrentSheet( SCH_EDIT_FRAME* aFrame )
+{
+    SCH_SCREEN* screen = aFrame->GetScreen();
+
+    wxCHECK( screen, /* void */ );
+
+    m_drawingSheet->SetPageNumber( TO_UTF8( screen->GetPageNumber() ) );
+    m_drawingSheet->SetSheetCount( screen->GetPageCount() );
+    m_drawingSheet->SetFileName( TO_UTF8( screen->GetFileName() ) );
+
+    // Use the sheet path's virtual page number rather than the screen's, because the screen's
+    // value can be stale after operations like save that temporarily overwrite all screen page
+    // numbers for serialization.
+    m_drawingSheet->SetIsFirstPage( aFrame->GetCurrentSheet().GetVirtualPageNumber() == 1 );
+    m_drawingSheet->SetSheetName( TO_UTF8( aFrame->GetScreenDesc() ) );
+    m_drawingSheet->SetSheetPath( TO_UTF8( aFrame->GetFullScreenDesc() ) );
+
+    wxString currentVariant = aFrame->Schematic().GetCurrentVariant();
+    wxString variantDesc = aFrame->Schematic().GetVariantDescription( currentVariant );
+
+    m_drawingSheet->SetVariantName( TO_UTF8( currentVariant ) );
+    m_drawingSheet->SetVariantDesc( TO_UTF8( variantDesc ) );
+}
+
+
+void SCH_VIEW::RefreshDrawingSheetPageInfo()
+{
+    if( !m_drawingSheet )
+        return;
+
+    if( m_frame && m_frame->IsType( FRAME_SCH ) )
+    {
+        SCH_EDIT_FRAME* editFrame = dynamic_cast<SCH_EDIT_FRAME*>( m_frame );
+
+        if( !editFrame )
+            return;
+
+        syncDrawingSheetToCurrentSheet( editFrame );
+        Update( m_drawingSheet.get(), KIGFX::REPAINT );
+    }
 }
 
 

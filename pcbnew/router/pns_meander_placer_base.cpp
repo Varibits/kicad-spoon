@@ -15,8 +15,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include <core/typeinfo.h> 
 
@@ -87,7 +87,7 @@ long long int MEANDER_PLACER_BASE::chainNarrowingOffset() const
     if( !nets.empty() )
         tunedNetBoardLen = Router()->GetInterface()->GetNetBoardLength( nets[0] );
 
-    long long unmeasured = std::max( 0LL, tunedNetBoardLen - m_baselineLength );
+    long long unmeasured = std::max( 0LL, tunedNetBoardLen - m_startPathLength );
 
     return m_chainExtrasLength + unmeasured;
 }

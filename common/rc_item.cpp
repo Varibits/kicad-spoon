@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
@@ -80,8 +76,7 @@ void RC_ITEM::SetItems( const EDA_ITEM* aItem, const EDA_ITEM* bItem,
 }
 
 
-wxString RC_ITEM::getItemDescription( EDA_ITEM* aItem, int /*aIndex*/,
-                                      UNITS_PROVIDER* aUnitsProvider ) const
+wxString RC_ITEM::getItemDescription( EDA_ITEM* aItem, int /*aIndex*/, UNITS_PROVIDER* aUnitsProvider ) const
 {
     return aItem->GetItemDescription( aUnitsProvider, true );
 }
@@ -107,7 +102,7 @@ wxString RC_ITEM::getSeverityString( SEVERITY aSeverity )
 
 
 wxString RC_ITEM::ShowReport( UNITS_PROVIDER* aUnitsProvider, SEVERITY aSeverity,
-                              const std::map<KIID, EDA_ITEM*>& aItemMap ) const
+                              const RC_ITEM_RESOLVER& aResolver ) const
 {
     wxString severity = getSeverityString( aSeverity );
     bool     excluded = m_parent && m_parent->IsTreatedAsExcluded();
@@ -115,18 +110,8 @@ wxString RC_ITEM::ShowReport( UNITS_PROVIDER* aUnitsProvider, SEVERITY aSeverity
     if( excluded )
         severity += wxT( " (excluded)" );
 
-    EDA_ITEM* mainItem = nullptr;
-    EDA_ITEM* auxItem = nullptr;
-
-    auto ii = aItemMap.find( GetMainItemID() );
-
-    if( ii != aItemMap.end() )
-        mainItem = ii->second;
-
-    ii = aItemMap.find( GetAuxItemID() );
-
-    if( ii != aItemMap.end() )
-        auxItem = ii->second;
+    EDA_ITEM* mainItem = aResolver.ResolveItemById( GetMainItemID() );
+    EDA_ITEM* auxItem = aResolver.ResolveItemById( GetAuxItemID() );
 
     wxString errorMessage = HYPERLINK_DV_RENDERER::StripMarkup( GetErrorMessage( false ) );
     wxString ruleDesc = HYPERLINK_DV_RENDERER::StripMarkup( GetViolatingRuleDesc( false ) );
@@ -164,8 +149,8 @@ wxString RC_ITEM::ShowReport( UNITS_PROVIDER* aUnitsProvider, SEVERITY aSeverity
 }
 
 
-void RC_ITEM::GetJsonViolation( RC_JSON::VIOLATION& aViolation, UNITS_PROVIDER* aUnitsProvider,
-                                SEVERITY aSeverity, const std::map<KIID, EDA_ITEM*>& aItemMap ) const
+void RC_ITEM::GetJsonViolation( RC_JSON::VIOLATION& aViolation, UNITS_PROVIDER* aUnitsProvider, SEVERITY aSeverity,
+                                const RC_ITEM_RESOLVER& aResolver ) const
 {
     aViolation.severity = getSeverityString( aSeverity );
     aViolation.description = HYPERLINK_DV_RENDERER::StripMarkup( GetErrorMessage( false ) );
@@ -181,18 +166,8 @@ void RC_ITEM::GetJsonViolation( RC_JSON::VIOLATION& aViolation, UNITS_PROVIDER* 
         aViolation.excluded = false;
     }
 
-    EDA_ITEM* mainItem = nullptr;
-    EDA_ITEM* auxItem = nullptr;
-
-    auto ii = aItemMap.find( GetMainItemID() );
-
-    if( ii != aItemMap.end() )
-        mainItem = ii->second;
-
-    ii = aItemMap.find( GetAuxItemID() );
-
-    if( ii != aItemMap.end() )
-        auxItem = ii->second;
+    EDA_ITEM* mainItem = aResolver.ResolveItemById( GetMainItemID() );
+    EDA_ITEM* auxItem = aResolver.ResolveItemById( GetAuxItemID() );
 
     if( mainItem )
     {
@@ -269,8 +244,7 @@ RC_TREE_NODE* RC_TREE_MODEL::createNode( RC_TREE_NODE* aParent,
 {
     RC_TREE_NODE* node = new RC_TREE_NODE( aParent, aRcItem, aType );
 
-    m_handles.push_back( std::make_unique<RC_TREE_NODE::HANDLE>() );
-    node->m_Handle = m_handles.back().get();
+    node->m_Handle = &m_handles.emplace_back();
     node->m_Handle->m_Node = node;
 
     return node;
@@ -299,34 +273,26 @@ void RC_TREE_MODEL::deleteNodeTree( RC_TREE_NODE* aNode )
 }
 
 
-RC_TREE_MODEL::~RC_TREE_MODEL()
+void RC_TREE_MODEL::clearTree()
 {
     for( RC_TREE_NODE* topLevelNode : m_tree )
     {
         retireNodeTree( topLevelNode );
         deleteNodeTree( topLevelNode );
     }
+
+    m_tree.clear();
 }
 
 
-void RC_TREE_MODEL::rebuildModel( std::shared_ptr<RC_ITEMS_PROVIDER> aProvider, int aSeverities )
+RC_TREE_MODEL::~RC_TREE_MODEL()
 {
-    wxWindowUpdateLocker updateLock( m_view );
+    clearTree();
+}
 
-    std::shared_ptr<RC_ITEM> selectedRcItem = nullptr;
 
-    if( m_view )
-    {
-        RC_TREE_NODE* selectedNode = ToNode( m_view->GetSelection() );
-        selectedRcItem = selectedNode ? selectedNode->m_RcItem : nullptr;
-
-        // Even with the updateLock, wxWidgets sometimes ties its knickers in a knot trying
-        // to run a wxdataview_selection_changed_callback() on a row that has been deleted.
-        m_view->UnselectAll();
-    }
-
-    BeforeReset();
-
+void RC_TREE_MODEL::rebuildTree( std::shared_ptr<RC_ITEMS_PROVIDER> aProvider, int aSeverities )
+{
     m_rcItemsProvider = std::move( aProvider );
 
     if( aSeverities != m_severities )
@@ -335,14 +301,7 @@ void RC_TREE_MODEL::rebuildModel( std::shared_ptr<RC_ITEMS_PROVIDER> aProvider, 
     if( m_rcItemsProvider )
         m_rcItemsProvider->SetSeverities( m_severities );
 
-    for( RC_TREE_NODE* topLevelNode : m_tree )
-    {
-        retireNodeTree( topLevelNode );
-        deleteNodeTree( topLevelNode );
-    }
-
-    m_tree.clear();
-    m_handles.clear();
+    clearTree();
 
     // wxDataView::ExpandAll() pukes with large lists
     int count = 0;
@@ -375,6 +334,28 @@ void RC_TREE_MODEL::rebuildModel( std::shared_ptr<RC_ITEMS_PROVIDER> aProvider, 
                 n->m_Children.push_back( createNode( n, rcItem, RC_TREE_NODE::COMMENT ) );
         }
     }
+}
+
+
+void RC_TREE_MODEL::rebuildModel( std::shared_ptr<RC_ITEMS_PROVIDER> aProvider, int aSeverities )
+{
+    wxWindowUpdateLocker updateLock( m_view );
+
+    std::shared_ptr<RC_ITEM> selectedRcItem = nullptr;
+
+    if( m_view )
+    {
+        RC_TREE_NODE* selectedNode = ToNode( m_view->GetSelection() );
+        selectedRcItem = selectedNode ? selectedNode->m_RcItem : nullptr;
+
+        // Even with the updateLock, wxWidgets sometimes ties its knickers in a knot trying
+        // to run a wxdataview_selection_changed_callback() on a row that has been deleted.
+        m_view->UnselectAll();
+    }
+
+    BeforeReset();
+
+    rebuildTree( std::move( aProvider ), aSeverities );
 
     // Must be called after a significant change of items to force the
     // wxDataViewModel to reread all of them, repopulating itself entirely.
@@ -392,7 +373,13 @@ void RC_TREE_MODEL::rebuildModel( std::shared_ptr<RC_ITEMS_PROVIDER> aProvider, 
     if( !m_enableHyperlinks )
     {
         m_view->ClearColumns();
-        m_view->AppendTextColumn( wxEmptyString, 0, wxDATAVIEW_CELL_INERT, wxCOL_WIDTH_AUTOSIZE );
+
+        int width = m_view->GetClientSize().GetWidth() - WX_DATAVIEW_WINDOW_PADDING;
+
+        if( width <= 0 )
+            width = 600;
+
+        m_view->AppendTextColumn( wxEmptyString, 0, wxDATAVIEW_CELL_INERT, width );
     }
 
     ExpandAll();
@@ -635,7 +622,7 @@ void RC_TREE_MODEL::ValueChanged( RC_TREE_NODE* aNode )
     if( marker )
     {
         bool          needsCommentNode = marker->IsExcluded() && !marker->GetComment().IsEmpty();
-        RC_TREE_NODE* commentNode = aNode->m_Children.back();
+        RC_TREE_NODE* commentNode = aNode->m_Children.empty() ? nullptr : aNode->m_Children.back();
 
         if( commentNode && commentNode->m_Type != RC_TREE_NODE::COMMENT )
             commentNode = nullptr;
@@ -724,7 +711,10 @@ void RC_TREE_MODEL::DeleteItems( bool aCurrentOnly, bool aIncludeExclusions, boo
 
         if( aCurrentOnly && rcItem != current_item )
         {
-            lastGood = i;
+            // Only displayed rows can become the new selection.
+            if( i < (int) m_tree.size() )
+                lastGood = i;
+
             continue;
         }
 

@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <local_history.h>
@@ -32,13 +28,17 @@
 #include <pgm_base.h>
 #include <thread_pool.h>
 #include <trace_helpers.h>
+#include <project.h>
 #include <wildcards_and_files_ext.h>
 #include <confirm.h>
 #include <progress_reporter.h>
+#include <kiid.h>
 
 #include <kiplatform/io.h>
 
 #include <git2.h>
+#include <git2/sys/odb_backend.h>
+#include <gestfich.h>
 #include <wx/filename.h>
 #include <wx/filefn.h>
 #include <wx/ffile.h>
@@ -46,7 +46,10 @@
 #include <wx/datetime.h>
 #include <wx/log.h>
 #include <wx/msgdlg.h>
+#include <wx/utils.h>
 
+#include <fstream>
+#include <iterator>
 #include <vector>
 #include <string>
 #include <memory>
@@ -54,6 +57,7 @@
 #include <set>
 #include <map>
 #include <functional>
+#include <chrono>
 #include <cstring>
 
 // Resolve the local-history storage directory for @p aProjectPath, honoring the
@@ -91,6 +95,96 @@ static wxString joinHistoryDestination( const wxString& aHistoryRoot,
 
 
 static const wxString AUTOSAVE_PREFIX = wxS( "_autosave-" );
+
+// Loose bytes that trigger a background compaction when the history has no size limit
+static const size_t UNLIMITED_HISTORY_LOOSE_BYTES = 25 * 1024 * 1024;
+
+
+static bool readFileContent( const wxString& aPath, std::string& aContent )
+{
+    // Not wxFFile, which shows an error dialog for a file that was never saved
+    std::ifstream file( aPath.fn_str(), std::ios::binary );
+
+    if( !file )
+        return false;
+
+    aContent.assign( std::istreambuf_iterator<char>( file ), std::istreambuf_iterator<char>() );
+
+    return !file.bad();
+}
+
+
+// Older versions staged autosaves through a copy of each file beside .git.  Nothing reads those
+// copies, and they count against the size limit
+static void removeLegacyWorkingCopies( git_repository* aRepo, const wxString& aHistoryRoot )
+{
+    wxDir    histDir( aHistoryRoot );
+    wxString name;
+    bool     hasCopies = false;
+    bool     cont = histDir.IsOpened()
+                    && histDir.GetFirst( &name, wxEmptyString, wxDIR_FILES | wxDIR_DIRS | wxDIR_HIDDEN );
+
+    // Runs on every autosave, so skip the tree walk once nothing but our own files remain
+    while( cont && !hasCopies )
+    {
+        hasCopies = name != wxS( ".git" ) && name != wxS( ".gitignore" ) && name != wxS( "README.txt" );
+        cont = histDir.GetNext( &name );
+    }
+
+    if( !hasCopies )
+        return;
+
+    git_oid     headOid;
+    git_commit* head = nullptr;
+    git_tree*   tree = nullptr;
+
+    if( git_reference_name_to_id( &headOid, aRepo, "HEAD" ) != 0 || git_commit_lookup( &head, aRepo, &headOid ) != 0 )
+        return;
+
+    if( git_commit_tree( &tree, head ) == 0 )
+    {
+        struct WALK_STATE
+        {
+            wxString              root;
+            std::vector<wxString> dirs;
+        } state{ aHistoryRoot, {} };
+
+        git_tree_walk(
+                tree, GIT_TREEWALK_POST,
+                []( const char* aDir, const git_tree_entry* aEntry, void* aPayload ) -> int
+                {
+                    auto*    walkState = static_cast<WALK_STATE*>( aPayload );
+                    wxString rel = wxString::FromUTF8( aDir ) + wxString::FromUTF8( git_tree_entry_name( aEntry ) );
+
+                    if( rel.Contains( wxS( ".." ) ) )
+                        return 0;
+
+                    wxString path = joinHistoryDestination( walkState->root, rel );
+
+                    if( git_tree_entry_type( aEntry ) == GIT_OBJECT_TREE )
+                        walkState->dirs.push_back( path );
+                    else if( wxFileExists( path ) )
+                        wxRemoveFile( path );
+
+                    return 0;
+                },
+                &state );
+
+        // Post-order walk lists children first, so nested dirs empty out before their parents.
+        // A dir still holding user files fails to delete, which must not raise an error dialog
+        wxLogNull suppressRmdirErrors;
+
+        for( const wxString& dir : state.dirs )
+        {
+            if( wxDirExists( dir ) )
+                wxRmdir( dir );
+        }
+
+        git_tree_free( tree );
+    }
+
+    git_commit_free( head );
+}
 
 
 // Compare two files byte-for-byte.
@@ -191,15 +285,15 @@ static bool commitSnapshotForProject( const wxString& aProjectPath, const std::v
                                       const wxString& aTitle );
 
 
-// Single point of control: incremental git history is active only when the user
-// has selected BACKUP_FORMAT::INCREMENTAL.  In zip mode we leave any pre-existing
-// .history dormant on disk and skip all write/commit operations so we do not
-// keep extending a history the user has switched off.  Read-only paths
-// (HistoryExists, RestoreCommit, ShowRestoreDialog) intentionally bypass this
-// gate so users can still browse dormant history after switching back.
-static bool formatUsesIncrementalHistory()
+// Single point of control: git local history is active only when backups are enabled and
+// the backup format is incremental.  In zip mode we leave any pre-existing .history
+// dormant on disk and skip all write/commit operations so we do not keep extending a
+// history the user has switched off.  Read-only paths (HistoryExists, RestoreCommit,
+// ShowRestoreDialog) intentionally bypass this gate so users can still browse dormant
+// history after switching back.
+static bool localHistoryEnabled()
 {
-    return Pgm().GetCommonSettings()->m_Backup.format == BACKUP_FORMAT::INCREMENTAL;
+    return Pgm().GetCommonSettings()->AutosaveUsesLocalHistory();
 }
 
 
@@ -226,12 +320,11 @@ static bool isProjectDirectory( const wxString& aProjectPath )
 // "<projectname>-backups").
 static bool isRestoreProtectedEntry( const wxString& aName )
 {
-    return aName == wxS( ".history" )
-           || aName == wxS( ".git" )
-           || aName == wxS( "_restore_backup" )
-           || aName.StartsWith( wxS( "_restore_backup_" ) )
-           || aName == wxS( "_restore_temp" )
-           || aName.EndsWith( PROJECT_BACKUPS_DIR_SUFFIX );
+    return aName == wxS( ".history" ) || aName == wxS( ".history_old" )
+           || aName.StartsWith( wxS( ".history_old_" ) )
+           || aName == wxS( ".git" ) || aName == wxS( "_restore_backup" )
+           || aName.StartsWith( wxS( "_restore_backup_" ) ) || aName == wxS( "_restore_temp" )
+           || aName == wxS( "_restore_discard" ) || aName.EndsWith( PROJECT_BACKUPS_DIR_SUFFIX );
 }
 
 LOCAL_HISTORY::LOCAL_HISTORY()
@@ -240,6 +333,13 @@ LOCAL_HISTORY::LOCAL_HISTORY()
 
 LOCAL_HISTORY::~LOCAL_HISTORY()
 {
+    // Some libgit2 releases ignore the cancel from the progress callback, so this can still wait
+    // for the pack write to finish
+    m_cancelCompaction.store( true );
+
+    if( m_compactFuture.valid() )
+        m_compactFuture.wait();
+
     WaitForPendingSave();
 }
 
@@ -247,7 +347,7 @@ void LOCAL_HISTORY::NoteFileChange( const wxString& aFile )
 {
     wxFileName fn( aFile );
 
-    if( fn.GetFullName() == wxS( "fp-info-cache" ) || !Pgm().GetCommonSettings()->m_Backup.enabled )
+    if( fn.GetFullName() == wxS( "fp-info-cache" ) || !localHistoryEnabled() )
         return;
 
     m_pendingFiles.insert( fn.GetFullPath() );
@@ -256,7 +356,8 @@ void LOCAL_HISTORY::NoteFileChange( const wxString& aFile )
 
 void LOCAL_HISTORY::RegisterSaver(
         const void* aSaverObject,
-        const std::function<void( const wxString&, std::vector<HISTORY_FILE_DATA>& )>& aSaver )
+        const std::function<void( const wxString&, std::vector<HISTORY_FILE_DATA>& )>& aSaver,
+        const std::weak_ptr<void>& aLifetime )
 {
     if( m_savers.find( aSaverObject ) != m_savers.end() )
     {
@@ -264,8 +365,46 @@ void LOCAL_HISTORY::RegisterSaver(
         return;
     }
 
-    m_savers[aSaverObject] = aSaver;
+    SAVER_ENTRY entry;
+    entry.saver = aSaver;
+    entry.lifetime = aLifetime;
+
+    // The token is alive here, so lock() succeeding marks this saver for liveness tracking.  When
+    // the owning document is later freed the token expires and the saver-runner drops the saver.
+    entry.tracked = aLifetime.lock() != nullptr;
+
+    m_savers[aSaverObject] = std::move( entry );
     wxLogTrace( traceAutoSave, wxS( "[history] Registered saver %p (total=%zu)" ), aSaverObject, m_savers.size() );
+}
+
+
+void LOCAL_HISTORY::RegisterProjectSaver( PROJECT* aProject )
+{
+    RegisterSaver( aProject,
+                   [aProject]( const wxString& aProjectPath, std::vector<HISTORY_FILE_DATA>& aFileData )
+                   {
+                       // ZIP-mode recovery only offers boards and schematics
+                       if( Pgm().GetCommonSettings()->AutosaveUsesLocalHistory() )
+                           aProject->SaveToHistory( aProjectPath, aFileData );
+                   },
+                   aProject->GetHistoryLifetimeToken() );
+}
+
+
+void LOCAL_HISTORY::pruneExpiredSavers()
+{
+    std::vector<const void*> expired;
+
+    // A tracked saver whose owning document has been freed must be dropped before any saver runs;
+    // probing the freed object is itself the autosave-saver use-after-free we are guarding against.
+    for( const auto& [saverObject, entry] : m_savers )
+    {
+        if( entry.tracked && entry.lifetime.expired() )
+            expired.push_back( saverObject );
+    }
+
+    for( const void* obj : expired )
+        m_savers.erase( obj );
 }
 
 
@@ -295,15 +434,9 @@ void LOCAL_HISTORY::ClearAllSavers()
 bool LOCAL_HISTORY::RunRegisteredSaversAndCommit( const wxString& aProjectPath, const wxString& aTitle,
                                                   const wxString& aTagFileType )
 {
-    if( !Pgm().GetCommonSettings()->m_Backup.enabled )
+    if( !localHistoryEnabled() )
     {
-        wxLogTrace( traceAutoSave, wxS( "Autosave disabled, returning" ) );
-        return true;
-    }
-
-    if( !formatUsesIncrementalHistory() )
-    {
-        wxLogTrace( traceAutoSave, wxS( "[history] Backup format is ZIP; skipping git commit" ) );
+        wxLogTrace( traceAutoSave, wxS( "Local history disabled, returning" ) );
         return true;
     }
 
@@ -333,19 +466,21 @@ bool LOCAL_HISTORY::RunRegisteredSaversAndCommit( const wxString& aProjectPath, 
         return false;
     }
 
+    pruneExpiredSavers();
+
     // Phase 1 (UI thread): call savers to collect serialized data
     std::vector<HISTORY_FILE_DATA> fileData;
 
-    for( const auto& [saverObject, saver] : m_savers )
+    for( const auto& [saverObject, entry] : m_savers )
     {
         size_t before = fileData.size();
-        saver( aProjectPath, fileData );
+        entry.saver( aProjectPath, fileData );
         wxLogTrace( traceAutoSave, wxS( "[history] saver %p produced %zu entries (total=%zu)" ),
                     saverObject, fileData.size() - before, fileData.size() );
     }
 
     // Reject entries with an empty or absolute relativePath; the saver contract requires
-    // a project-relative path so we can dispatch to either the .history mirror or the
+    // a project-relative path so we can stage it into the index or write it under the
     // autosave-files root without ambiguity.
     fileData.erase( std::remove_if( fileData.begin(), fileData.end(),
             []( const HISTORY_FILE_DATA& entry )
@@ -373,18 +508,28 @@ bool LOCAL_HISTORY::RunRegisteredSaversAndCommit( const wxString& aProjectPath, 
             [this, projectPath = aProjectPath, title = aTitle, tagFileType = aTagFileType,
              data = std::move( fileData )]() mutable -> bool
             {
-                bool result = commitInBackground( projectPath, title, data, !tagFileType.IsEmpty() );
+                SNAPSHOT_COMMIT_RESULT result = commitInBackground( projectPath, title, data,
+                                                                    !tagFileType.IsEmpty() );
 
-                if( !tagFileType.IsEmpty() )
+                // A save with nothing new still anchors Last_Save at HEAD, but a failed one must not
+                if( !tagFileType.IsEmpty() && result != SNAPSHOT_COMMIT_RESULT::Error )
                     TagSave( projectPath, tagFileType );
 
                 m_saveInProgress.store( false, std::memory_order_release );
-                return result;
+                return result == SNAPSHOT_COMMIT_RESULT::Committed;
             } );
 
     // Manual save must complete (commit + tag)
     if( !aTagFileType.IsEmpty() )
+    {
         WaitForPendingSave();
+    }
+    else
+    {
+        // Pack long before the close-time size check would, so closing rarely has anything to do
+        unsigned long long limit = Pgm().GetCommonSettings()->m_Backup.limit_total_size;
+        scheduleCompaction( aProjectPath, limit > 0 ? (size_t) ( limit / 4 ) : UNLIMITED_HISTORY_LOOSE_BYTES );
+    }
 
     return true;
 }
@@ -411,16 +556,18 @@ bool LOCAL_HISTORY::RunRegisteredSaversAsAutosaveFiles( const wxString& aProject
         return false;
     }
 
+    pruneExpiredSavers();
+
     std::vector<HISTORY_FILE_DATA> fileData;
 
-    for( const auto& [saverObject, saver] : m_savers )
-        saver( aProjectPath, fileData );
+    for( const auto& [saverObject, entry] : m_savers )
+        entry.saver( aProjectPath, fileData );
 
     bool anyWritten = false;
 
     for( HISTORY_FILE_DATA& entry : fileData )
     {
-        if( entry.relativePath.IsEmpty() || wxFileName( entry.relativePath ).IsAbsolute() )
+        if( entry.removed || entry.relativePath.IsEmpty() || wxFileName( entry.relativePath ).IsAbsolute() )
             continue;
 
         wxString dst = resolveAutosaveDestination( autosaveRoot, entry.relativePath, location );
@@ -488,60 +635,75 @@ bool LOCAL_HISTORY::RunRegisteredSaversAsAutosaveFiles( const wxString& aProject
 // (the recovery-prompt path) apply that filter themselves; cleanup callers want the
 // full list so they can remove leftover autosave files even when the source has been
 // re-saved and is newer.
-static std::vector<std::pair<wxString, wxString>>
-findAutosaveFilePairs( const wxString& aProjectPath )
+std::vector<std::pair<wxString, wxString>>
+LOCAL_HISTORY::CollectAutosaveFilePairs( const wxString& aAutosaveRoot, const wxString& aProjectPath,
+                                         BACKUP_LOCATION aLocation )
 {
     std::vector<std::pair<wxString, wxString>> results;
 
+    if( !wxDirExists( aAutosaveRoot ) )
+        return results;
+
+    DIR_LOOP_GUARD guard( aAutosaveRoot );
+
+    if( !guard.IsRooted() )
+        return results;
+
+    std::function<void( const wxString& )> walk =
+            [&]( const wxString& aDir )
+            {
+                wxDir d( aDir );
+
+                if( !d.IsOpened() )
+                    return;
+
+                wxString name;
+                bool cont = d.GetFirst( &name );
+
+                while( cont )
+                {
+                    wxFileName fn( aDir, name );
+                    wxString fullPath = fn.GetFullPath();
+
+                    if( wxDirExists( fullPath ) )
+                    {
+                        if( aLocation == BACKUP_LOCATION::PROJECT_DIR
+                            && ( name == wxS( ".history" ) || name.EndsWith( wxS( "-backups" ) ) ) )
+                        {
+                            cont = d.GetNext( &name );
+                            continue;
+                        }
+
+                        if( guard.ShouldDescend( fullPath ) )
+                            walk( fullPath );
+                    }
+                    else if( aLocation != BACKUP_LOCATION::PROJECT_DIR
+                             || fn.GetFullName().StartsWith( AUTOSAVE_PREFIX ) )
+                    {
+                        wxString src = sourceForAutosaveFile( fullPath, aProjectPath, aAutosaveRoot,
+                                                             aLocation );
+
+                        if( !src.IsEmpty() )
+                            results.emplace_back( fullPath, src );
+                    }
+
+                    cont = d.GetNext( &name );
+                }
+            };
+
+    walk( aAutosaveRoot );
+    return results;
+}
+
+
+static std::vector<std::pair<wxString, wxString>>
+findAutosaveFilePairs( const wxString& aProjectPath )
+{
     SETTINGS_MANAGER& mgr = Pgm().GetSettingsManager();
     BACKUP_LOCATION   location = mgr.GetCommonSettings()->m_Backup.location;
     wxString          autosaveRoot = mgr.GetAutosaveRootForProject( mgr.GetProjectForPath( aProjectPath ) );
 
-    if( !wxDirExists( autosaveRoot ) )
-        return results;
-
-    std::function<void( const wxString& )> walk = [&]( const wxString& aDir )
-    {
-        wxDir d( aDir );
-
-        if( !d.IsOpened() )
-            return;
-
-        wxString name;
-        bool cont = d.GetFirst( &name );
-
-        while( cont )
-        {
-            wxFileName fn( aDir, name );
-            wxString fullPath = fn.GetFullPath();
-
-            if( wxDirExists( fullPath ) )
-            {
-                if( location == BACKUP_LOCATION::PROJECT_DIR
-                    && ( name == wxS( ".history" ) || name.EndsWith( wxS( "-backups" ) ) ) )
-                {
-                    cont = d.GetNext( &name );
-                    continue;
-                }
-
-                walk( fullPath );
-            }
-            else if( location != BACKUP_LOCATION::PROJECT_DIR
-                     || fn.GetFullName().StartsWith( AUTOSAVE_PREFIX ) )
-            {
-                wxString src = sourceForAutosaveFile( fullPath, aProjectPath, autosaveRoot,
-                                                     location );
-
-                if( !src.IsEmpty() )
-                    results.emplace_back( fullPath, src );
-            }
-
-            cont = d.GetNext( &name );
-        }
-    };
-
-    walk( autosaveRoot );
-    return results;
+    return LOCAL_HISTORY::CollectAutosaveFilePairs( autosaveRoot, aProjectPath, location );
 }
 
 
@@ -588,6 +750,33 @@ LOCAL_HISTORY::FindStaleAutosaveFiles( const wxString& aProjectPath, const std::
     }
 
     return results;
+}
+
+
+std::vector<std::pair<wxString, wxString>>
+LOCAL_HISTORY::ResolveAutosavesForLoad( const wxString& aProjectPath, const std::vector<wxString>& aExtensions,
+                                        bool aReverting ) const
+{
+    if( !aReverting )
+        return FindStaleAutosaveFiles( aProjectPath, aExtensions );
+
+    std::vector<wxString> sources;
+
+    for( const auto& [autosavePath, srcPath] : findAutosaveFilePairs( aProjectPath ) )
+    {
+        wxString ext = wxFileName( srcPath ).GetExt();
+
+        auto matches = [&]( const wxString& aExt )
+        {
+            return ext.IsSameAs( aExt, false );
+        };
+
+        if( std::any_of( aExtensions.begin(), aExtensions.end(), matches ) )
+            sources.push_back( srcPath );
+    }
+
+    RemoveAutosaveFiles( aProjectPath, sources );
+    return {};
 }
 
 
@@ -642,8 +831,9 @@ void LOCAL_HISTORY::RemoveAutosaveFiles( const wxString& aProjectPath,
 }
 
 
-bool LOCAL_HISTORY::commitInBackground( const wxString& aProjectPath, const wxString& aTitle,
-                                        const std::vector<HISTORY_FILE_DATA>& aFileData, bool aIsManualSave )
+SNAPSHOT_COMMIT_RESULT LOCAL_HISTORY::commitInBackground( const wxString& aProjectPath, const wxString& aTitle,
+                                                          const std::vector<HISTORY_FILE_DATA>& aFileData,
+                                                          bool aIsManualSave )
 {
     wxLogTrace( traceAutoSave, wxS( "[history] background: writing %zu entries for '%s'" ),
                 aFileData.size(), aProjectPath );
@@ -653,46 +843,47 @@ bool LOCAL_HISTORY::commitInBackground( const wxString& aProjectPath, const wxSt
     if( !PATHS::EnsurePathExists( hist ) )
     {
         wxLogTrace( traceAutoSave, wxS( "[history] background: cannot create history root '%s'" ), hist );
-        return false;
+        return SNAPSHOT_COMMIT_RESULT::Error;
     }
+
+    struct STAGED_FILE
+    {
+        wxString    relativePath;
+        std::string content;
+        bool        removed = false;
+    };
+
+    std::vector<STAGED_FILE> staged;
 
     for( const HISTORY_FILE_DATA& entry : aFileData )
     {
-        wxString dst = joinHistoryDestination( hist, entry.relativePath );
-        wxFileName dstFn( dst );
-        wxString   parent = dstFn.GetPath();
+        STAGED_FILE file{ entry.relativePath, std::string(), entry.removed };
 
-        if( !parent.IsEmpty() && !PATHS::EnsurePathExists( parent ) )
+        if( file.removed )
         {
-            wxLogTrace( traceAutoSave, wxS( "[history] background: cannot create dir '%s'" ), parent );
+            staged.push_back( std::move( file ) );
             continue;
         }
 
         if( !entry.content.empty() )
         {
-            std::string buf = entry.content;
+            file.content = entry.content;
 
             if( entry.prettify )
-                KICAD_FORMAT::Prettify( buf, entry.formatMode );
-
-            wxFFile fp( dst, wxS( "wb" ) );
-
-            if( fp.IsOpened() )
-            {
-                fp.Write( buf.data(), buf.size() );
-                fp.Close();
-                wxLogTrace( traceAutoSave, wxS( "[history] background: wrote %zu bytes to '%s'" ), buf.size(), dst );
-            }
-            else
-            {
-                wxLogTrace( traceAutoSave, wxS( "[history] background: failed to open '%s' for writing" ), dst );
-            }
+                KICAD_FORMAT::Prettify( file.content, entry.formatMode );
         }
-        else if( !entry.sourcePath.IsEmpty() )
+        else if( entry.sourcePath.IsEmpty() )
         {
-            wxCopyFile( entry.sourcePath, dst, true );
-            wxLogTrace( traceAutoSave, wxS( "[history] background: copied '%s' -> '%s'" ), entry.sourcePath, dst );
+            continue;
         }
+        else if( !readFileContent( entry.sourcePath, file.content ) )
+        {
+            // Committing the rest would record a snapshot that silently lacks this file
+            wxLogTrace( traceAutoSave, wxS( "[history] background: cannot read '%s'" ), entry.sourcePath );
+            return SNAPSHOT_COMMIT_RESULT::Error;
+        }
+
+        staged.push_back( std::move( file ) );
     }
 
     // Acquire locks using hybrid locking strategy
@@ -701,27 +892,46 @@ bool LOCAL_HISTORY::commitInBackground( const wxString& aProjectPath, const wxSt
     if( !lock.IsLocked() )
     {
         wxLogTrace( traceAutoSave, wxS( "[history] background: failed to acquire lock: %s" ), lock.GetLockError() );
-        return false;
+        return SNAPSHOT_COMMIT_RESULT::Error;
     }
 
     git_repository* repo = lock.GetRepository();
     git_index* index = lock.GetIndex();
 
-    git_repository_set_workdir( repo, hist.mb_str().data(), false );
+    removeLegacyWorkingCopies( repo, hist );
 
-    // Stage all written files using their project-relative paths.  libgit2 needs forward
-    // slashes on every platform, so normalize before adding to the index.
-    for( const HISTORY_FILE_DATA& entry : aFileData )
+    // Stage from memory.  A copy on disk would sit beside .git and count against the size limit
+    for( const STAGED_FILE& file : staged )
     {
-        wxString rel = entry.relativePath;
+        wxString rel = file.relativePath;
         rel.Replace( wxS( "\\" ), wxS( "/" ) );
 
-        wxString abs = joinHistoryDestination( hist, entry.relativePath );
+        std::string     path = rel.utf8_string();
 
-        if( !wxFileExists( abs ) )
+        // The index keeps every file an earlier snapshot staged, so a deleted one must be dropped
+        if( file.removed )
+        {
+            if( git_index_remove_bypath( index, path.c_str() ) != 0 )
+            {
+                wxLogTrace( traceAutoSave, wxS( "[history] background: failed to unstage '%s'" ), rel );
+                git_index_read( index, true );
+                return SNAPSHOT_COMMIT_RESULT::Error;
+            }
+
             continue;
+        }
 
-        git_index_add_bypath( index, rel.ToStdString().c_str() );
+        git_index_entry indexEntry = {};
+        indexEntry.mode = GIT_FILEMODE_BLOB;
+        indexEntry.path = path.c_str();
+
+        if( git_index_add_from_buffer( index, &indexEntry, file.content.data(), file.content.size() ) != 0 )
+        {
+            // Leave the index as HEAD had it rather than commit the old content under a new snapshot
+            wxLogTrace( traceAutoSave, wxS( "[history] background: failed to stage '%s'" ), rel );
+            git_index_read( index, true );
+            return SNAPSHOT_COMMIT_RESULT::Error;
+        }
     }
 
     // Compare index to HEAD; if no diff -> abort to avoid empty commit.
@@ -745,7 +955,7 @@ bool LOCAL_HISTORY::commitInBackground( const wxString& aProjectPath, const wxSt
             git_commit_free( head_commit );
 
         wxLogTrace( traceAutoSave, wxS("[history] background: failed to write index tree" ) );
-        return false;
+        return SNAPSHOT_COMMIT_RESULT::Error;
     }
 
     git_tree_lookup( &rawIndexTree, repo, &index_tree_oid );
@@ -771,33 +981,18 @@ bool LOCAL_HISTORY::commitInBackground( const wxString& aProjectPath, const wxSt
         // project doesn't leave an untagged HEAD that triggers a no-op restore prompt.
         bool stagedMatchesDisk = true;
 
-        for( const HISTORY_FILE_DATA& entry : aFileData )
+        for( const STAGED_FILE& file : staged )
         {
-            wxString diskPath = aProjectPath + wxFileName::GetPathSeparator() + entry.relativePath;
-            wxString histPath = joinHistoryDestination( hist, entry.relativePath );
+            wxFileName  diskPath( file.relativePath );
+            std::string diskContent;
 
-            if( !wxFileExists( diskPath ) || !wxFileExists( histPath ) )
-            {
-                stagedMatchesDisk = false;
-                break;
-            }
+            diskPath.MakeAbsolute( aProjectPath );
 
-            wxFFile diskFile( diskPath, wxT( "rb" ) );
-            wxFFile histFile( histPath, wxT( "rb" ) );
+            const bool matchesDisk = file.removed ? !diskPath.FileExists()
+                                                  : readFileContent( diskPath.GetFullPath(), diskContent )
+                                                            && diskContent == file.content;
 
-            if( !diskFile.IsOpened() || !histFile.IsOpened() || diskFile.Length() != histFile.Length() )
-            {
-                stagedMatchesDisk = false;
-                break;
-            }
-
-            size_t      len = static_cast<size_t>( diskFile.Length() );
-            std::string diskBuf( len, '\0' );
-            std::string histBuf( len, '\0' );
-
-            if( diskFile.Read( diskBuf.data(), len ) != len
-                    || histFile.Read( histBuf.data(), len ) != len
-                    || diskBuf != histBuf )
+            if( !matchesDisk )
             {
                 stagedMatchesDisk = false;
                 break;
@@ -854,7 +1049,7 @@ bool LOCAL_HISTORY::commitInBackground( const wxString& aProjectPath, const wxSt
             }
         }
 
-        return false; // Nothing new; skip commit.
+        return SNAPSHOT_COMMIT_RESULT::NoChanges;
     }
 
     git_signature* rawSig = nullptr;
@@ -893,7 +1088,7 @@ bool LOCAL_HISTORY::commitInBackground( const wxString& aProjectPath, const wxSt
         git_commit_free( parent );
 
     git_index_write( index );
-    return rc == 0;
+    return rc == 0 ? SNAPSHOT_COMMIT_RESULT::Committed : SNAPSHOT_COMMIT_RESULT::Error;
 }
 
 
@@ -920,13 +1115,15 @@ bool LOCAL_HISTORY::Init( const wxString& aProjectPath )
     if( !isProjectDirectory( aProjectPath ) )
         return false;
 
-    if( !Pgm().GetCommonSettings()->m_Backup.enabled || !formatUsesIncrementalHistory() )
+    if( !localHistoryEnabled() )
         return true;
 
     wxString hist = historyPath( aProjectPath );
 
     if( !wxDirExists( hist ) )
     {
+        wxLogNull suppressSysErrorPopups;
+
         // EnsurePathExists creates intermediate directories as needed, which is required
         // for USER_DIR mode where the parent (e.g., ~/.config/kicad/<ver>/local_history/)
         // may not yet exist.  In PROJECT_DIR mode it falls back to a single mkdir.
@@ -985,12 +1182,6 @@ bool LOCAL_HISTORY::Init( const wxString& aProjectPath )
 
 
 // Helper function to commit files using an already-acquired lock
-enum class SNAPSHOT_COMMIT_RESULT
-{
-    Error,
-    NoChanges,
-    Committed
-};
 
 
 static SNAPSHOT_COMMIT_RESULT commitSnapshotWithLock( git_repository* repo, git_index* index,
@@ -1156,8 +1347,7 @@ static bool commitSnapshotForProject( const wxString& aProjectPath, const std::v
 
 bool LOCAL_HISTORY::CommitSnapshot( const std::vector<wxString>& aFiles, const wxString& aTitle )
 {
-    if( aFiles.empty() || !Pgm().GetCommonSettings()->m_Backup.enabled
-        || !formatUsesIncrementalHistory() )
+    if( aFiles.empty() || !localHistoryEnabled() )
     {
         return true;
     }
@@ -1195,49 +1385,57 @@ static void collectProjectFiles( const wxString& aProjectPath, std::vector<wxStr
     if( !dir.IsOpened() )
         return;
 
+    // Same loop hazard as the autosave scan: a project directory holding a root-escape
+    // symlink would otherwise recurse across the whole filesystem.
+    DIR_LOOP_GUARD guard( aProjectPath );
+
+    if( !guard.IsRooted() )
+        return;
+
     // Collect recursively. Flag top-level to avoid hitting the same logic for nested projects
     std::function<void( const wxString&, bool )> collect =
             [&]( const wxString& path, bool topLevel )
-    {
-        if( !topLevel && isProjectDirectory( path ) )
-        {
-            wxLogTrace( traceAutoSave,
-                        wxS( "[history] collectProjectFiles: Skipping nested project at %s" ),
-                        path );
-            return;
-        }
-
-        wxString name;
-        wxDir    d( path );
-
-        if( !d.IsOpened() )
-            return;
-
-        bool cont = d.GetFirst( &name );
-
-        while( cont )
-        {
-            if( topLevel && isRestoreProtectedEntry( name ) )
             {
-                cont = d.GetNext( &name );
-                continue;
-            }
+                if( !topLevel && isProjectDirectory( path ) )
+                {
+                    wxLogTrace( traceAutoSave,
+                                wxS( "[history] collectProjectFiles: Skipping nested project at %s" ),
+                                path );
+                    return;
+                }
 
-            wxFileName fn( path, name );
-            wxString   fullPath = fn.GetFullPath();
+                wxString name;
+                wxDir    d( path );
 
-            if( wxFileName::DirExists( fullPath ) )
-            {
-                collect( fullPath, false );
-            }
-            else if( fn.FileExists() && fn.GetFullName() != wxS( "fp-info-cache" ) && isKiCadProjectFile( fn ) )
-            {
-                aFiles.push_back( fn.GetFullPath() );
-            }
+                if( !d.IsOpened() )
+                    return;
 
-            cont = d.GetNext( &name );
-        }
-    };
+                bool cont = d.GetFirst( &name );
+
+                while( cont )
+                {
+                    if( topLevel && isRestoreProtectedEntry( name ) )
+                    {
+                        cont = d.GetNext( &name );
+                        continue;
+                    }
+
+                    wxFileName fn( path, name );
+                    wxString   fullPath = fn.GetFullPath();
+
+                    if( wxFileName::DirExists( fullPath ) )
+                    {
+                        if( guard.ShouldDescend( fullPath ) )
+                            collect( fullPath, false );
+                    }
+                    else if( fn.FileExists() && fn.GetFullName() != wxS( "fp-info-cache" ) && isKiCadProjectFile( fn ) )
+                    {
+                        aFiles.push_back( fn.GetFullPath() );
+                    }
+
+                    cont = d.GetNext( &name );
+                }
+            };
 
     collect( aProjectPath, true );
 }
@@ -1245,14 +1443,8 @@ static void collectProjectFiles( const wxString& aProjectPath, std::vector<wxStr
 
 bool LOCAL_HISTORY::CommitFullProjectSnapshot( const wxString& aProjectPath, const wxString& aTitle )
 {
-    if( !isProjectDirectory( aProjectPath ) || !Pgm().GetCommonSettings()->m_Backup.enabled )
+    if( !isProjectDirectory( aProjectPath ) || !localHistoryEnabled() )
         return false;
-
-    if( !formatUsesIncrementalHistory() )
-    {
-        wxLogTrace( traceAutoSave, wxS("[history] Backup format is ZIP; skipping full snapshot" ) );
-        return true;
-    }
 
     std::vector<wxString> files;
     collectProjectFiles( aProjectPath, files );
@@ -1269,24 +1461,11 @@ bool LOCAL_HISTORY::HistoryExists( const wxString& aProjectPath )
     return wxDirExists( historyPath( aProjectPath ) );
 }
 
-bool LOCAL_HISTORY::TagSave( const wxString& aProjectPath, const wxString& aFileType )
+// Add a Save_<type>_N tag and move Last_Save_<type> to the current HEAD using an already-open
+// repo. Shared by TagSave and the restore path, the latter holds the history lock itself and so
+// cannot go through TagSave (which would try to re-acquire it).
+static bool tagSaveAtHead( git_repository* repo, const wxString& aFileType )
 {
-    if( !Pgm().GetCommonSettings()->m_Backup.enabled || !formatUsesIncrementalHistory() )
-        return true;
-
-    if( !isProjectDirectory( aProjectPath ) )
-        return false;
-
-    HISTORY_LOCK_MANAGER lock( aProjectPath );
-
-    if( !lock.IsLocked() )
-    {
-        wxLogTrace( traceAutoSave, wxS( "[history] TagSave: Failed to acquire lock for %s" ), aProjectPath );
-        return false;
-    }
-
-    git_repository* repo = lock.GetRepository();
-
     if( !repo )
         return false;
 
@@ -1323,6 +1502,26 @@ bool LOCAL_HISTORY::TagSave( const wxString& aProjectPath, const wxString& aFile
     git_object_free( head_obj2 );
 
     return true;
+}
+
+
+bool LOCAL_HISTORY::TagSave( const wxString& aProjectPath, const wxString& aFileType )
+{
+    if( !localHistoryEnabled() )
+        return true;
+
+    if( !isProjectDirectory( aProjectPath ) )
+        return false;
+
+    HISTORY_LOCK_MANAGER lock( aProjectPath );
+
+    if( !lock.IsLocked() )
+    {
+        wxLogTrace( traceAutoSave, wxS( "[history] TagSave: Failed to acquire lock for %s" ), aProjectPath );
+        return false;
+    }
+
+    return tagSaveAtHead( lock.GetRepository(), aFileType );
 }
 
 bool LOCAL_HISTORY::HeadNewerThanLastSave( const wxString& aProjectPath )
@@ -1383,7 +1582,7 @@ bool LOCAL_HISTORY::HeadNewerThanLastSave( const wxString& aProjectPath )
 bool LOCAL_HISTORY::CommitDuplicateOfLastSave( const wxString& aProjectPath, const wxString& aFileType,
                                                const wxString& aMessage )
 {
-    if( !Pgm().GetCommonSettings()->m_Backup.enabled || !formatUsesIncrementalHistory() )
+    if( !localHistoryEnabled() )
         return true;
 
     if( !isProjectDirectory( aProjectPath ) )
@@ -1480,177 +1679,243 @@ static size_t dirSizeRecursive( const wxString& path )
     return total;
 }
 
-// Copy tree and all blob objects directly between ODBs
-static bool copyTreeObjects( git_repository* aSrcRepo, git_odb* aSrcOdb, git_odb* aDstOdb, const git_oid* aTreeOid,
-                             std::set<git_oid, bool ( * )( const git_oid&, const git_oid& )>& aCopied )
+static std::vector<wxString> listPackFiles( const wxString& aPackDir )
 {
-    if( aCopied.count( *aTreeOid ) )
-        return true;
+    std::vector<wxString> packs;
+    wxDir                 packDir( aPackDir );
 
-    git_odb_object* obj = nullptr;
+    if( !packDir.IsOpened() )
+        return packs;
 
-    if( git_odb_read( &obj, aSrcOdb, aTreeOid ) != 0 )
-        return false;
+    wxString name;
+    bool     cont = packDir.GetFirst( &name, wxEmptyString, wxDIR_FILES );
 
-    git_oid written;
-    int     err = git_odb_write( &written, aDstOdb, git_odb_object_data( obj ), git_odb_object_size( obj ),
-                                 git_odb_object_type( obj ) );
-    git_odb_object_free( obj );
-
-    if( err != 0 )
-        return false;
-
-    aCopied.insert( *aTreeOid );
-
-    git_tree* tree = nullptr;
-
-    if( git_tree_lookup( &tree, aSrcRepo, aTreeOid ) != 0 )
-        return false;
-
-    size_t cnt = git_tree_entrycount( tree );
-
-    for( size_t i = 0; i < cnt; ++i )
+    while( cont )
     {
-        const git_tree_entry* entry = git_tree_entry_byindex( tree, i );
-        const git_oid*        entryId = git_tree_entry_id( entry );
+        if( name.EndsWith( wxS( ".pack" ) ) || name.EndsWith( wxS( ".idx" ) ) )
+            packs.push_back( aPackDir + wxFileName::GetPathSeparator() + name );
 
-        if( aCopied.count( *entryId ) )
-            continue;
-
-        if( git_tree_entry_type( entry ) == GIT_OBJECT_TREE )
-        {
-            if( !copyTreeObjects( aSrcRepo, aSrcOdb, aDstOdb, entryId, aCopied ) )
-            {
-                git_tree_free( tree );
-                return false;
-            }
-        }
-        else if( git_tree_entry_type( entry ) == GIT_OBJECT_BLOB )
-        {
-            git_odb_object* blobObj = nullptr;
-
-            if( git_odb_read( &blobObj, aSrcOdb, entryId ) == 0 )
-            {
-                git_oid blobWritten;
-
-                if( git_odb_write( &blobWritten, aDstOdb, git_odb_object_data( blobObj ),
-                                   git_odb_object_size( blobObj ), git_odb_object_type( blobObj ) )
-                    != 0 )
-                {
-                    git_odb_object_free( blobObj );
-                    git_tree_free( tree );
-                    return false;
-                }
-
-                git_odb_object_free( blobObj );
-                aCopied.insert( *entryId );
-            }
-        }
+        cont = packDir.GetNext( &name );
     }
 
-    git_tree_free( tree );
-    return true;
+    std::sort( packs.begin(), packs.end() );
+    return packs;
 }
 
 
-// Compact loose objects into a packfile and remove the originals.
-// Equivalent to git gc
-static bool compactRepository( git_repository* aRepo, PROGRESS_REPORTER* aReporter = nullptr )
+static bool writePack( git_packbuilder* aPb, const wxString& aPackDir, PROGRESS_REPORTER* aReporter,
+                       const std::atomic<bool>* aCancel = nullptr )
+{
+    struct PROGRESS_STATE
+    {
+        PROGRESS_REPORTER*       reporter;
+        const std::atomic<bool>* cancel;
+    } state{ aReporter, aCancel };
+
+    // Leave libgit2 single threaded.  Its threads split the one long delta chain a KiCad history
+    // holds per file, so each split starts from a full copy and the pack grows several times over
+    if( aReporter || aCancel )
+    {
+        git_packbuilder_set_callbacks(
+                aPb,
+                []( int aStage, uint32_t aCurrent, uint32_t aTotal, void* aPayload )
+                {
+                    auto* progress = static_cast<PROGRESS_STATE*>( aPayload );
+
+                    if( progress->reporter )
+                    {
+                        if( aTotal > 0 )
+                            progress->reporter->SetCurrentProgress( (double) aCurrent / aTotal );
+
+                        progress->reporter->KeepRefreshing();
+                    }
+
+                    return progress->cancel && progress->cancel->load() ? -1 : 0;
+                },
+                &state );
+    }
+
+    std::string packDir = aPackDir.utf8_string();
+
+    return git_packbuilder_write( aPb, aPackDir.IsEmpty() ? nullptr : packDir.c_str(), 0, nullptr, nullptr ) == 0;
+}
+
+
+// Loose objects outside the new pack are only deleted once this much older than the walk.  Writing
+// an object that already exists refreshes its mtime, so anything a commit still needs is newer
+static const time_t UNREACHABLE_LOOSE_EXPIRY_SECONDS = 24 * 60 * 60;
+
+
+// Delete the loose objects the pack at aPackIndex holds, plus expired unreachable ones.  Checking
+// membership instead of clearing every loose dir keeps objects a concurrent commit wrote after the walk
+static void pruneLooseObjects( const wxString& aObjectsPath, const wxString& aPackIndex, time_t aWalkStart )
+{
+    git_odb*         packOdb = nullptr;
+    git_odb_backend* backend = nullptr;
+
+    if( git_odb_new( &packOdb ) != 0 )
+        return;
+
+    if( git_odb_backend_one_pack( &backend, aPackIndex.utf8_string().c_str() ) != 0 )
+    {
+        git_odb_free( packOdb );
+        return;
+    }
+
+    if( git_odb_add_backend( packOdb, backend, 1 ) != 0 )
+    {
+        backend->free( backend );
+        git_odb_free( packOdb );
+        return;
+    }
+
+    wxLogNull suppressRmdirErrors;
+    wxDir     objDir( aObjectsPath );
+    wxString  fanout;
+    bool      contDir = objDir.IsOpened() && objDir.GetFirst( &fanout, wxEmptyString, wxDIR_DIRS );
+
+    while( contDir )
+    {
+        wxString fanoutPath = aObjectsPath + wxFileName::GetPathSeparator() + fanout;
+        wxDir    looseDir( fanoutPath );
+        wxString rest;
+        bool     contFile = fanout.length() == 2 && looseDir.IsOpened()
+                            && looseDir.GetFirst( &rest, wxEmptyString, wxDIR_FILES );
+
+        while( contFile )
+        {
+            git_oid  oid;
+            wxString loosePath = fanoutPath + wxFileName::GetPathSeparator() + rest;
+
+            if( git_oid_fromstr( &oid, ( fanout + rest ).utf8_string().c_str() ) == 0
+                && ( git_odb_exists( packOdb, &oid )
+                     || wxFileModificationTime( loosePath ) < aWalkStart - UNREACHABLE_LOOSE_EXPIRY_SECONDS ) )
+            {
+                wxRemoveFile( loosePath );
+            }
+
+            contFile = looseDir.GetNext( &rest );
+        }
+
+        if( fanout.length() == 2 && !wxDir( fanoutPath ).HasFiles() )
+            wxRmdir( fanoutPath );
+
+        contDir = objDir.GetNext( &fanout );
+    }
+
+    git_odb_free( packOdb );
+}
+
+
+// Pack every object reachable from the refs into aPackDir, or the repository's own pack dir when
+// empty.  Returns the new pack's file stem, or an empty string on failure
+static wxString buildPack( git_repository* aRepo, const wxString& aPackDir, PROGRESS_REPORTER* aReporter,
+                           const std::atomic<bool>* aCancel )
 {
     git_packbuilder* pb = nullptr;
+    git_revwalk*     walk = nullptr;
 
     if( git_packbuilder_new( &pb, aRepo ) != 0 )
-        return false;
-
-    git_revwalk* walk = nullptr;
+        return wxEmptyString;
 
     if( git_revwalk_new( &walk, aRepo ) != 0 )
     {
         git_packbuilder_free( pb );
-        return false;
+        return wxEmptyString;
     }
 
-    git_revwalk_push_head( walk );
+    // Walk every ref so pruning cannot drop objects only a Save_/Last_Save_ tag still holds
+    bool    ok = git_revwalk_push_glob( walk, "refs/*" ) == 0 && git_revwalk_push_head( walk ) == 0;
+    int     rc = 0;
     git_oid oid;
 
-    while( git_revwalk_next( &oid, walk ) == 0 )
-    {
-        if( git_packbuilder_insert_commit( pb, &oid ) != 0 )
-        {
-            git_revwalk_free( walk );
-            git_packbuilder_free( pb );
-            return false;
-        }
-    }
+    while( ok && ( rc = git_revwalk_next( &oid, walk ) ) == 0 )
+        ok = git_packbuilder_insert_commit( pb, &oid ) == 0;
 
     git_revwalk_free( walk );
 
-    if( aReporter )
+    // A walk cut short by an error would write a partial pack that then supersedes complete ones
+    wxString stem;
+
+    if( ok && rc == GIT_ITEROVER && writePack( pb, aPackDir, aReporter, aCancel ) )
     {
-        git_packbuilder_set_callbacks(
-                pb,
-                []( int aStage, uint32_t aCurrent, uint32_t aTotal, void* aPayload )
-                {
-                    auto* reporter = static_cast<PROGRESS_REPORTER*>( aPayload );
+#if ( LIBGIT2_VER_MAJOR > 1 ) || ( LIBGIT2_VER_MAJOR == 1 && LIBGIT2_VER_MINOR >= 4 )
+        const char* newPackName = git_packbuilder_name( pb );
+#else
+        char hex[GIT_OID_HEXSZ + 1];
+        hex[GIT_OID_HEXSZ] = '\0';
+        git_oid_fmt( hex, git_packbuilder_hash( pb ) );
 
-                    if( aTotal > 0 )
-                        reporter->SetCurrentProgress( (double) aCurrent / aTotal );
+        const char* newPackName = strlen( hex ) > 0 ? hex : nullptr;
+#endif
 
-                    reporter->KeepRefreshing();
-                    return 0;
-                },
-                aReporter );
-    }
-
-    if( git_packbuilder_write( pb, nullptr, 0, nullptr, nullptr ) != 0 )
-    {
-        git_packbuilder_free( pb );
-        return false;
+        if( newPackName )
+            stem = wxS( "pack-" ) + wxString::FromUTF8( newPackName );
     }
 
     git_packbuilder_free( pb );
+    return stem;
+}
 
-    wxString objPath = wxString::FromUTF8( git_repository_path( aRepo ) ) + wxS( "objects" );
-    wxDir    objDir( objPath );
 
-    if( objDir.IsOpened() )
+// Pack names are content addressed, so an unchanged repo rewrites the same file; exclude it
+static std::vector<wxString> supersededBy( const std::vector<wxString>& aPriorPacks, const wxString& aNewStem )
+{
+    std::vector<wxString> superseded;
+
+    for( const wxString& pack : aPriorPacks )
     {
-        wxArrayString toRemove;
-        wxString      name;
-        bool          cont = objDir.GetFirst( &name, wxEmptyString, wxDIR_DIRS );
-
-        while( cont )
-        {
-            if( name.length() == 2 )
-                toRemove.Add( objPath + wxFileName::GetPathSeparator() + name );
-
-            cont = objDir.GetNext( &name );
-        }
-
-        for( const wxString& dir : toRemove )
-            wxFileName::Rmdir( dir, wxPATH_RMDIR_RECURSIVE );
+        if( wxFileName( pack ).GetName() != aNewStem )
+            superseded.push_back( pack );
     }
 
+    return superseded;
+}
+
+
+// Pack loose objects and prune them, like git gc, under the caller's history lock.  Superseded packs
+// are returned for the caller to delete once it drops the repo, since libgit2 keeps them open
+static bool compactRepository( git_repository* aRepo, PROGRESS_REPORTER* aReporter,
+                               std::vector<wxString>* aSupersededPacks )
+{
+    wxString sep = wxFileName::GetPathSeparator();
+    wxString objPath = wxString::FromUTF8( git_repository_path( aRepo ) ) + wxS( "objects" );
+    wxString packDir = objPath + sep + wxS( "pack" );
+
+    std::vector<wxString> priorPacks = listPackFiles( packDir );
+    time_t                walkStart = wxDateTime::Now().GetTicks();
+    wxString              stem = buildPack( aRepo, wxEmptyString, aReporter, nullptr );
+
+    if( stem.IsEmpty() )
+        return false;
+
+    *aSupersededPacks = supersededBy( priorPacks, stem );
+    pruneLooseObjects( objPath, packDir + sep + stem + wxS( ".idx" ), walkStart );
     return true;
 }
 
 
 bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxBytes, PROGRESS_REPORTER* aReporter )
 {
+    return enforceSizeLimit( aProjectPath, historyPath( aProjectPath ), aMaxBytes, aReporter );
+}
+
+
+bool LOCAL_HISTORY::enforceSizeLimit( const wxString& aProjectPath, const wxString& aHistoryPath, size_t aMaxBytes,
+                                      PROGRESS_REPORTER* aReporter )
+{
     if( aMaxBytes == 0 )
         return false;
 
-    wxString hist = historyPath( aProjectPath );
-
-    if( !wxDirExists( hist ) )
+    if( !wxDirExists( aHistoryPath ) )
         return false;
 
-    size_t current = dirSizeRecursive( hist );
+    size_t current = dirSizeRecursive( aHistoryPath );
 
     if( current <= aMaxBytes )
         return true; // within limit
 
-    HISTORY_LOCK_MANAGER lock( aProjectPath );
+    HISTORY_LOCK_MANAGER lock( aProjectPath, aHistoryPath );
 
     if( !lock.IsLocked() )
     {
@@ -1663,16 +1928,40 @@ bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxB
     if( !repo )
         return false;
 
+    removeLegacyWorkingCopies( repo, aHistoryPath );
+    current = dirSizeRecursive( aHistoryPath );
+
+    if( current <= aMaxBytes )
+        return true;
+
     if( aReporter )
         aReporter->Report( _( "Compacting local history..." ) );
 
     // Pack loose objects first. Can bring size within limit without a full rebuild.
-    compactRepository( repo, aReporter );
+    std::vector<wxString> supersededPacks;
+    compactRepository( repo, aReporter, &supersededPacks );
 
-    current = dirSizeRecursive( hist );
+    // libgit2 holds the packs open, so release the repository before deleting them
+    lock.ReleaseRepository();
 
-    if( current <= aMaxBytes )
+    for( const wxString& pack : supersededPacks )
+    {
+        if( !wxRemoveFile( pack ) )
+            wxLogTrace( traceAutoSave, wxS( "[history] could not remove %s" ), pack );
+    }
+
+    current = dirSizeRecursive( aHistoryPath );
+
+    // Settle below the limit so the following sessions do not each pay for another full repack
+    const size_t target = aMaxBytes / 4 * 3;
+
+    if( current <= target )
         return true; // within limit after compaction
+
+    repo = lock.ReopenRepository();
+
+    if( !repo )
+        return false;
 
     // Collect commits newest-first using revwalk
     git_revwalk* walk = nullptr;
@@ -1697,50 +1986,57 @@ bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxB
                 return memcmp( &a, &b, sizeof( git_oid ) ) < 0;
             } );
 
+    // The plain file copies beside .git are rewritten by every save, so they cannot be trimmed away
+    wxString gitDir = wxString::FromUTF8( git_repository_path( repo ) );
+    size_t   gitBytes = dirSizeRecursive( gitDir );
+    size_t   copyBytes = current > gitBytes ? current - gitBytes : 0;
+    size_t   budget = target > copyBytes ? target - copyBytes : 0;
+
     size_t keptBytes = 0;
     std::vector<git_oid> keep;
 
     git_odb* odb = nullptr;
     git_repository_odb( &odb, repo );
 
-    std::function<size_t( git_tree* )> accountTree = [&]( git_tree* tree )
-    {
-        size_t added = 0;
-        size_t cnt = git_tree_entrycount( tree );
-
-        for( size_t i = 0; i < cnt; ++i )
-        {
-            const git_tree_entry* entry = git_tree_entry_byindex( tree, i );
-
-            if( git_tree_entry_type( entry ) == GIT_OBJECT_BLOB )
+    std::function<size_t( git_tree* )> accountTree =
+            [&]( git_tree* tree )
             {
-                const git_oid* bid = git_tree_entry_id( entry );
+                size_t added = 0;
+                size_t cnt = git_tree_entrycount( tree );
 
-                if( seenBlobs.find( *bid ) == seenBlobs.end() )
+                for( size_t i = 0; i < cnt; ++i )
                 {
-                    size_t         len = 0;
-                    git_object_t   type = GIT_OBJECT_ANY;
+                    const git_tree_entry* entry = git_tree_entry_byindex( tree, i );
 
-                    if( odb && git_odb_read_header( &len, &type, odb, bid ) == 0 )
-                        added += len;
+                    if( git_tree_entry_type( entry ) == GIT_OBJECT_BLOB )
+                    {
+                        const git_oid* bid = git_tree_entry_id( entry );
 
-                    seenBlobs.insert( *bid );
+                        if( seenBlobs.find( *bid ) == seenBlobs.end() )
+                        {
+                            size_t         len = 0;
+                            git_object_t   type = GIT_OBJECT_ANY;
+
+                            if( odb && git_odb_read_header( &len, &type, odb, bid ) == 0 )
+                                added += len;
+
+                            seenBlobs.insert( *bid );
+                        }
+                    }
+                    else if( git_tree_entry_type( entry ) == GIT_OBJECT_TREE )
+                    {
+                        git_tree* sub = nullptr;
+
+                        if( git_tree_lookup( &sub, repo, git_tree_entry_id( entry ) ) == 0 )
+                        {
+                            added += accountTree( sub );
+                            git_tree_free( sub );
+                        }
+                    }
                 }
-            }
-            else if( git_tree_entry_type( entry ) == GIT_OBJECT_TREE )
-            {
-                git_tree* sub = nullptr;
 
-                if( git_tree_lookup( &sub, repo, git_tree_entry_id( entry ) ) == 0 )
-                {
-                    added += accountTree( sub );
-                    git_tree_free( sub );
-                }
-            }
-        }
-
-        return added;
-    };
+                return added;
+            };
 
     for( const git_oid& cOid : commits )
     {
@@ -1755,7 +2051,7 @@ bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxB
         git_tree_free( tree );
         git_commit_free( c );
 
-        if( keep.empty() || keptBytes + add <= aMaxBytes )
+        if( keep.empty() || keptBytes + add <= budget )
         {
             keep.push_back( cOid );
             keptBytes += add;
@@ -1766,6 +2062,9 @@ bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxB
 
     if( keep.empty() )
         keep.push_back( commits.front() );
+
+    if( odb )
+        git_odb_free( odb );
 
     // Collect tags we want to preserve (Save_*/Last_Save_*). We'll recreate them if their
     // target commit is retained. Also ensure tagged commits are ALWAYS kept.
@@ -1823,7 +2122,7 @@ bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxB
     }
 
     // Rebuild trimmed repo in temp dir
-    wxFileName trimFn( hist + wxS("_trim"), wxEmptyString );
+    wxFileName trimFn( aHistoryPath + wxS("_trim"), wxEmptyString );
     wxString trimPath = trimFn.GetPath();
 
     if( wxDirExists( trimPath ) )
@@ -1833,31 +2132,26 @@ bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxB
     git_repository* newRepo = nullptr;
 
     if( git_repository_init( &newRepo, trimPath.mb_str().data(), 0 ) != 0 )
-    {
-        git_odb_free( odb );
         return false;
-    }
 
-    git_odb* dstOdb = nullptr;
+    wxString newPackDir = wxString::FromUTF8( git_repository_path( newRepo ) ) + wxS( "objects" )
+                          + wxFileName::GetPathSeparator() + wxS( "pack" );
+    git_repository_free( newRepo );
+    newRepo = nullptr;
 
-    if( git_repository_odb( &dstOdb, newRepo ) != 0 )
-    {
-        git_repository_free( newRepo );
-        git_odb_free( odb );
+    // The rewritten commits go into the current repo, where their trees and blobs already live, so the
+    // trimmed history can be packed straight into the new repo without copying objects one by one
+    git_packbuilder* pb = nullptr;
+
+    if( git_packbuilder_new( &pb, repo ) != 0 )
         return false;
-    }
-
-    std::set<git_oid, bool ( * )( const git_oid&, const git_oid& )> copiedObjects(
-            []( const git_oid& a, const git_oid& b )
-            {
-                return memcmp( &a, &b, sizeof( git_oid ) ) < 0;
-            } );
 
     // Replay kept commits chronologically (oldest first) to preserve order.
     std::reverse( keep.begin(), keep.end() );
     git_commit* parent = nullptr;
     struct MAP_ENTRY { git_oid orig; git_oid neu; };
     std::vector<MAP_ENTRY> commitMap;
+    bool rewriteOk = true;
 
     if( aReporter )
     {
@@ -1865,10 +2159,13 @@ bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxB
         aReporter->SetCurrentProgress( 0 );
     }
 
-    for( size_t idx = 0; idx < keep.size(); ++idx )
+    for( size_t idx = 0; idx < keep.size() && rewriteOk; ++idx )
     {
         if( aReporter )
+        {
             aReporter->SetCurrentProgress( (double) idx / keep.size() );
+            aReporter->KeepRefreshing();
+        }
 
         const git_oid& co = keep[idx];
         git_commit* orig = nullptr;
@@ -1877,14 +2174,12 @@ bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxB
             continue;
 
         git_tree* tree = nullptr;
-        git_commit_tree( &tree, orig );
 
-        copyTreeObjects( repo, odb, dstOdb, git_tree_id( tree ), copiedObjects );
-
-        git_tree* newTree = nullptr;
-        git_tree_lookup( &newTree, newRepo, git_tree_id( tree ) );
-
-        git_tree_free( tree );
+        if( git_commit_tree( &tree, orig ) != 0 )
+        {
+            git_commit_free( orig );
+            continue;
+        }
 
         // Recreate original author/committer signatures preserving timestamp.
         const git_signature* origAuthor = git_commit_author( orig );
@@ -1907,24 +2202,99 @@ bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxB
         }
 
         git_oid newCommitOid;
-        git_commit_create( &newCommitOid, newRepo, "HEAD", sigAuthor, sigCommitter, nullptr, git_commit_message( orig ),
-                           newTree, parentCount, parentCount ? parents : nullptr );
 
-        if( parent )
-            git_commit_free( parent );
+        if( git_commit_create( &newCommitOid, repo, nullptr, sigAuthor, sigCommitter, nullptr,
+                               git_commit_message( orig ), tree, parentCount, parentCount ? parents : nullptr )
+                    != 0 )
+        {
+            rewriteOk = false;
+        }
+        else
+        {
+            if( parent )
+                git_commit_free( parent );
 
-        git_commit_lookup( &parent, newRepo, &newCommitOid );
-
-        commitMap.emplace_back( co, newCommitOid );
+            parent = nullptr;
+            git_commit_lookup( &parent, repo, &newCommitOid );
+            commitMap.emplace_back( co, newCommitOid );
+        }
 
         git_signature_free( sigAuthor );
         git_signature_free( sigCommitter );
-        git_tree_free( newTree );
+        git_tree_free( tree );
         git_commit_free( orig );
     }
 
     if( parent )
         git_commit_free( parent );
+
+    // libgit2 breaks delta ties and lays out the pack by insertion order, which it expects newest first
+    for( auto it = commitMap.rbegin(); it != commitMap.rend() && rewriteOk; ++it )
+    {
+        if( git_packbuilder_insert_commit( pb, &it->neu ) != 0 )
+            rewriteOk = false;
+    }
+
+    if( !rewriteOk || commitMap.empty() )
+    {
+        git_packbuilder_free( pb );
+        return false;
+    }
+
+    if( aReporter )
+        aReporter->AdvancePhase( _( "Compacting trimmed history..." ) );
+
+    bool packed = writePack( pb, newPackDir, aReporter );
+    git_packbuilder_free( pb );
+
+    if( !packed || git_repository_open( &newRepo, trimPath.mb_str().data() ) != 0 )
+        return false;
+
+    const git_oid& newHeadOid = commitMap.back().neu;
+    git_reference* headRef = nullptr;
+    bool           headOk = false;
+
+    if( git_reference_lookup( &headRef, newRepo, "HEAD" ) == 0 )
+    {
+        const char*    branch = git_reference_symbolic_target( headRef );
+        git_reference* branchRef = nullptr;
+
+        if( branch && git_reference_create( &branchRef, newRepo, branch, &newHeadOid, 1, nullptr ) == 0 )
+        {
+            headOk = true;
+            git_reference_free( branchRef );
+        }
+
+        git_reference_free( headRef );
+    }
+
+    if( !headOk )
+    {
+        git_repository_free( newRepo );
+        return false;
+    }
+
+    git_commit* newHead = nullptr;
+
+    if( git_commit_lookup( &newHead, newRepo, &newHeadOid ) == 0 )
+    {
+        git_tree*  newHeadTree = nullptr;
+        git_index* newIndex = nullptr;
+
+        if( git_commit_tree( &newHeadTree, newHead ) == 0 && git_repository_index( &newIndex, newRepo ) == 0 )
+        {
+            git_index_read_tree( newIndex, newHeadTree );
+            git_index_write( newIndex );
+        }
+
+        if( newIndex )
+            git_index_free( newIndex );
+
+        if( newHeadTree )
+            git_tree_free( newHeadTree );
+
+        git_commit_free( newHead );
+    }
 
     // Recreate preserved tags pointing to new commit OIDs where possible.
     for( const auto& tt : tagTargets )
@@ -1953,27 +2323,233 @@ bool LOCAL_HISTORY::EnforceSizeLimit( const wxString& aProjectPath, size_t aMaxB
         }
     }
 
-    if( aReporter )
-        aReporter->AdvancePhase( _( "Compacting trimmed history..." ) );
-
-    compactRepository( newRepo, aReporter );
-
-    // Free ODBs and close repos before swapping directories to avoid file locking issues.
-    // Note: The lock manager will automatically free the original repo when it goes out of scope,
-    // but we need to manually free the ODBs and new trimmed repo we created.
-    git_odb_free( dstOdb );
-    git_odb_free( odb );
+    // Close repos before swapping directories to avoid file locking issues
     git_repository_free( newRepo );
+
+    // The swap replaces the whole directory, so carry over the user's ignore rules
+    for( const wxString& name : { wxString( wxS( ".gitignore" ) ), wxString( wxS( "README.txt" ) ) } )
+    {
+        wxFileName src( aHistoryPath, name );
+
+        if( src.FileExists() && !wxCopyFile( src.GetFullPath(), wxFileName( trimPath, name ).GetFullPath(), true ) )
+            return false;
+    }
 
     lock.ReleaseRepository();
 
     // Replace old history dir with trimmed one
-    wxString backupOld = hist + wxS("_old");
-    wxRenameFile( hist, backupOld );
-    wxRenameFile( trimPath, hist );
-    wxFileName::Rmdir( backupOld, wxPATH_RMDIR_RECURSIVE );
+    wxString backupOld = aHistoryPath + wxS( "_old_" ) + KIID().AsString();
+
+    if( wxFileExists( backupOld ) || wxDirExists( backupOld ) )
+        return false;
+
+    if( !wxRenameFile( aHistoryPath, backupOld, false ) )
+        return false;
+
+    if( !wxRenameFile( trimPath, aHistoryPath, false ) )
+    {
+        if( !wxRenameFile( backupOld, aHistoryPath, false ) )
+            wxLogError( _( "Could not restore local history '%s'. The previous history is preserved at '%s'." ),
+                        aHistoryPath, backupOld );
+
+        return false;
+    }
+
+    if( !wxFileName::Rmdir( backupOld, wxPATH_RMDIR_RECURSIVE ) )
+        wxLogTrace( traceAutoSave, wxS( "[history] Trimmed history installed; previous history retained at %s" ),
+                    backupOld );
+
     return true;
 }
+
+// Background compactions write their pack here first, one dir per process
+static const wxString STAGE_DIR_PREFIX = wxS( "kicad-compact-" );
+
+
+// A crash mid-compaction leaves its stage dir behind inside .git, where it counts against the limit
+static void removeStaleStageDirs( const wxString& aGitDir )
+{
+    wxDir                 gitDir( aGitDir );
+    wxString              name;
+    std::vector<wxString> stale;
+    bool                  cont = gitDir.IsOpened()
+                                 && gitDir.GetFirst( &name, STAGE_DIR_PREFIX + wxS( "*" ), wxDIR_DIRS );
+    time_t                expiry = wxDateTime::Now().GetTicks() - UNREACHABLE_LOOSE_EXPIRY_SECONDS;
+
+    while( cont )
+    {
+        if( wxFileModificationTime( aGitDir + name ) < expiry )
+            stale.push_back( aGitDir + name );
+
+        cont = gitDir.GetNext( &name );
+    }
+
+    for( const wxString& dir : stale )
+        wxFileName::Rmdir( dir, wxPATH_RMDIR_RECURSIVE );
+}
+
+
+// Every ref with the commit it resolves to, HEAD included, as sorted "name oid" strings
+static std::vector<std::string> refTargets( git_repository* aRepo )
+{
+    std::vector<std::string> targets;
+    git_reference_iterator*  iter = nullptr;
+    git_reference*           ref = nullptr;
+    git_oid                  oid;
+
+    if( git_reference_name_to_id( &oid, aRepo, "HEAD" ) == 0 )
+        targets.push_back( std::string( "HEAD " ) + git_oid_tostr_s( &oid ) );
+
+    if( git_reference_iterator_new( &iter, aRepo ) != 0 )
+        return targets;
+
+    while( git_reference_next( &ref, iter ) == 0 )
+    {
+        git_reference* resolved = nullptr;
+
+        if( git_reference_resolve( &resolved, ref ) == 0 )
+        {
+            targets.push_back( std::string( git_reference_name( ref ) ) + " "
+                               + git_oid_tostr_s( git_reference_target( resolved ) ) );
+            git_reference_free( resolved );
+        }
+
+        git_reference_free( ref );
+    }
+
+    git_reference_iterator_free( iter );
+    std::sort( targets.begin(), targets.end() );
+    return targets;
+}
+
+
+static size_t looseObjectBytes( const wxString& aObjectsPath )
+{
+    size_t   total = 0;
+    wxDir    objDir( aObjectsPath );
+    wxString fanout;
+    bool     cont = objDir.IsOpened() && objDir.GetFirst( &fanout, wxEmptyString, wxDIR_DIRS );
+
+    while( cont )
+    {
+        if( fanout.length() == 2 )
+            total += dirSizeRecursive( aObjectsPath + wxFileName::GetPathSeparator() + fanout );
+
+        cont = objDir.GetNext( &fanout );
+    }
+
+    return total;
+}
+
+
+void LOCAL_HISTORY::scheduleCompaction( const wxString& aProjectPath, size_t aLooseLimit )
+{
+    if( IsCompacting() )
+        return;
+
+    m_cancelCompaction.store( false );
+
+    // A dedicated thread rather than the shared pool, which a pack write would tie up for seconds.
+    // Packing runs unlocked so saves are never refused meanwhile; the lock covers only the install
+    m_compactFuture = std::async( std::launch::async,
+            [this, projectPath = aProjectPath, hist = historyPath( aProjectPath ), aLooseLimit]()
+            {
+                git_repository* repo = nullptr;
+
+                if( git_repository_open( &repo, hist.mb_str().data() ) != 0 )
+                    return;
+
+                wxString sep = wxFileName::GetPathSeparator();
+                wxString gitDir = wxString::FromUTF8( git_repository_path( repo ) );
+                wxString objPath = gitDir + wxS( "objects" );
+                wxString packDir = objPath + sep + wxS( "pack" );
+                wxString stageDir = gitDir + STAGE_DIR_PREFIX + wxString::Format( wxS( "%lu" ), wxGetProcessId() );
+
+                if( looseObjectBytes( objPath ) < aLooseLimit )
+                {
+                    git_repository_free( repo );
+                    return;
+                }
+
+                removeStaleStageDirs( gitDir );
+
+                std::vector<wxString>    priorPacks = listPackFiles( packDir );
+                std::vector<std::string> priorRefs = refTargets( repo );
+                time_t                   walkStart = wxDateTime::Now().GetTicks();
+
+                wxFileName::Rmdir( stageDir, wxPATH_RMDIR_RECURSIVE );
+                wxMkdir( stageDir );
+
+                wxString stem = buildPack( repo, stageDir, nullptr, &m_cancelCompaction );
+                git_repository_free( repo );
+
+                HISTORY_LOCK_MANAGER lock( projectPath, hist );
+
+                // Another KiCad's trim swaps in new packs, and a commit meanwhile may reuse an object only
+                // a superseded pack holds, so install only into the repository exactly as the walk saw it
+                bool unchanged = !stem.IsEmpty() && lock.IsLocked() && listPackFiles( packDir ) == priorPacks
+                                 && refTargets( lock.GetRepository() ) == priorRefs;
+
+                if( unchanged )
+                {
+                    lock.ReleaseRepository();
+
+                    wxString staged = stageDir + sep + stem;
+                    wxString target = packDir + sep + stem;
+
+                    // The index goes last since its presence is what makes a pack visible.  Either file
+                    // may already be in place from an identical earlier pack or a half-finished install
+                    bool packReady = wxFileExists( target + wxS( ".pack" ) )
+                                     || wxRenameFile( staged + wxS( ".pack" ), target + wxS( ".pack" ), false );
+                    bool installed = packReady
+                                     && ( wxFileExists( target + wxS( ".idx" ) )
+                                          || wxRenameFile( staged + wxS( ".idx" ), target + wxS( ".idx" ), false ) );
+
+                    if( installed )
+                    {
+                        pruneLooseObjects( objPath, target + wxS( ".idx" ), walkStart );
+
+                        // Windows refuses while another handle maps the pack; the next compaction retries
+                        for( const wxString& pack : supersededBy( priorPacks, stem ) )
+                        {
+                            if( !wxRemoveFile( pack ) )
+                                wxLogTrace( traceAutoSave, wxS( "[history] could not remove %s" ), pack );
+                        }
+                    }
+                    else
+                    {
+                        wxLogTrace( traceAutoSave, wxS( "[history] could not install %s" ), target );
+                    }
+                }
+
+                wxFileName::Rmdir( stageDir, wxPATH_RMDIR_RECURSIVE );
+            } );
+}
+
+
+void LOCAL_HISTORY::EnforceSizeLimitInBackground( const wxString& aProjectPath, size_t aMaxBytes )
+{
+    // Queue behind any running compaction rather than race it for the lock
+    m_compactFuture = std::async( std::launch::async,
+            [this, previous = std::move( m_compactFuture ), projectPath = aProjectPath,
+             hist = historyPath( aProjectPath ), aMaxBytes]() mutable
+            {
+                if( previous.valid() )
+                    previous.wait();
+
+                // Quitting skips the trim rather than block exit on it; the next close enforces the limit
+                if( !m_cancelCompaction.load() )
+                    enforceSizeLimit( projectPath, hist, aMaxBytes, nullptr );
+            } );
+}
+
+
+bool LOCAL_HISTORY::IsCompacting() const
+{
+    return m_compactFuture.valid()
+           && m_compactFuture.wait_for( std::chrono::seconds( 0 ) ) != std::future_status::ready;
+}
+
 
 wxString LOCAL_HISTORY::GetHeadHash( const wxString& aProjectPath )
 {
@@ -2005,51 +2581,60 @@ namespace
  */
 bool checkForLockedFiles( const wxString& aProjectPath, std::vector<wxString>& aLockedFiles )
 {
-    std::function<void( const wxString& )> findLocks = [&]( const wxString& dirPath )
-    {
-        wxDir dir( dirPath );
-        if( !dir.IsOpened() )
-            return;
+    // A symlinked folder can loop back or lead out of the project
+    DIR_LOOP_GUARD guard( aProjectPath );
 
-        wxString filename;
-        bool cont = dir.GetFirst( &filename );
+    if( !guard.IsRooted() )
+        return true;
 
-        while( cont )
-        {
-            wxFileName fullPath( dirPath, filename );
-
-            // Skip special directories
-            if( filename == wxS(".history") || filename == wxS(".git") )
+    std::function<void( const wxString& )> findLocks =
+            [&]( const wxString& dirPath )
             {
-                cont = dir.GetNext( &filename );
-                continue;
-            }
+                wxDir dir( dirPath );
+                if( !dir.IsOpened() )
+                    return;
 
-            if( fullPath.DirExists() )
-            {
-                findLocks( fullPath.GetFullPath() );
-            }
-            else if( fullPath.FileExists()
-                     && filename.StartsWith( FILEEXT::LockFilePrefix )
-                     && filename.EndsWith( wxString( wxS( "." ) ) + FILEEXT::LockFileExtension ) )
-            {
-                // Reconstruct the original filename from the lock file name
-                // Lock files are: ~<original>.<ext>.lck -> need to get <original>.<ext>
-                wxString baseName = filename.Mid( FILEEXT::LockFilePrefix.length() );
-                baseName = baseName.BeforeLast( '.' );  // Remove .lck
-                wxFileName originalFile( dirPath, baseName );
+                wxString filename;
+                bool cont = dir.GetFirst( &filename );
 
-                // Check if this is a valid LOCKFILE (not stale and not ours)
-                LOCKFILE testLock( originalFile.GetFullPath() );
-                if( testLock.Valid() && !testLock.IsLockedByMe() )
+                while( cont )
                 {
-                    aLockedFiles.push_back( fullPath.GetFullPath() );
-                }
-            }
+                    wxFileName fullPath( dirPath, filename );
 
-            cont = dir.GetNext( &filename );
-        }
-    };
+                    // Skip special directories
+                    if( filename == wxS(".history") || filename == wxS(".git") )
+                    {
+                        cont = dir.GetNext( &filename );
+                        continue;
+                    }
+
+                    if( fullPath.DirExists() )
+                    {
+                        if( guard.ShouldDescend( fullPath.GetFullPath() ) )
+                            findLocks( fullPath.GetFullPath() );
+                    }
+                    else if( fullPath.FileExists()
+                             && filename.StartsWith( FILEEXT::LockFilePrefix )
+                             && filename.EndsWith( wxString( wxS( "." ) ) + FILEEXT::LockFileExtension ) )
+                    {
+                        // Reconstruct the original filename from the lock file name
+                        // Lock files are: ~<original>.<ext>.lck -> need to get <original>.<ext>
+                        wxString baseName = filename.Mid( FILEEXT::LockFilePrefix.length() );
+                        baseName = baseName.BeforeLast( '.' );  // Remove .lck
+                        wxFileName originalFile( dirPath, baseName );
+
+                        // Inspect without taking the lock so we don't disturb another session
+                        LOCKFILE testLock = LOCKFILE::Inspect( originalFile.GetFullPath() );
+
+                        if( !testLock.Valid() && !testLock.IsLockedByMe() )
+                        {
+                            aLockedFiles.push_back( fullPath.GetFullPath() );
+                        }
+                    }
+
+                    cont = dir.GetNext( &filename );
+                }
+            };
 
     findLocks( aProjectPath );
     return aLockedFiles.empty();
@@ -2064,70 +2649,73 @@ bool extractCommitToTemp( git_repository* aRepo, git_tree* aTree, const wxString
     bool extractSuccess = true;
 
     std::function<void( git_tree*, const wxString& )> extractTree =
-        [&]( git_tree* t, const wxString& prefix )
-    {
-        if( !extractSuccess )
-            return;
-
-        size_t cnt = git_tree_entrycount( t );
-        for( size_t i = 0; i < cnt; ++i )
-        {
-            const git_tree_entry* entry = git_tree_entry_byindex( t, i );
-            wxString name = wxString::FromUTF8( git_tree_entry_name( entry ) );
-            wxString fullPath = prefix.IsEmpty() ? name : prefix + wxS("/") + name;
-
-            if( git_tree_entry_type( entry ) == GIT_OBJECT_TREE )
+            [&]( git_tree* t, const wxString& prefix )
             {
-                wxFileName dirPath( aTempPath + wxFileName::GetPathSeparator() + fullPath,
-                                   wxEmptyString );
-                if( !wxFileName::Mkdir( dirPath.GetPath(), 0777, wxPATH_MKDIR_FULL ) )
-                {
-                    wxLogTrace( traceAutoSave,
-                               wxS( "[history] extractCommitToTemp: Failed to create directory '%s'" ),
-                               dirPath.GetPath() );
-                    extractSuccess = false;
+                if( !extractSuccess )
                     return;
-                }
 
-                git_tree* sub = nullptr;
-                if( git_tree_lookup( &sub, aRepo, git_tree_entry_id( entry ) ) == 0 )
+                size_t cnt = git_tree_entrycount( t );
+                for( size_t i = 0; i < cnt; ++i )
                 {
-                    extractTree( sub, fullPath );
-                    git_tree_free( sub );
-                }
-            }
-            else if( git_tree_entry_type( entry ) == GIT_OBJECT_BLOB )
-            {
-                git_blob* blob = nullptr;
-                if( git_blob_lookup( &blob, aRepo, git_tree_entry_id( entry ) ) == 0 )
-                {
-                    wxFileName dst( aTempPath + wxFileName::GetPathSeparator() + fullPath );
+                    const git_tree_entry* entry = git_tree_entry_byindex( t, i );
+                    wxString name = wxString::FromUTF8( git_tree_entry_name( entry ) );
+                    wxString fullPath = prefix.IsEmpty() ? name : prefix + wxS("/") + name;
 
-                    wxFileName dstDir( dst );
-                    dstDir.SetFullName( wxEmptyString );
-                    wxFileName::Mkdir( dstDir.GetPath(), 0777, wxPATH_MKDIR_FULL );
-
-                    wxFFile f( dst.GetFullPath(), wxT( "wb" ) );
-                    if( f.IsOpened() )
+                    if( git_tree_entry_type( entry ) == GIT_OBJECT_TREE )
                     {
-                        f.Write( git_blob_rawcontent( blob ), git_blob_rawsize( blob ) );
-                        f.Close();
-                    }
-                    else
-                    {
-                        wxLogTrace( traceAutoSave,
-                                   wxS( "[history] extractCommitToTemp: Failed to write '%s'" ),
-                                   dst.GetFullPath() );
-                        extractSuccess = false;
-                        git_blob_free( blob );
-                        return;
-                    }
+                        wxFileName dirPath( aTempPath + wxFileName::GetPathSeparator() + fullPath, wxEmptyString );
 
-                    git_blob_free( blob );
+                        if( !wxFileName::Mkdir( dirPath.GetPath(), 0777, wxPATH_MKDIR_FULL ) )
+                        {
+                            wxLogTrace( traceAutoSave,
+                                        wxS( "[history] extractCommitToTemp: Failed to create directory '%s'" ),
+                                        dirPath.GetPath() );
+                            extractSuccess = false;
+                            return;
+                        }
+
+                        git_tree* sub = nullptr;
+
+                        if( git_tree_lookup( &sub, aRepo, git_tree_entry_id( entry ) ) == 0 )
+                        {
+                            extractTree( sub, fullPath );
+                            git_tree_free( sub );
+                        }
+                    }
+                    else if( git_tree_entry_type( entry ) == GIT_OBJECT_BLOB )
+                    {
+                        git_blob* blob = nullptr;
+
+                        if( git_blob_lookup( &blob, aRepo, git_tree_entry_id( entry ) ) == 0 )
+                        {
+                            wxFileName dst( aTempPath + wxFileName::GetPathSeparator() + fullPath );
+
+                            wxFileName dstDir( dst );
+                            dstDir.SetFullName( wxEmptyString );
+                            wxFileName::Mkdir( dstDir.GetPath(), 0777, wxPATH_MKDIR_FULL );
+
+                            wxFFile f( dst.GetFullPath(), wxT( "wb" ) );
+
+                            if( f.IsOpened() )
+                            {
+                                f.Write( git_blob_rawcontent( blob ), git_blob_rawsize( blob ) );
+                                f.Close();
+                            }
+                            else
+                            {
+                                wxLogTrace( traceAutoSave,
+                                           wxS( "[history] extractCommitToTemp: Failed to write '%s'" ),
+                                           dst.GetFullPath() );
+                                extractSuccess = false;
+                                git_blob_free( blob );
+                                return;
+                            }
+
+                            git_blob_free( blob );
+                        }
+                    }
                 }
-            }
-        }
-    };
+            };
 
     extractTree( aTree, wxEmptyString );
     return extractSuccess;
@@ -2135,411 +2723,83 @@ bool extractCommitToTemp( git_repository* aRepo, git_tree* aTree, const wxString
 
 
 /**
- * Collect all files in a directory into a set (recursively).
+ * Recursively list every regular file under aDir, as paths relative to aRoot with
+ * forward-slash separators. Walks real on-disk directories via wxDirExists rather than
+ * wxFileName::IsDir (purely structural, never true for a real entry, so the previous
+ * recursive collector silently skipped every subdirectory).
  */
-void collectFilesInDirectory( const wxString& aRootPath, const wxString& aSearchPath,
-                              std::set<wxString>& aFiles )
+void collectRelativeFiles( const wxString& aRoot, const wxString& aDir, std::vector<wxString>& aOut )
 {
-    wxDir dir( aSearchPath );
+    wxDir dir( aDir );
+
     if( !dir.IsOpened() )
         return;
 
-    wxString filename;
-    bool cont = dir.GetFirst( &filename );
+    wxString name;
 
-    while( cont )
+    for( bool cont = dir.GetFirst( &name ); cont; cont = dir.GetNext( &name ) )
     {
-        wxFileName fullPath( aSearchPath, filename );
-        wxString relativePath = fullPath.GetFullPath().Mid( aRootPath.Length() + 1 );
+        wxString full = aDir + wxFILE_SEP_PATH + name;
 
-        if( fullPath.IsDir() && fullPath.DirExists() )
+        if( wxDirExists( full ) )
         {
-            collectFilesInDirectory( aRootPath, fullPath.GetFullPath(), aFiles );
+            collectRelativeFiles( aRoot, full, aOut );
         }
-        else if( fullPath.FileExists() )
+        else if( wxFileExists( full ) )
         {
-            aFiles.insert( relativePath );
+            wxString rel = full.Mid( aRoot.length() + 1 );
+            rel.Replace( wxS( "\\" ), wxS( "/" ) );
+            aOut.push_back( rel );
         }
-
-        cont = dir.GetNext( &filename );
     }
 }
 
 
 /**
- * Check if a file should be excluded from backup (and thus not deleted during restore).
+ * Overlay the extracted snapshot onto the working copy. Restore is additive, every file in the
+ * snapshot is written over its working-copy counterpart and files absent from the snapshot are
+ * left untouched, so a partial per-editor commit can never wipe the schematic, outputs, or
+ * libraries. Overwritten originals are copied into aBackupPath first so the restore can be
+ * undone, nothing is ever deleted. Files are listed up front so we never iterate a directory
+ * while renaming entries out of it.
  */
-bool shouldExcludeFromBackup( const wxString& aFilename )
+bool overlaySnapshotFiles( const wxString& aTempRestorePath, const wxString& aProjectPath, const wxString& aBackupPath )
 {
-    // Files explicitly excluded from backup should not be deleted during restore
-    return aFilename == wxS( "fp-info-cache" ) || isRestoreProtectedEntry( aFilename );
-}
+    std::vector<wxString> relPaths;
+    collectRelativeFiles( aTempRestorePath, aTempRestorePath, relPaths );
 
-
-bool isPathUnderNestedProject( const wxString& aProjectPath, const wxString& aRelativePath )
-{
-    if( aRelativePath.IsEmpty() )
-        return false;
-
-    wxArrayString parts = wxSplit( aRelativePath, '/', '\0' );
-
-    if( parts.GetCount() < 2 )
-        return false;
-
-    wxString accumulated = aProjectPath;
-
-    // Walk every ancestor directory of the file, stopping before the file itself. The project
-    // root is excluded because its .kicad_pro is the one we are restoring, not a nested one.
-    for( size_t i = 0; i + 1 < parts.GetCount(); ++i )
+    for( const wxString& rel : relPaths )
     {
-        accumulated += wxFileName::GetPathSeparator() + parts[i];
+        wxFileName src( aTempRestorePath + wxFILE_SEP_PATH + rel );
+        wxFileName dst( aProjectPath + wxFILE_SEP_PATH + rel );
 
-        if( isProjectDirectory( accumulated ) )
-            return true;
-    }
-
-    return false;
-}
-
-
-/**
- * Find files in current project that won't exist in the restored version.
- */
-void findFilesToDelete( const wxString& aProjectPath, const std::set<wxString>& aRestoredFiles,
-                       std::vector<wxString>& aFilesToDelete )
-{
-    std::function<void( const wxString&, const wxString& )> scanDirectory =
-        [&]( const wxString& dirPath, const wxString& relativeBase )
-    {
-        wxDir dir( dirPath );
-        if( !dir.IsOpened() )
-            return;
-
-        wxString filename;
-        bool cont = dir.GetFirst( &filename );
-
-        while( cont )
+        if( dst.FileExists() )
         {
-            // Protected entries only exist at the top level; skipping here also prevents
-            // recursion into them.
-            if( relativeBase.IsEmpty() && isRestoreProtectedEntry( filename ) )
+            wxFileName bak( aBackupPath + wxFILE_SEP_PATH + rel );
+
+            if( !wxFileName::Mkdir( bak.GetPath(), 0777, wxPATH_MKDIR_FULL )
+                || !wxCopyFile( dst.GetFullPath(), bak.GetFullPath(), true ) )
             {
-                cont = dir.GetNext( &filename );
-                continue;
-            }
-
-            wxFileName fullPath( dirPath, filename );
-            wxString relativePath = relativeBase.IsEmpty() ? filename :
-                                   relativeBase + wxS("/") + filename;
-
-            if( fullPath.IsDir() && fullPath.DirExists() )
-            {
-                // Skip nested projects entirely. Their files belong to a different .kicad_pro
-                // and must never be proposed for deletion by the parent's restore.
-                if( isProjectDirectory( fullPath.GetFullPath() ) )
-                {
-                    wxLogTrace( traceAutoSave,
-                                wxS( "[history] findFilesToDelete: Skipping nested project "
-                                     "subtree at %s" ),
-                                fullPath.GetFullPath() );
-                }
-                else
-                {
-                    scanDirectory( fullPath.GetFullPath(), relativePath );
-                }
-            }
-            else if( fullPath.FileExists() )
-            {
-                // Check if this file exists in the restored commit
-                if( aRestoredFiles.find( relativePath ) == aRestoredFiles.end() )
-                {
-                    // Don't propose deletion of files that were never in backup scope
-                    if( !shouldExcludeFromBackup( filename ) )
-                        aFilesToDelete.push_back( relativePath );
-                }
-            }
-
-            cont = dir.GetNext( &filename );
-        }
-    };
-
-    scanDirectory( aProjectPath, wxEmptyString );
-}
-
-
-/**
- * Show confirmation dialog for files that will be deleted.
- * Returns true to proceed, false to abort. Sets aKeepAllFiles based on user choice.
- */
-bool confirmFileDeletion( wxWindow* aParent, const wxString& aProjectPath,
-                          const wxString& aBackupPath,
-                          const std::vector<wxString>& aFilesToDelete, bool& aKeepAllFiles )
-{
-    if( aFilesToDelete.empty() || !aParent )
-    {
-        aKeepAllFiles = true;
-        return true;
-    }
-
-    bool hasNestedProjectFile = false;
-
-    for( const wxString& rel : aFilesToDelete )
-    {
-        if( isPathUnderNestedProject( aProjectPath, rel ) )
-        {
-            hasNestedProjectFile = true;
-            break;
-        }
-    }
-
-    if( hasNestedProjectFile )
-    {
-        wxLogTrace( traceAutoSave, wxS( "[history] Forcing keepAllFiles due to nested project under "
-                                        "candidate path" ) );
-        aKeepAllFiles = true;
-        return true;
-    }
-
-    wxString message = _( "The following files will be deleted when restoring this commit:\n\n" );
-
-    // Limit display to first 20 files to avoid overwhelming dialog
-    size_t displayCount = std::min( aFilesToDelete.size(), size_t(20) );
-    for( size_t i = 0; i < displayCount; ++i )
-    {
-        message += wxS("  • ") + aFilesToDelete[i] + wxS("\n");
-    }
-
-    if( aFilesToDelete.size() > displayCount )
-    {
-        message += wxString::Format( _( "\n... and %zu more files\n" ),
-                                     aFilesToDelete.size() - displayCount );
-    }
-
-    KICAD_MESSAGE_DIALOG dlg( aParent, message, _( "Delete Files during Restore" ),
-                              wxYES_NO | wxCANCEL | wxNO_DEFAULT | wxICON_QUESTION );
-    dlg.SetYesNoCancelLabels( _( "Proceed" ), _( "Keep All Files" ), _( "Abort" ) );
-    dlg.SetExtendedMessage(
-        _( "Choosing 'Keep All Files' will restore the selected commit but retain any existing "
-           "files in the project directory. Choosing 'Proceed' will delete files that are not "
-           "present in the restored commit." )
-        + wxS( "\n\n" )
-        + wxString::Format( _( "Files removed by 'Proceed' are archived to %s and can be "
-                               "recovered manually." ),
-                            aBackupPath ) );
-
-    int choice = dlg.ShowModal();
-
-    if( choice == wxID_CANCEL )
-    {
-        wxLogTrace( traceAutoSave, wxS( "[history] User cancelled restore" ) );
-        return false;
-    }
-    else if( choice == wxID_NO )  // Keep All Files
-    {
-        wxLogTrace( traceAutoSave, wxS( "[history] User chose to keep all files" ) );
-        aKeepAllFiles = true;
-    }
-    else  // Proceed with deletion
-    {
-        wxLogTrace( traceAutoSave, wxS( "[history] User chose to proceed with deletion" ) );
-        aKeepAllFiles = false;
-    }
-
-    return true;
-}
-
-
-/**
- * Backup current project files before restore.
- */
-bool backupCurrentFiles( const wxString& aProjectPath, const wxString& aBackupPath,
-                        const wxString& aTempRestorePath, bool aKeepAllFiles,
-                        std::set<wxString>& aBackedUpFiles )
-{
-    wxDir currentDir( aProjectPath );
-    if( !currentDir.IsOpened() )
-        return false;
-
-    wxString filename;
-    bool cont = currentDir.GetFirst( &filename );
-
-    while( cont )
-    {
-        // _restore_backup is deleted unconditionally after a successful restore, so protected
-        // entries (especially the zip-backups folder) must never be moved into it.
-        if( !isRestoreProtectedEntry( filename ) )
-        {
-            // If keepAllFiles is true, only backup files that will be overwritten
-            bool shouldBackup = !aKeepAllFiles;
-
-            if( aKeepAllFiles )
-            {
-                // Check if this file exists in the restored commit
-                wxFileName testPath( aTempRestorePath, filename );
-                shouldBackup = testPath.Exists();
-            }
-
-            if( shouldBackup )
-            {
-                wxFileName source( aProjectPath, filename );
-                wxFileName dest( aBackupPath, filename );
-
-                // Create backup directory if needed
-                if( !wxDirExists( aBackupPath ) )
-                {
-                    wxLogTrace( traceAutoSave,
-                               wxS( "[history] backupCurrentFiles: Creating backup directory %s" ),
-                               aBackupPath );
-                    wxFileName::Mkdir( aBackupPath, 0777, wxPATH_MKDIR_FULL );
-                }
-
-                wxLogTrace( traceAutoSave,
-                           wxS( "[history] backupCurrentFiles: Backing up '%s' to '%s'" ),
-                           source.GetFullPath(), dest.GetFullPath() );
-
-                if( !wxRenameFile( source.GetFullPath(), dest.GetFullPath() ) )
-                {
-                    wxLogTrace( traceAutoSave,
-                               wxS( "[history] backupCurrentFiles: Failed to backup '%s'" ),
-                               source.GetFullPath() );
-                    return false;
-                }
-
-                aBackedUpFiles.insert( filename );
+                return false;
             }
         }
-        cont = currentDir.GetNext( &filename );
-    }
 
-    return true;
-}
-
-
-/**
- * Restore files from temporary location to project directory.
- */
-bool restoreFilesFromTemp( const wxString& aTempRestorePath, const wxString& aProjectPath,
-                           std::set<wxString>& aRestoredFiles )
-{
-    wxDir tempDir( aTempRestorePath );
-    if( !tempDir.IsOpened() )
-        return false;
-
-    wxString filename;
-    bool cont = tempDir.GetFirst( &filename );
-
-    while( cont )
-    {
-        wxFileName source( aTempRestorePath, filename );
-        wxFileName dest( aProjectPath, filename );
-
-        wxLogTrace( traceAutoSave,
-                   wxS( "[history] restoreFilesFromTemp: Restoring '%s' to '%s'" ),
-                   source.GetFullPath(), dest.GetFullPath() );
-
-        if( !wxRenameFile( source.GetFullPath(), dest.GetFullPath() ) )
+        if( !wxFileName::Mkdir( dst.GetPath(), 0777, wxPATH_MKDIR_FULL )
+            || !wxCopyFile( src.GetFullPath(), dst.GetFullPath(), true ) )
         {
-            wxLogTrace( traceAutoSave,
-                       wxS( "[history] restoreFilesFromTemp: Failed to move '%s'" ),
-                       source.GetFullPath() );
             return false;
         }
-
-        aRestoredFiles.insert( filename );
-        cont = tempDir.GetNext( &filename );
     }
 
     return true;
 }
 
-
-/**
- * Rollback a failed restore operation.
- */
-void rollbackRestore( const wxString& aProjectPath, const wxString& aBackupPath,
-                     const wxString& aTempRestorePath, const std::set<wxString>& aBackedUpFiles,
-                     const std::set<wxString>& aRestoredFiles )
-{
-    wxLogTrace( traceAutoSave, wxS( "[history] rollbackRestore: Rolling back due to failure" ) );
-
-    // Remove ONLY the files we successfully moved from temp directory
-    // This preserves any files that were NOT in the backup (never tracked in history)
-    for( const wxString& filename : aRestoredFiles )
-    {
-        wxFileName toRemove( aProjectPath, filename );
-        wxLogTrace( traceAutoSave, wxS( "[history] rollbackRestore: Removing '%s'" ),
-                   toRemove.GetFullPath() );
-
-        if( toRemove.DirExists() )
-        {
-            wxFileName::Rmdir( toRemove.GetFullPath(), wxPATH_RMDIR_RECURSIVE );
-        }
-        else if( toRemove.FileExists() )
-        {
-            wxRemoveFile( toRemove.GetFullPath() );
-        }
-    }
-
-    // Restore from backup - put back only what we moved
-    if( wxDirExists( aBackupPath ) )
-    {
-        for( const wxString& filename : aBackedUpFiles )
-        {
-            wxFileName source( aBackupPath, filename );
-            wxFileName dest( aProjectPath, filename );
-
-            if( source.Exists() )
-            {
-                wxRenameFile( source.GetFullPath(), dest.GetFullPath() );
-                wxLogTrace( traceAutoSave, wxS( "[history] rollbackRestore: Restored '%s'" ),
-                           dest.GetFullPath() );
-            }
-        }
-    }
-
-    // Clean up temporary directories
-    wxFileName::Rmdir( aTempRestorePath, wxPATH_RMDIR_RECURSIVE );
-    wxFileName::Rmdir( aBackupPath, wxPATH_RMDIR_RECURSIVE );
-}
-
-
-/**
- * Record the restore operation in git history.
- */
-bool recordRestoreInHistory( git_repository* aRepo, git_commit* aCommit, git_tree* aTree,
-                            const wxString& aHash )
-{
-    git_time_t t = git_commit_time( aCommit );
-    wxDateTime dt( (time_t) t );
-    git_signature* sig = nullptr;
-    git_signature_now( &sig, "KiCad", "noreply@kicad.org" );
-    git_commit* parent = nullptr;
-    git_oid parent_id;
-
-    if( git_reference_name_to_id( &parent_id, aRepo, "HEAD" ) == 0 )
-        git_commit_lookup( &parent, aRepo, &parent_id );
-
-    wxString msg;
-    msg.Printf( wxS( "Restored from %s %s" ), aHash, dt.FormatISOCombined().c_str() );
-
-    git_oid new_id;
-    const git_commit* constParent = parent;
-    int result = git_commit_create( &new_id, aRepo, "HEAD", sig, sig, nullptr,
-                                    msg.mb_str().data(), aTree, parent ? 1 : 0,
-                                    parent ? &constParent : nullptr );
-
-    if( parent )
-        git_commit_free( parent );
-    git_signature_free( sig );
-
-    return result == 0;
-}
 
 }  // namespace
 
 
-bool LOCAL_HISTORY::RestoreCommit( const wxString& aProjectPath, const wxString& aHash,
-                                   wxWindow* aParent )
+bool LOCAL_HISTORY::RestoreCommit( const wxString& aProjectPath, const wxString& aHash, wxWindow* aParent,
+                                   bool aConfirm )
 {
     // STEP 1: Verify no files are open by checking for LOCKFILEs
     wxLogTrace( traceAutoSave, wxS( "[history] RestoreCommit: Checking for open files in %s" ),
@@ -2599,6 +2859,31 @@ bool LOCAL_HISTORY::RestoreCommit( const wxString& aProjectPath, const wxString&
     git_tree* tree = nullptr;
     git_commit_tree( &tree, commit );
 
+    // Confirm before overwriting working files. The recovery prompt already asked, so it passes
+    // aConfirm = false. Nothing is changed yet, so cancel just returns.
+    if( aConfirm && aParent )
+    {
+        wxDateTime when( (time_t) git_commit_time( commit ) );
+
+        KICAD_MESSAGE_DIALOG dlg( aParent,
+                                  wxString::Format( _( "Restore the project to the version from %s?" ),
+                                                    when.Format( wxS( "%Y-%m-%d %H:%M:%S" ) ) ),
+                                  _( "Restore Version" ), wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION );
+
+        dlg.SetYesNoLabels( _( "Restore" ), _( "Cancel" ) );
+        dlg.SetExtendedMessage( _( "Your current files are backed up first so you can undo the "
+                                   "restore. Files that are not part of this version are left "
+                                   "untouched." ) );
+
+        if( dlg.ShowModal() != wxID_YES )
+        {
+            wxLogTrace( traceAutoSave, wxS( "[history] RestoreCommit: User cancelled at confirm" ) );
+            git_tree_free( tree );
+            git_commit_free( commit );
+            return false;
+        }
+    }
+
     // Create pre-restore backup snapshot using the existing lock
     wxLogTrace( traceAutoSave, wxS( "[history] RestoreCommit: Creating pre-restore backup" ) );
 
@@ -2655,55 +2940,29 @@ bool LOCAL_HISTORY::RestoreCommit( const wxString& aProjectPath, const wxString&
         return false;
     }
 
-    // STEP 4: Determine which files will be deleted and ask for confirmation
-    std::set<wxString> restoredFiles;
-    collectFilesInDirectory( tempRestorePath, tempRestorePath, restoredFiles );
-
-    std::vector<wxString> filesToDelete;
-    findFilesToDelete( aProjectPath, restoredFiles, filesToDelete );
-
-    // Each restore gets a unique, timestamped backup directory that is retained on success
-    // so the user can recover any displaced file. Pruning is done by a separate maintenance
-    // pass, never by RestoreCommit. Windows path-safe (no ':'); ms suffix avoids collisions
-    // when restores fire within the same second. Computed up-front so the confirmation
-    // dialog can show the user where their files will go.
+    // STEP 4: Overlay the snapshot onto the working copy. Restore never removes files that are
+    // absent from the snapshot, so restoring a partial per-editor commit (for example the HEAD
+    // autosave from a board-only session) cannot delete the schematic, project file, outputs, or
+    // libraries. Overwritten files are archived to backupPath for manual recovery, and the
+    // pre-restore commit created above is the full undo point.
     wxString backupPath =
             aProjectPath + wxS( "_restore_backup_" )
             + wxDateTime::UNow().Format( wxS( "%Y-%m-%dT%H-%M-%S-%l" ) );
 
-    bool keepAllFiles = true;
-    if( !confirmFileDeletion( aParent, aProjectPath, backupPath, filesToDelete, keepAllFiles ) )
+    if( !overlaySnapshotFiles( tempRestorePath, aProjectPath, backupPath ) )
     {
-        // User cancelled
+        wxLogTrace( traceAutoSave, wxS( "[history] RestoreCommit: Overlay failed, rolling back from backup" ) );
+
+        // Put back whatever we already overwrote, then drop the partial backups.
+        if( wxDirExists( backupPath ) )
+        {
+            wxString discard = aProjectPath + wxS( "_restore_discard" );
+            overlaySnapshotFiles( backupPath, aProjectPath, discard );
+            wxFileName::Rmdir( discard, wxPATH_RMDIR_RECURSIVE );
+            wxFileName::Rmdir( backupPath, wxPATH_RMDIR_RECURSIVE );
+        }
+
         wxFileName::Rmdir( tempRestorePath, wxPATH_RMDIR_RECURSIVE );
-        git_tree_free( tree );
-        git_commit_free( commit );
-        return false;
-    }
-
-    // STEP 5: Perform atomic swap - backup current, move temp to current
-    wxLogTrace( traceAutoSave, wxS( "[history] RestoreCommit: Performing atomic swap" ) );
-
-    // Track which files we moved to backup and restored (for rollback)
-    std::set<wxString> backedUpFiles;
-    std::set<wxString> restoredFilesSet;
-
-    // Backup current files
-    if( !backupCurrentFiles( aProjectPath, backupPath, tempRestorePath, keepAllFiles,
-                            backedUpFiles ) )
-    {
-        rollbackRestore( aProjectPath, backupPath, tempRestorePath, backedUpFiles,
-                        restoredFilesSet );
-        git_tree_free( tree );
-        git_commit_free( commit );
-        return false;
-    }
-
-    // Restore files from temp
-    if( !restoreFilesFromTemp( tempRestorePath, aProjectPath, restoredFilesSet ) )
-    {
-        rollbackRestore( aProjectPath, backupPath, tempRestorePath, backedUpFiles,
-                        restoredFilesSet );
         git_tree_free( tree );
         git_commit_free( commit );
         return false;
@@ -2715,8 +2974,14 @@ bool LOCAL_HISTORY::RestoreCommit( const wxString& aProjectPath, const wxString&
                 backupPath );
     wxFileName::Rmdir( tempRestorePath, wxPATH_RMDIR_RECURSIVE );
 
-    // Record the restore in history
-    recordRestoreInHistory( repo, commit, tree, aHash );
+    // Commit the full post-overlay project so HEAD and the saved baseline match the disk.
+    std::vector<wxString> resultFiles;
+    collectProjectFiles( aProjectPath, resultFiles );
+    commitSnapshotWithLock( repo, lock.GetIndex(), historyPath( aProjectPath ), aProjectPath, resultFiles,
+                            wxString::Format( wxS( "Restored from %s" ), aHash ) );
+
+    // Anchor the saved baseline so reopening does not re-prompt.
+    tagSaveAtHead( repo, wxS( "project" ) );
 
     git_tree_free( tree );
     git_commit_free( commit );
@@ -2814,4 +3079,177 @@ std::vector<LOCAL_HISTORY_SNAPSHOT_INFO> LOCAL_HISTORY::LoadSnapshots( const wxS
     git_revwalk_free( walk );
     git_repository_free( repo );
     return snapshots;
+}
+
+
+std::vector<LOCAL_HISTORY_SNAPSHOT_INFO> LOCAL_HISTORY::GetSnapshots( const wxString& aProjectPath )
+{
+    return LoadSnapshots( aProjectPath );
+}
+
+
+wxString LOCAL_HISTORY::TreeFingerprint( const wxString& aProjectPath, const wxString& aHash,
+                                         const wxString& aExtension )
+{
+    wxString        hist = historyPath( aProjectPath );
+    git_repository* repo = nullptr;
+
+    if( git_repository_open( &repo, hist.mb_str().data() ) != 0 )
+        return wxEmptyString;
+
+    git_oid     oid;
+    git_commit* commit = nullptr;
+    git_tree*   tree = nullptr;
+
+    if( git_oid_fromstr( &oid, aHash.mb_str().data() ) != 0 || git_commit_lookup( &commit, repo, &oid ) != 0 )
+    {
+        git_repository_free( repo );
+        return wxEmptyString;
+    }
+
+    if( git_commit_tree( &tree, commit ) != 0 )
+    {
+        git_commit_free( commit );
+        git_repository_free( repo );
+        return wxEmptyString;
+    }
+
+    struct WALK_CTX
+    {
+        wxString              ext;
+        std::vector<wxString> entries;
+    } ctx{ aExtension, {} };
+
+    auto collect = []( const char* aRoot, const git_tree_entry* aEntry, void* aPayload ) -> int
+    {
+        WALK_CTX* c = static_cast<WALK_CTX*>( aPayload );
+
+        if( git_tree_entry_type( aEntry ) != GIT_OBJECT_BLOB )
+            return 0;
+
+        wxString name = wxString::FromUTF8( git_tree_entry_name( aEntry ) );
+
+        if( !name.EndsWith( c->ext ) )
+            return 0;
+
+        wxString path = wxString::FromUTF8( aRoot ) + name;
+        c->entries.push_back( path + wxS( ":" )
+                              + wxString::FromUTF8( git_oid_tostr_s( git_tree_entry_id( aEntry ) ) ) );
+        return 0;
+    };
+
+    git_tree_walk( tree, GIT_TREEWALK_PRE, collect, &ctx );
+
+    git_tree_free( tree );
+    git_commit_free( commit );
+    git_repository_free( repo );
+
+    std::sort( ctx.entries.begin(), ctx.entries.end() );
+
+    wxString fingerprint;
+
+    for( const wxString& entry : ctx.entries )
+        fingerprint << entry << wxS( "|" );
+
+    return fingerprint;
+}
+
+
+bool LOCAL_HISTORY::ExtractAllFilesAtCommit( const wxString& aProjectPath, const wxString& aHash,
+                                             const wxString& aDestDir, const std::vector<wxString>& aExtensions )
+{
+    wxString        hist = historyPath( aProjectPath );
+    git_repository* repo = nullptr;
+
+    if( git_repository_open( &repo, hist.mb_str().data() ) != 0 )
+        return false;
+
+    git_oid     oid;
+    git_commit* commit = nullptr;
+    git_tree*   tree = nullptr;
+
+    if( git_oid_fromstr( &oid, aHash.mb_str().data() ) != 0 || git_commit_lookup( &commit, repo, &oid ) != 0 )
+    {
+        git_repository_free( repo );
+        return false;
+    }
+
+    if( git_commit_tree( &tree, commit ) != 0 )
+    {
+        git_commit_free( commit );
+        git_repository_free( repo );
+        return false;
+    }
+
+    struct WALK_CTX
+    {
+        git_repository*              repo;
+        wxString                     destDir;
+        const std::vector<wxString>* extensions;
+        bool                         ok;
+    } ctx{ repo, aDestDir, &aExtensions, true };
+
+    // Non-capturing so it converts to the libgit2 C callback; state goes via payload.
+    auto writeEntry = []( const char* aRoot, const git_tree_entry* aEntry, void* aPayload ) -> int
+    {
+        WALK_CTX* c = static_cast<WALK_CTX*>( aPayload );
+
+        if( git_tree_entry_type( aEntry ) != GIT_OBJECT_BLOB )
+            return 0;
+
+        wxString name = wxString::FromUTF8( git_tree_entry_name( aEntry ) );
+
+        if( !c->extensions->empty() )
+        {
+            bool match = false;
+
+            for( const wxString& ext : *c->extensions )
+            {
+                if( name.EndsWith( ext ) )
+                {
+                    match = true;
+                    break;
+                }
+            }
+
+            if( !match )
+                return 0;
+        }
+
+        wxString   rel = wxString::FromUTF8( aRoot ) + name;
+        wxFileName outFn( c->destDir + wxS( "/" ) + rel );
+
+        if( !wxFileName::Mkdir( outFn.GetPath(), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) )
+        {
+            c->ok = false;
+            return 0;
+        }
+
+        git_blob* blob = nullptr;
+
+        if( git_blob_lookup( &blob, c->repo, git_tree_entry_id( aEntry ) ) == 0 )
+        {
+            const void*  data = git_blob_rawcontent( blob );
+            const size_t size = static_cast<size_t>( git_blob_rawsize( blob ) );
+            wxFFile      out( outFn.GetFullPath(), wxS( "wb" ) );
+
+            if( !( data && out.IsOpened() && out.Write( data, size ) == size ) )
+                c->ok = false;
+
+            git_blob_free( blob );
+        }
+        else
+        {
+            c->ok = false;
+        }
+
+        return 0;
+    };
+
+    git_tree_walk( tree, GIT_TREEWALK_PRE, writeEntry, &ctx );
+
+    git_tree_free( tree );
+    git_commit_free( commit );
+    git_repository_free( repo );
+    return ctx.ok;
 }

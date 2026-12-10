@@ -16,15 +16,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "dialog_shim.h"
+
 #include <app_monitor.h>
-#include <dialog_shim.h>
 #include <settings/common_settings.h>
 #include <settings/common_settings_internals.h>
 #include <core/ignore.h>
@@ -32,10 +29,12 @@
 #include <kiway.h>
 #include <pgm_base.h>
 #include <project/project_local_settings.h>
+#include <scoped_set_reset.h>
 #include <property_holder.h>
 #include <settings/settings_manager.h>
 #include <tool/tool_manager.h>
 #include <kiplatform/ui.h>
+#include <widgets/text_ctrl_eval.h>
 #include <widgets/unit_binder.h>
 
 #include <wx/display.h>
@@ -58,15 +57,23 @@
 #include <wx/splitter.h>
 #include <wx/radiobox.h>
 #include <wx/radiobut.h>
+#include <wx/datectrl.h>
+#if wxUSE_TIMEPICKCTRL
+#include <wx/timectrl.h>
+#endif
 #include <wx/variant.h>
+#include <wx/weakref.h>
 
 #include <algorithm>
 #include <functional>
 #include <nlohmann/json.hpp>
-#include <typeinfo>
+#include <utility>
 
-BEGIN_EVENT_TABLE( DIALOG_SHIM, wxDialog )
+#include "widgets/wx_dirpickerctrl.h"
+
+BEGIN_EVENT_TABLE(DIALOG_SHIM, wxDialog)
     EVT_CHAR_HOOK( DIALOG_SHIM::OnCharHook )
+    EVT_ACTIVATE( DIALOG_SHIM::OnActivate )
 END_EVENT_TABLE()
 
 
@@ -95,6 +102,37 @@ static std::string getDialogKeyFromTitle( const wxString& aTitle )
 }
 
 
+std::string DIALOG_SHIM::GetPersistenceKey() const
+{
+    return m_hash_key.empty() ? getDialogKeyFromTitle( GetTitle() ) : m_hash_key;
+}
+
+
+/**
+ * Return true when the given window is a compound date/time picker whose internal
+ * children should be opaque to the dialog-wide state save/load and undo/redo helpers.
+ *
+ * On wxGTK these controls are implemented as a wxComboCtrl + wxTextCtrl + popup
+ * wxCalendarCtrl. The inner text control reports as a wxTextEntry, so enumerating
+ * children causes the persisted state to clobber the picker's value on the next
+ * open and turns user edits into spurious undo entries.
+ */
+static bool isCompoundDateTimePicker( const wxWindow* aWin )
+{
+#if wxUSE_DATEPICKCTRL
+    if( dynamic_cast<const wxDatePickerCtrl*>( aWin ) != nullptr )
+        return true;
+#endif
+
+#if wxUSE_TIMEPICKCTRL
+    if( dynamic_cast<const wxTimePickerCtrl*>( aWin ) != nullptr )
+        return true;
+#endif
+
+    return false;
+}
+
+
 DIALOG_SHIM::DIALOG_SHIM( wxWindow* aParent, wxWindowID id, const wxString& title, const wxPoint& pos,
                           const wxSize& size, long style, const wxString& name ) :
         wxDialog( aParent, id, title, pos, size, style, name ),
@@ -106,6 +144,8 @@ DIALOG_SHIM::DIALOG_SHIM( wxWindow* aParent, wxWindowID id, const wxString& titl
         m_isClosing( false ),
         m_qmodal_loop( nullptr ),
         m_qmodal_showing( false ),
+        m_qmodal_parent( nullptr ),
+        m_qmodal_parent_activate_bound( false ),
         m_qmodal_parent_disabler( nullptr ),
         m_parentFrame( nullptr ),
         m_userPositioned( false ),
@@ -175,6 +215,8 @@ DIALOG_SHIM::~DIALOG_SHIM()
 {
     m_isClosing = true;
 
+    unbindParentActivate();
+
     Unbind( wxEVT_CLOSE_WINDOW, &DIALOG_SHIM::OnCloseWindow, this );
     Unbind( wxEVT_BUTTON, &DIALOG_SHIM::OnButton, this );
     Unbind( wxEVT_PAINT, &DIALOG_SHIM::OnPaint, this );
@@ -182,11 +224,29 @@ DIALOG_SHIM::~DIALOG_SHIM()
     Unbind( wxEVT_MOVE, &DIALOG_SHIM::OnMove, this );
     Unbind( wxEVT_INIT_DIALOG, &DIALOG_SHIM::onInitDialog, this );
 
-    std::function<void( wxWindowList& )> disconnectFocusHandlers =
+    std::function<void( wxWindowList& )> clearOptOuts =
             [&]( wxWindowList& children )
+                {
+                    for( wxWindow* child : children )
+                    {
+                        delete PROPERTY_HOLDER::SafeCast( child->GetClientData() );
+                        child->SetClientData( nullptr );
+                        clearOptOuts( child->GetChildren() );
+                    }
+                };
+
+    delete PROPERTY_HOLDER::SafeCast( GetClientData() );
+    SetClientData( nullptr );
+    clearOptOuts( GetChildren() );
+
+    std::function<void( wxWindowList& )> disconnectFocusHandlers =
+        [&]( wxWindowList& children )
             {
                 for( wxWindow* child : children )
                 {
+                    if( isCompoundDateTimePicker( child ) )
+                        continue;
+
                     if( wxTextCtrl* textCtrl = dynamic_cast<wxTextCtrl*>( child ) )
                     {
                         textCtrl->Disconnect( wxEVT_SET_FOCUS, wxFocusEventHandler( DIALOG_SHIM::onChildSetFocus ),
@@ -211,6 +271,12 @@ DIALOG_SHIM::~DIALOG_SHIM()
             {
                 for( wxWindow* child : children )
                 {
+                    if( m_currentValues.contains( child ) )
+                        child->Unbind( wxEVT_DESTROY, &DIALOG_SHIM::onTrackedControlDestroyed, this );
+
+                    if( isCompoundDateTimePicker( child ) )
+                        continue;
+
                     if( wxTextCtrl* textCtrl = dynamic_cast<wxTextCtrl*>( child ) )
                     {
                         textCtrl->Unbind( wxEVT_TEXT, &DIALOG_SHIM::onCommandEvent, this );
@@ -275,6 +341,11 @@ DIALOG_SHIM::~DIALOG_SHIM()
 
     disconnectUndoRedoHandlers( GetChildren() );
 
+    // The child controls (and the UNIT_BINDERs that live alongside them) outlive this dialog's
+    // member teardown, so sever their back-references now while m_unitBinders is still valid.
+    for( const auto& [window, binder] : m_unitBinders )
+        binder->DetachFromDialogShim();
+
     // if the dialog is quasi-modal, this will end its event loop
     if( IsQuasiModal() )
         EndQuasiModal( wxID_CANCEL );
@@ -313,6 +384,57 @@ void DIALOG_SHIM::finishDialogSettings()
 }
 
 
+wxRect ClampRectToDisplay( const wxRect& aRect, const wxRect& aClientArea )
+{
+    wxRect rect = aRect;
+
+    // A window can never be larger than the display that holds it.
+    rect.width = std::min( rect.width, aClientArea.width );
+    rect.height = std::min( rect.height, aClientArea.height );
+
+    rect.x = std::clamp( rect.x, aClientArea.x, aClientArea.GetRight() - rect.width + 1 );
+    rect.y = std::clamp( rect.y, aClientArea.y, aClientArea.GetBottom() - rect.height + 1 );
+
+    return rect;
+}
+
+
+void DIALOG_SHIM::clampToWorkArea()
+{
+    // A dialog not yet mapped onto a monitor reports no display, so fall back to the parent's
+    // monitor rather than blindly clamping against display zero on a multi-head setup.
+    int displayIdx = wxDisplay::GetFromWindow( this );
+
+    if( displayIdx == wxNOT_FOUND && m_parent )
+        displayIdx = wxDisplay::GetFromWindow( m_parent );
+
+    if( displayIdx == wxNOT_FOUND )
+        displayIdx = 0;
+
+    wxRect clientArea = wxDisplay( (unsigned int) displayIdx ).GetClientArea();
+
+    if( clientArea.width <= 0 || clientArea.height <= 0 )
+        return;
+
+    // The minimum size must shrink first, otherwise SetSize() below cannot honour a cap that
+    // is smaller than a stale minimum restored from a larger monitor.
+    wxSize minSize = GetMinSize();
+    wxSize clampedMin( std::min( minSize.x, clientArea.width ),
+                       std::min( minSize.y, clientArea.height ) );
+
+    if( clampedMin != minSize )
+        SetMinSize( clampedMin );
+
+    // Cap the size to the work area and pull the whole dialog back on-screen. Geometry restored
+    // from a different (possibly higher-DPI) monitor can otherwise land off-screen or oversized.
+    wxRect current( GetPosition(), GetSize() );
+    wxRect clamped = ClampRectToDisplay( current, clientArea );
+
+    if( clamped != current )
+        SetSize( clamped.x, clamped.y, clamped.width, clamped.height, 0 );
+}
+
+
 void DIALOG_SHIM::setSizeInDU( int x, int y )
 {
     wxSize sz( x, y );
@@ -346,21 +468,50 @@ void DIALOG_SHIM::SetPosition( const wxPoint& aNewPosition )
 }
 
 
-void DIALOG_SHIM::focusParentCanvas()
+void DIALOG_SHIM::focusParentCanvas( bool aDeferUntilFrameActive )
 {
-    if( m_parentFrame )
-    {
-        wxWindow* canvas = m_parentFrame->GetToolCanvas();
+    // A dialog can be hidden while its parent frame is part way through its own destructor,
+    // where the frame's overrides are gone and GetToolCanvas() is pure again.
+    if( m_parentFrame && m_parentFrame->IsBeingDeleted() )
+        return;
 
-        if( canvas )
-        {
-            canvas->SetFocus();
-            return;
-        }
-    }
+    wxWindow* toolCanvas = m_parentFrame ? m_parentFrame->GetToolCanvas() : nullptr;
+    wxWindow* target = toolCanvas ? toolCanvas : m_parent;
 
-    if( m_parent )
-        m_parent->SetFocus();
+    if( !target )
+        return;
+
+    KIPLATFORM::UI::SetFocusWhenActive( target );
+
+    if( !aDeferUntilFrameActive || !toolCanvas )
+        return;
+
+#ifdef __WXGTK__
+    // A quasi-modal dialog is still the active top-level window when its nested event loop exits,
+    // so the SetFocus() above is undone when the dialog is destroyed and GTK restores the frame's
+    // previously-focused widget. Re-assert focus once the event loop has settled, otherwise
+    // keyboard events keep routing to the stale owner until the mouse re-enters the canvas.
+    EDA_BASE_FRAME* frame = m_parentFrame;
+
+    frame->CallAfter(
+            [frame]()
+            {
+                // Skip if another dialog grabbed the activation in the meantime, otherwise we
+                // would raise the frame from behind a chained modal dialog.
+                if( !KIPLATFORM::UI::IsWindowActive( frame ) )
+                    return;
+
+                if( wxWindow* canvas = frame->GetToolCanvas() )
+                    canvas->SetFocus();
+            } );
+#endif
+}
+
+
+void DIALOG_SHIM::Raise()
+{
+    if( !KIPLATFORM::UI::ActivateWithoutPresenting( this ) )
+        wxDialog::Raise();
 }
 
 
@@ -373,12 +524,13 @@ bool DIALOG_SHIM::Show( bool show )
         KIPLATFORM::UI::StabilizeWindowPosition( this );
 
 #ifndef __WINDOWS__
-        wxDialog::Raise();  // Needed on OS X and some other window managers (i.e. Unity)
+        Raise(); // Needed on OS X and some other window managers (i.e. Unity)
 #endif
         ret = wxDialog::Show( show );
 
         wxRect      savedDialogRect;
-        std::string key = m_hash_key.empty() ? getDialogKeyFromTitle( GetTitle() ) : m_hash_key;
+        wxSize      savedClientSize;
+        std::string key = GetPersistenceKey();
 
         if( COMMON_SETTINGS* settings = Pgm().GetCommonSettings() )
         {
@@ -393,6 +545,7 @@ bool DIALOG_SHIM::Show( bool show )
                     const nlohmann::json& g = geoIt->second;
                     savedDialogRect.SetPosition( wxPoint( g.value( "x", 0 ), g.value( "y", 0 ) ) );
                     savedDialogRect.SetSize( wxSize( g.value( "w", 500 ), g.value( "h", 300 ) ) );
+                    savedClientSize = wxSize( g.value( "cw", 0 ), g.value( "ch", 0 ) );
                 }
             }
         }
@@ -402,16 +555,29 @@ bool DIALOG_SHIM::Show( bool show )
             // Convert saved DIP size to logical pixels for the current monitor
             wxSize restoredSize = FromDIP( savedDialogRect.GetSize() );
 
-            if( m_useCalculatedSize )
+            if( m_useCalculatedSize || ( GetWindowStyleFlag() & wxRESIZE_BORDER ) == 0 )
             {
                 SetSize( savedDialogRect.GetPosition().x, savedDialogRect.GetPosition().y,
                          wxDialog::GetSize().x, wxDialog::GetSize().y, 0 );
             }
             else
             {
-                SetSize( savedDialogRect.GetPosition().x, savedDialogRect.GetPosition().y,
-                         std::max( wxDialog::GetSize().x, restoredSize.x ),
-                         std::max( wxDialog::GetSize().y, restoredSize.y ), 0 );
+                // GTK may not know the decorations of a process's first window yet, so a frame size
+                // restored there lands as the client size and the dialog grows on every open
+                if( savedClientSize.x > 0 && savedClientSize.y > 0 )
+                {
+                    Move( savedDialogRect.GetPosition() );
+
+                    wxSize restoredClient = FromDIP( savedClientSize );
+                    SetClientSize( std::max( wxDialog::GetClientSize().x, restoredClient.x ),
+                                   std::max( wxDialog::GetClientSize().y, restoredClient.y ) );
+                }
+                else
+                {
+                    SetSize( savedDialogRect.GetPosition().x, savedDialogRect.GetPosition().y,
+                             std::max( wxDialog::GetSize().x, restoredSize.x ),
+                             std::max( wxDialog::GetSize().y, restoredSize.y ), 0 );
+                }
 
                 // Reset minimum size so the user can resize the dialog smaller than
                 // the saved size. We must clear the current minimum and invalidate
@@ -433,20 +599,31 @@ bool DIALOG_SHIM::Show( bool show )
             }
 #endif
 
+            ReloadSashPositions();
         }
         else if( m_initialSize != wxDefaultSize )
         {
             SetSize( m_initialSize );
             Centre();
+
+            ReloadSashPositions();
         }
 
-        if( wxDisplay::GetFromWindow( this ) == wxNOT_FOUND )
+        // Re-center if the title bar would land on no display. Testing a point inside the title
+        // bar (not the window corner) ignores the negative border offset of maximized windows.
+        wxPoint grabPoint = GetPosition();
+        grabPoint.x += GetSize().x / 2;
+        grabPoint.y += FromDIP( 15 );
+
+        if( wxDisplay::GetFromPoint( grabPoint ) == wxNOT_FOUND )
             Centre();
 
         m_userPositioned = false;
         m_userResized = false;
 
-        KIPLATFORM::UI::EnsureVisible( this );
+        // Cap size and pull the dialog back on-screen here, after the minimum has been
+        // (re)established above, so the clamp is not overwritten.
+        clampToWorkArea();
     }
     else
     {
@@ -456,9 +633,15 @@ bool DIALOG_SHIM::Show( bool show )
             m_eventLoop->Exit( GetReturnCode() );   // Needed for APP-MODAL dlgs on OSX
 #endif
 
+        // Controls settle on the focus loss that hiding sends, but the restorable position needs a mapped window
+        std::optional<wxPoint> position;
+
+        if( IsShown() )
+            position = KIPLATFORM::UI::GetRestorablePosition( this );
+
         ret = wxDialog::Show( show );
 
-        SaveControlState();
+        SaveControlState( position );
         focusParentCanvas();
     }
 
@@ -470,7 +653,7 @@ void DIALOG_SHIM::resetSize()
 {
     if( COMMON_SETTINGS* settings = Pgm().GetCommonSettings() )
     {
-        std::string key = m_hash_key.empty() ? getDialogKeyFromTitle( GetTitle() ) : m_hash_key;
+        std::string key = GetPersistenceKey();
 
         auto dlgIt = settings->CsInternals().m_dialogControlValues.find( key );
 
@@ -570,24 +753,32 @@ std::string DIALOG_SHIM::generateKey( const wxWindow* aWin ) const
 }
 
 
-void DIALOG_SHIM::SaveControlState()
+void DIALOG_SHIM::SaveControlState( const std::optional<wxPoint>& aPosition )
 {
     COMMON_SETTINGS* settings = Pgm().GetCommonSettings();
 
     if( !settings )
         return;
 
-    std::string dialogKey = m_hash_key.empty() ? getDialogKeyFromTitle( GetTitle() ) : m_hash_key;
+    std::string dialogKey = GetPersistenceKey();
+
     std::map<std::string, nlohmann::json>& dlgMap = settings->CsInternals().m_dialogControlValues[ dialogKey ];
 
-    wxPoint pos = GetPosition();
-    wxSize  dipSize = ToDIP( GetSize() );
-    nlohmann::json geom;
-    geom[ "x" ] = pos.x;
-    geom[ "y" ] = pos.y;
-    geom[ "w" ] = dipSize.x;
-    geom[ "h" ] = dipSize.y;
-    dlgMap[ "__geometry" ] = geom;
+    // A hidden GTK dialog reports its frame origin, which static gravity would restore off by the decorations
+    if( aPosition || IsShown() )
+    {
+        wxPoint pos = aPosition ? *aPosition : KIPLATFORM::UI::GetRestorablePosition( this );
+        wxSize  dipSize = ToDIP( GetSize() );
+        wxSize  dipClientSize = ToDIP( GetClientSize() );
+        nlohmann::json geom;
+        geom[ "x" ] = pos.x;
+        geom[ "y" ] = pos.y;
+        geom[ "w" ] = dipSize.x;
+        geom[ "h" ] = dipSize.y;
+        geom[ "cw" ] = dipClientSize.x;
+        geom[ "ch" ] = dipClientSize.y;
+        dlgMap[ "__geometry" ] = geom;
+    }
 
     std::function<void( wxWindow* )> saveFn =
             [&]( wxWindow* win )
@@ -598,13 +789,39 @@ void DIALOG_SHIM::SaveControlState()
                         return;
                 }
 
+                if( isCompoundDateTimePicker( win ) )
+                    return;
+
                 std::string key = generateKey( win );
 
                 if( !key.empty() )
                 {
-                    if( m_unitBinders.contains( win ) && !m_unitBinders[ win ]->UnitsInvariant() )
+                    UNIT_BINDER* binder = m_unitBinders.contains( win ) ? m_unitBinders[ win ] : nullptr;
+                    wxString     formula = binder ? binder->GetFormula() : wxString();
+
+                    if( binder && !binder->UnitsInvariant() )
                     {
-                        dlgMap[ key ] = m_unitBinders[ win ]->GetValue();
+                        // The value survives a change of units while the expression does not, so
+                        // the value is always stored and the expression rides along with it.
+                        if( formula.IsEmpty() )
+                        {
+                            dlgMap[ key ] = binder->GetValue();
+                        }
+                        else
+                        {
+                            nlohmann::json state;
+                            state[ "value" ] = binder->GetValue();
+                            state[ "formula" ] = formula;
+                            dlgMap[ key ] = state;
+                        }
+                    }
+                    else if( !formula.IsEmpty() )
+                    {
+                        dlgMap[ key ] = formula;
+                    }
+                    else if( TEXT_CTRL_EVAL* evalCtrl = binder ? nullptr : dynamic_cast<TEXT_CTRL_EVAL*>( win ) )
+                    {
+                        dlgMap[ key ] = evalCtrl->GetFormula();
                     }
                     else if( wxComboBox* combo = dynamic_cast<wxComboBox*>( win ) )
                     {
@@ -614,9 +831,21 @@ void DIALOG_SHIM::SaveControlState()
                     {
                         dlgMap[ key ] = od_combo->GetSelection();
                     }
+                    else if( wxSpinCtrl* spin = dynamic_cast<wxSpinCtrl*>( win ) )
+                    {
+                        dlgMap[ key ] = spin->GetValue();
+                    }
+                    else if( wxSpinCtrlDouble* spinDouble = dynamic_cast<wxSpinCtrlDouble*>( win ) )
+                    {
+                        dlgMap[ key ] = spinDouble->GetValue();
+                    }
                     else if( wxTextEntry* textEntry = dynamic_cast<wxTextEntry*>( win ) )
                     {
                         dlgMap[ key ] = textEntry->GetValue();
+                    }
+                    else if( WX_DIRPICKERCTRL* dirPicker = dynamic_cast<WX_DIRPICKERCTRL*>( win ) )
+                    {
+                        dlgMap[ key ] = dirPicker->GetPath();
                     }
                     else if( wxChoice* choice = dynamic_cast<wxChoice*>( win ) )
                     {
@@ -625,10 +854,6 @@ void DIALOG_SHIM::SaveControlState()
                     else if( wxCheckBox* check = dynamic_cast<wxCheckBox*>( win ) )
                     {
                         dlgMap[ key ] = check->GetValue();
-                    }
-                    else if( wxSpinCtrl* spin = dynamic_cast<wxSpinCtrl*>( win ) )
-                    {
-                        dlgMap[ key ] = spin->GetValue();
                     }
                     else if( wxRadioButton* radio = dynamic_cast<wxRadioButton*>( win ) )
                     {
@@ -640,7 +865,9 @@ void DIALOG_SHIM::SaveControlState()
                     }
                     else if( wxSplitterWindow* splitter = dynamic_cast<wxSplitterWindow*>( win ) )
                     {
-                        dlgMap[ key ] = splitter->GetSashPosition();
+                        // An unsplit sash is meaningless, so keep the one saved while split
+                        if( splitter->IsSplit() )
+                            dlgMap[ key ] = splitter->GetSashPosition();
                     }
                     else if( wxScrolledWindow* scrolled = dynamic_cast<wxScrolledWindow*>( win ) )
                     {
@@ -688,7 +915,7 @@ void DIALOG_SHIM::LoadControlState()
     if( !settings )
         return;
 
-    std::string dialogKey = m_hash_key.empty() ? getDialogKeyFromTitle( GetTitle() ) : m_hash_key;
+    std::string dialogKey = GetPersistenceKey();
     auto        dlgIt = settings->CsInternals().m_dialogControlValues.find( dialogKey );
 
     if( dlgIt == settings->CsInternals().m_dialogControlValues.end() )
@@ -705,6 +932,9 @@ void DIALOG_SHIM::LoadControlState()
                         return;
                 }
 
+                if( isCompoundDateTimePicker( win ) )
+                    return;
+
                 std::string key = generateKey( win );
 
                 if( !key.empty() )
@@ -717,14 +947,40 @@ void DIALOG_SHIM::LoadControlState()
 
                         if( m_unitBinders.contains( win ) )
                         {
+                            UNIT_BINDER* binder = m_unitBinders[ win ];
+
                             if( j.is_number_integer() )
                             {
-                                m_unitBinders[ win ]->ChangeValue( j.get<int>() );
+                                binder->ChangeValue( j.get<int>() );
+                            }
+                            else if( j.is_object() && j.contains( "value" ) && j[ "value" ].is_number_integer() )
+                            {
+                                wxString formula;
+
+                                if( j.contains( "formula" ) && j[ "formula" ].is_string() )
+                                    formula = wxString::FromUTF8( j[ "formula" ].get<std::string>().c_str() );
+
+                                binder->RestoreValue( j[ "value" ].get<int>(), formula );
                             }
                             else if( j.is_string() )
                             {
-                                if( wxTextEntry* textEntry = dynamic_cast<wxTextEntry*>( win ) )
-                                    textEntry->ChangeValue( wxString::FromUTF8( j.get<std::string>().c_str() ) );
+                                wxString text = wxString::FromUTF8( j.get<std::string>().c_str() );
+
+                                if( !binder->RestoreFormula( text ) )
+                                {
+                                    if( wxTextEntry* textEntry = dynamic_cast<wxTextEntry*>( win ) )
+                                        textEntry->ChangeValue( text );
+                                }
+                            }
+                        }
+                        else if( TEXT_CTRL_EVAL* evalCtrl = dynamic_cast<TEXT_CTRL_EVAL*>( win ) )
+                        {
+                            if( j.is_string() )
+                            {
+                                wxString text = wxString::FromUTF8( j.get<std::string>().c_str() );
+
+                                if( !evalCtrl->RestoreFormula( text ) )
+                                    evalCtrl->ChangeValue( text );
                             }
                         }
                         else if( wxComboBox* combo = dynamic_cast<wxComboBox*>( win ) )
@@ -742,10 +998,25 @@ void DIALOG_SHIM::LoadControlState()
                                     od_combo->SetSelection( index );
                             }
                         }
+                        else if( wxSpinCtrl* spin = dynamic_cast<wxSpinCtrl*>( win ) )
+                        {
+                            if( j.is_number_integer() )
+                                spin->SetValue( j.get<int>() );
+                        }
+                        else if( wxSpinCtrlDouble* spinDouble = dynamic_cast<wxSpinCtrlDouble*>( win ) )
+                        {
+                            if( j.is_number() )
+                                spinDouble->SetValue( j.get<double>() );
+                        }
                         else if( wxTextEntry* textEntry = dynamic_cast<wxTextEntry*>( win ) )
                         {
                             if( j.is_string() )
                                 textEntry->ChangeValue( wxString::FromUTF8( j.get<std::string>().c_str() ) );
+                        }
+                        else if( WX_DIRPICKERCTRL* dirPicker = dynamic_cast<WX_DIRPICKERCTRL*>( win ) )
+                        {
+                            if( j.is_string() )
+                                dirPicker->SetPath( wxString::FromUTF8( j.get<std::string>().c_str() ) );
                         }
                         else if( wxChoice* choice = dynamic_cast<wxChoice*>( win ) )
                         {
@@ -761,11 +1032,6 @@ void DIALOG_SHIM::LoadControlState()
                         {
                             if( j.is_boolean() )
                                 check->SetValue( j.get<bool>() );
-                        }
-                        else if( wxSpinCtrl* spin = dynamic_cast<wxSpinCtrl*>( win ) )
-                        {
-                            if( j.is_number_integer() )
-                                spin->SetValue( j.get<int>() );
                         }
                         else if( wxRadioButton* radio = dynamic_cast<wxRadioButton*>( win ) )
                         {
@@ -847,11 +1113,88 @@ void DIALOG_SHIM::LoadControlState()
 }
 
 
+void DIALOG_SHIM::ReloadSashPositions()
+{
+    COMMON_SETTINGS* settings = Pgm().GetCommonSettings();
+
+    if( !settings )
+        return;
+
+    std::string dialogKey = m_hash_key.empty() ? getDialogKeyFromTitle( GetTitle() ) : m_hash_key;
+    auto        dlgIt = settings->CsInternals().m_dialogControlValues.find( dialogKey );
+
+    if( dlgIt == settings->CsInternals().m_dialogControlValues.end() )
+        return;
+
+    const std::map<std::string, nlohmann::json>& dlgMap = dlgIt->second;
+
+    std::function<void( wxWindow* )> loadFn =
+            [&]( wxWindow* win )
+            {
+                if( PROPERTY_HOLDER* props = PROPERTY_HOLDER::SafeCast( win->GetClientData() ) )
+                {
+                    if( !props->GetPropertyOr( "persist", false ) )
+                        return;
+                }
+
+                std::string key = generateKey( win );
+
+                if( !key.empty() )
+                {
+                    auto it = dlgMap.find( key );
+
+                    if( it != dlgMap.end() )
+                    {
+                        const nlohmann::json& j = it->second;
+
+                        if( wxSplitterWindow* splitter = dynamic_cast<wxSplitterWindow*>( win ) )
+                        {
+                            if( j.is_number_integer() )
+                                splitter->SetSashPosition( j.get<int>() );
+                        }
+                    }
+                }
+
+                for( wxWindow* child : win->GetChildren() )
+                    loadFn( child );
+            };
+
+    if( PROPERTY_HOLDER* props = PROPERTY_HOLDER::SafeCast( GetClientData() ) )
+    {
+        if( !props->GetPropertyOr( "persist", false ) )
+            return;
+    }
+
+    for( wxWindow* child : GetChildren() )
+        loadFn( child );
+}
+
+
 void DIALOG_SHIM::OptOut( wxWindow* aWindow )
 {
     PROPERTY_HOLDER* props = new PROPERTY_HOLDER();
     props->SetProperty( "persist", false );
     aWindow->SetClientData( props );
+
+    if( aWindow == this )
+    {
+        COMMON_SETTINGS* settings = Pgm().GetCommonSettings();
+
+        if( settings )
+        {
+            std::string dialogKey = GetPersistenceKey();
+            auto        dlgIt = settings->CsInternals().m_dialogControlValues.find( dialogKey );
+
+            if( dlgIt != settings->CsInternals().m_dialogControlValues.end() )
+            {
+                std::erase_if( dlgIt->second,
+                               []( const auto& aEntry )
+                               {
+                                   return aEntry.first != "__geometry";
+                               } );
+            }
+        }
+    }
 }
 
 
@@ -867,6 +1210,18 @@ void DIALOG_SHIM::RegisterUnitBinder( UNIT_BINDER* aUnitBinder, wxWindow* aWindo
 }
 
 
+void DIALOG_SHIM::UnregisterUnitBinder( UNIT_BINDER* aUnitBinder )
+{
+    // Erase by binder identity rather than window key, so that a stale entry whose window has
+    // already been reused by a newer binder is left untouched.
+    std::erase_if( m_unitBinders,
+                   [aUnitBinder]( const auto& aEntry )
+                   {
+                       return aEntry.second == aUnitBinder;
+                   } );
+}
+
+
 // Recursive descent doing a SelectAll() in wxTextCtrls.
 // MacOS User Interface Guidelines state that when tabbing to a text control all its
 // text should be selected.  Since wxWidgets fails to implement this, we do it here.
@@ -874,6 +1229,9 @@ void DIALOG_SHIM::SelectAllInTextCtrls( wxWindowList& children )
 {
     for( wxWindow* child : children )
     {
+        if( isCompoundDateTimePicker( child ) )
+            continue;
+
         if( wxTextCtrl* textCtrl = dynamic_cast<wxTextCtrl*>( child ) )
         {
             m_beforeEditValues[ textCtrl ] = textCtrl->GetValue();
@@ -945,7 +1303,10 @@ void DIALOG_SHIM::registerUndoRedoHandlers( wxWindowList& children )
 {
     for( wxWindow* child : children )
     {
-        if( m_noControlUndoRedo.count( child ) )
+        if( m_noControlUndoRedo.count( child ) || m_currentValues.contains( child ) )
+            continue;
+
+        if( isCompoundDateTimePicker( child ) )
             continue;
 
         if( wxTextCtrl* textCtrl = dynamic_cast<wxTextCtrl*>( child ) )
@@ -1020,21 +1381,54 @@ void DIALOG_SHIM::registerUndoRedoHandlers( wxWindowList& children )
         {
             registerUndoRedoHandlers( child->GetChildren() );
         }
+
+        if( m_currentValues.contains( child ) )
+            child->Bind( wxEVT_DESTROY, &DIALOG_SHIM::onTrackedControlDestroyed, this );
     }
 }
 
 
 void DIALOG_SHIM::recordControlChange( wxWindow* aCtrl )
 {
-    wxVariant before = m_currentValues[ aCtrl ];
-    wxVariant after = getControlValue( aCtrl );
+    // If we are in an event handler that generates lots of events (e.g. cutting
+    // a range of cells in a grid), we want to coalesce all of those events into a
+    // single undo commit.
+    //
+    // So what we'll do is collect all of the controls that have changes,
+    // and enqueue a single call to flushPendingControlChanges() to be called after the
+    // current event handler (which is calling this function) has finished.
 
-    if( before != after )
+    const auto [it, inserted] = m_controlsWithPendingChanges.insert( aCtrl );
+
+    if( !inserted )
+        return;
+
+    if( m_controlsWithPendingChanges.size() == 1 )
+        CallAfter( &DIALOG_SHIM::flushPendingControlChanges );
+}
+
+
+void DIALOG_SHIM::flushPendingControlChanges()
+{
+    for( wxWindow* const ctrl : m_controlsWithPendingChanges )
     {
-        m_undoStack.push_back( { aCtrl, before, after } );
-        m_redoStack.clear();
-        m_currentValues[ aCtrl ] = after;
+        wxVariant before = m_currentValues[ctrl];
+        wxVariant after = getControlValue( ctrl );
+
+        if( before != after )
+        {
+            // Note this still produces an undo/redo entry per control,
+            // even if changed within a control are combined.
+            // If an event causes a multi-control change, the user will
+            // still have to hit undo multiple times to get back to the
+            // original state.`
+            m_undoStack.push_back( { ctrl, before, after, ++m_lastUndoStepId } );
+            m_redoStack.clear();
+            m_currentValues[ctrl] = after;
+        }
     }
+
+    m_controlsWithPendingChanges.clear();
 }
 
 
@@ -1097,6 +1491,29 @@ void DIALOG_SHIM::onDataViewListChanged( wxDataViewEvent& aEvent )
 
     aEvent.Skip();
 }
+
+
+void DIALOG_SHIM::forgetControlHistory( wxWindow* aCtrl )
+{
+    auto targets = [aCtrl]( const UNDO_STEP& aStep )
+    {
+        return aStep.ctrl == aCtrl;
+    };
+
+    m_controlsWithPendingChanges.erase( aCtrl );
+    std::erase_if( m_undoStack, targets );
+    std::erase_if( m_redoStack, targets );
+}
+
+
+void DIALOG_SHIM::onTrackedControlDestroyed( wxWindowDestroyEvent& aEvent )
+{
+    // A page can rebuild its controls, and a new one may reuse the address
+    m_currentValues.erase( aEvent.GetWindow() );
+    forgetControlHistory( aEvent.GetWindow() );
+    aEvent.Skip();
+}
+
 
 wxVariant DIALOG_SHIM::getControlValue( wxWindow* aCtrl )
 {
@@ -1230,13 +1647,30 @@ void DIALOG_SHIM::setControlValue( wxWindow* aCtrl, const wxVariant& aValue )
         {
             int rows = std::min( (int) j.size(), grid->GetNumberRows() );
 
+            std::vector<std::pair<int, int>> changedCells;
+
             for( int r = 0; r < rows; ++r )
             {
                 nlohmann::json row = j[r];
                 int cols = std::min( (int) row.size(), grid->GetNumberCols() );
 
                 for( int c = 0; c < cols; ++c )
-                    grid->SetCellValue( r, c, wxString( row[c].get<std::string>() ) );
+                {
+                    wxString value = wxString( row[c].get<std::string>() );
+
+                    if( grid->GetCellValue( r, c ) != value )
+                    {
+                        grid->SetCellValue( r, c, value );
+                        changedCells.emplace_back( r, c );
+                    }
+                }
+            }
+
+            for( const auto& [row, col] : changedCells )
+            {
+                wxGridEvent evt( grid->GetId(), wxEVT_GRID_CELL_CHANGED, grid, row, col );
+                evt.SetString( grid->GetCellValue( row, col ) );
+                grid->GetEventHandler()->ProcessEvent( evt );
             }
         }
     }
@@ -1297,7 +1731,15 @@ void DIALOG_SHIM::setControlValue( wxWindow* aCtrl, const wxVariant& aValue )
 
 void DIALOG_SHIM::doUndo()
 {
+    flushPendingControlChanges();
+
     if( m_undoStack.empty() )
+        return;
+
+    // Showing the control can change pages, which can record a step or clear the history
+    unsigned id = m_undoStack.back().id;
+
+    if( !showHistoryControl( m_undoStack.back().ctrl ) || m_undoStack.empty() || m_undoStack.back().id != id )
         return;
 
     m_handlingUndoRedo = true;
@@ -1312,7 +1754,14 @@ void DIALOG_SHIM::doUndo()
 
 void DIALOG_SHIM::doRedo()
 {
+    flushPendingControlChanges();
+
     if( m_redoStack.empty() )
+        return;
+
+    unsigned id = m_redoStack.back().id;
+
+    if( !showHistoryControl( m_redoStack.back().ctrl ) || m_redoStack.empty() || m_redoStack.back().id != id )
         return;
 
     m_handlingUndoRedo = true;
@@ -1334,15 +1783,52 @@ void DIALOG_SHIM::OnPaint( wxPaintEvent &event )
         SelectAllInTextCtrls( GetChildren() );
         registerUndoRedoHandlers( GetChildren() );
 
-        if( m_initialFocusTarget )
-            KIPLATFORM::UI::ForceFocus( m_initialFocusTarget );
-        else
-            KIPLATFORM::UI::ForceFocus( this );     // Focus the dialog itself
+        forceInitialFocus();
 
         m_firstPaintEvent = false;
     }
 
     event.Skip();
+}
+
+
+void DIALOG_SHIM::forceInitialFocus()
+{
+    // Skip targets that can't take focus (e.g. hidden on a notebook page) so ESC still works
+    if( m_initialFocusTarget && m_initialFocusTarget->IsShownOnScreen()
+            && m_initialFocusTarget->CanAcceptFocus() )
+    {
+        KIPLATFORM::UI::ForceFocus( m_initialFocusTarget );
+    }
+    else
+    {
+        KIPLATFORM::UI::ForceFocus( this );
+    }
+}
+
+
+void DIALOG_SHIM::OnActivate( wxActivateEvent& aEvent )
+{
+    // Null FindFocus() means focus landed on a non-wx element (WM title bar, GTK tab strip)
+    // where ESC never reaches OnCharHook; defer via CallAfter since GTK reports null transiently
+    if( aEvent.GetActive() && !m_firstPaintEvent )
+    {
+        wxWeakRef<DIALOG_SHIM> self( this );
+
+        CallAfter(
+                [self]()
+                {
+                    DIALOG_SHIM* dlg = self;
+
+                    if( dlg && KIPLATFORM::UI::IsWindowActive( dlg )
+                            && wxWindow::FindFocus() == nullptr )
+                    {
+                        dlg->forceInitialFocus();
+                    }
+                } );
+    }
+
+    aEvent.Skip();
 }
 
 
@@ -1417,6 +1903,13 @@ int DIALOG_SHIM::ShowQuasiModal()
     // quasi-modal: disable only my "optimal" parent
     m_qmodal_parent_disabler = new WINDOW_DISABLER( parent );
 
+    // When alt-tabbing away from KiCad and back, the OS may activate the disabled parent
+    // window instead of this quasi-modal dialog. Listen for that activation so we can
+    // redirect focus back to the dialog, preventing the "stuck" state where the user can
+    // see the disabled parent but can't reach the dialog to dismiss it.
+    m_qmodal_parent = parent;
+    bindParentActivate();
+
     // Apple in its infinite wisdom will raise a disabled window before even passing
     // us the event, so we have no way to stop it.  Instead, we must set an order on
     // the windows so that the quasi-modal will be pushed in front of the disabled
@@ -1434,7 +1927,10 @@ int DIALOG_SHIM::ShowQuasiModal()
     event_loop.Run();
 
     m_qmodal_showing = false;
-    focusParentCanvas();
+
+    unbindParentActivate();
+
+    focusParentCanvas( true );
 
     return GetReturnCode();
 }
@@ -1444,6 +1940,10 @@ void DIALOG_SHIM::PrepareForModalSubDialog()
 {
     if( m_qmodal_parent_disabler )
         m_qmodal_parent_disabler->SuspendForTrueModal();
+
+    // The parent is re-enabled while a true-modal child runs, so the activation redirect must
+    // stand down to avoid raising this dialog on top of that child.
+    unbindParentActivate( false );
 }
 
 
@@ -1451,6 +1951,8 @@ void DIALOG_SHIM::CleanupAfterModalSubDialog()
 {
     if( m_qmodal_parent_disabler )
         m_qmodal_parent_disabler->ResumeAfterTrueModal();
+
+    bindParentActivate();
 }
 
 
@@ -1479,28 +1981,12 @@ void DIALOG_SHIM::EndQuasiModal( int retCode )
             m_qmodal_loop->ScheduleExit( 0 );
     }
 
+    unbindParentActivate();
+
     delete m_qmodal_parent_disabler;
     m_qmodal_parent_disabler = nullptr;
 
     Show( false );
-}
-
-
-void DIALOG_SHIM::resetUndoRedoForNewContent( wxWindowList& aChildren )
-{
-    m_undoStack.clear();
-    m_redoStack.clear();
-    m_currentValues.clear();
-    registerUndoRedoHandlers( aChildren );
-}
-
-
-void DIALOG_SHIM::unregisterUnitBinders( wxWindow* aWindow )
-{
-    m_unitBinders.erase( aWindow );
-
-    for( wxWindow* child : aWindow->GetChildren() )
-        unregisterUnitBinders( child );
 }
 
 
@@ -1571,6 +2057,44 @@ void DIALOG_SHIM::onChildSetFocus( wxFocusEvent& aEvent )
     }
 
     aEvent.Skip();
+}
+
+
+void DIALOG_SHIM::onParentActivate( wxActivateEvent& aEvent )
+{
+    // When alt-tabbing back to KiCad, the OS may activate the disabled parent window instead
+    // of the quasi-modal dialog. When that happens, raise the dialog and give it focus so the
+    // user isn't stuck staring at a disabled window with no way to reach the dialog.
+    if( aEvent.GetActive() && m_qmodal_showing && !m_isClosing )
+    {
+        Raise();
+        SetFocus();
+    }
+
+    aEvent.Skip();
+}
+
+
+void DIALOG_SHIM::bindParentActivate()
+{
+    if( m_qmodal_parent && !m_qmodal_parent_activate_bound )
+    {
+        m_qmodal_parent->Bind( wxEVT_ACTIVATE, &DIALOG_SHIM::onParentActivate, this );
+        m_qmodal_parent_activate_bound = true;
+    }
+}
+
+
+void DIALOG_SHIM::unbindParentActivate( bool aForget )
+{
+    if( m_qmodal_parent && m_qmodal_parent_activate_bound )
+    {
+        m_qmodal_parent->Unbind( wxEVT_ACTIVATE, &DIALOG_SHIM::onParentActivate, this );
+        m_qmodal_parent_activate_bound = false;
+    }
+
+    if( aForget )
+        m_qmodal_parent = nullptr;
 }
 
 
@@ -1802,4 +2326,13 @@ static void recursiveDescent( wxSizer* aSizer, std::map<int, wxString>& aLabels 
 void DIALOG_SHIM::SetupStandardButtons( std::map<int, wxString> aLabels )
 {
     recursiveDescent( GetSizer(), aLabels );
+}
+
+
+void DIALOG_SHIM::EndDialogShim( int aReturnCode )
+{
+    if( IsQuasiModal() )
+        EndQuasiModal( aReturnCode );
+    else
+        EndDialog( aReturnCode );       // Call the default handler for modal and mode-less dialogs.
 }

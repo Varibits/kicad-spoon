@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef QA_API_E2E_UTILS_H
@@ -38,10 +38,7 @@
 #include <unistd.h>
 #endif
 
-#include <nng/nng.h>
-#include <nng/protocol/reqrep0/req.h>
-
-#include <import_export.h>
+#include <api/api_client.h>
 #include <api/api_utils.h>
 #include <api/common/envelope.pb.h>
 #include <api/common/commands/base_commands.pb.h>
@@ -111,67 +108,10 @@ private:
 class API_TEST_CLIENT
 {
 public:
-    API_TEST_CLIENT()
-    {
-        int ret = nng_req0_open( &m_socket );
+    API_TEST_CLIENT() : m_client( 10000 ) {}
 
-        if( ret == 0 )
-        {
-            m_isOpen = true;
-            nng_socket_set_ms( m_socket, NNG_OPT_RECVTIMEO, 10000 );
-            nng_socket_set_ms( m_socket, NNG_OPT_SENDTIMEO, 10000 );
-        }
-        else
-        {
-            m_lastError =
-                    wxString::Format( wxS( "nng_req0_open failed: %s" ), wxString::FromUTF8( nng_strerror( ret ) ) );
-        }
-    }
-
-    ~API_TEST_CLIENT()
-    {
-        if( m_isOpen )
-            nng_close( m_socket );
-    }
-
-    bool Connect( const wxString& aSocketUrl )
-    {
-        if( !m_isOpen )
-            return false;
-
-        if( m_isConnected )
-            return true;
-
-        int ret = nng_dial( m_socket, aSocketUrl.ToStdString().c_str(), nullptr, 0 );
-
-        if( ret != 0 )
-        {
-            m_lastError = wxString::Format( wxS( "nng_dial failed: %s" ), wxString::FromUTF8( nng_strerror( ret ) ) );
-            return false;
-        }
-
-        m_isConnected = true;
-        return true;
-    }
-
-    void Disconnect()
-    {
-        if( m_isOpen )
-        {
-            nng_close( m_socket );
-            m_isOpen = false;
-            m_isConnected = false;
-
-            int ret = nng_req0_open( &m_socket );
-
-            if( ret == 0 )
-            {
-                m_isOpen = true;
-                nng_socket_set_ms( m_socket, NNG_OPT_RECVTIMEO, 10000 );
-                nng_socket_set_ms( m_socket, NNG_OPT_SENDTIMEO, 10000 );
-            }
-        }
-    }
+    bool Connect( const wxString& aSocketUrl ) { return m_client.Connect( aSocketUrl ); }
+    void Disconnect() { m_client.Disconnect(); }
 
     const wxString& LastError() const { return m_lastError; }
 
@@ -180,7 +120,7 @@ public:
         kiapi::common::commands::Ping ping;
         kiapi::common::ApiResponse    response;
 
-        if( !sendCommand( ping, &response ) )
+        if( !send( ping, response ) )
             return false;
 
         if( aStatusOut )
@@ -194,7 +134,7 @@ public:
         kiapi::common::commands::GetVersion request;
         kiapi::common::ApiResponse          response;
 
-        if( !sendCommand( request, &response ) )
+        if( !send( request, response ) )
             return false;
 
         if( response.status().status() != kiapi::common::AS_OK )
@@ -223,7 +163,39 @@ public:
 
         kiapi::common::ApiResponse response;
 
-        if( !sendCommand( request, &response ) )
+        if( !send( request, response ) )
+            return false;
+
+        if( response.status().status() != kiapi::common::AS_OK )
+        {
+            m_lastError = response.status().error_message();
+            return false;
+        }
+
+        kiapi::common::commands::OpenDocumentResponse openResponse;
+
+        if( !response.message().UnpackTo( &openResponse ) )
+        {
+            m_lastError = wxS( "Failed to unpack OpenDocumentResponse" );
+            return false;
+        }
+
+        if( aDocument )
+            *aDocument = openResponse.document();
+
+        return true;
+    }
+
+    bool CreateDocument( const wxString& aPath, kiapi::common::types::DocumentType aType,
+                         kiapi::common::types::DocumentSpecifier* aDocument = nullptr )
+    {
+        kiapi::common::commands::CreateDocument request;
+        request.set_type( aType );
+        request.set_path( aPath.ToStdString() );
+
+        kiapi::common::ApiResponse response;
+
+        if( !send( request, response ) )
             return false;
 
         if( response.status().status() != kiapi::common::AS_OK )
@@ -261,7 +233,7 @@ public:
 
         kiapi::common::ApiResponse response;
 
-        if( !sendCommand( request, &response ) )
+        if( !send( request, response ) )
             return false;
 
         if( response.status().status() != kiapi::common::AS_OK )
@@ -299,7 +271,7 @@ public:
 
         kiapi::common::ApiResponse response;
 
-        if( !sendCommand( request, &response ) )
+        if( !send( request, response ) )
         {
             m_lastError = wxS( "Failed to send command" );
             return false;
@@ -341,6 +313,68 @@ public:
         return true;
     }
 
+    /**
+     * Fetch all footprints and deserialize the one whose reference designator matches aReference.
+     * Returns false (with @a m_lastError set) if not found or on a transport failure.
+     */
+    bool GetFootprintByReference( const kiapi::common::types::DocumentSpecifier& aDocument, const wxString& aReference,
+                                  FOOTPRINT* aFootprint )
+    {
+        wxCHECK( aFootprint, false );
+
+        kiapi::common::commands::GetItems request;
+        *request.mutable_header()->mutable_document() = aDocument;
+        request.add_types( kiapi::common::types::KOT_PCB_FOOTPRINT );
+
+        kiapi::common::ApiResponse response;
+
+        if( !send( request, response ) )
+        {
+            m_lastError = wxS( "Failed to send command" );
+            return false;
+        }
+
+        if( response.status().status() != kiapi::common::AS_OK )
+        {
+            m_lastError = response.status().error_message();
+            return false;
+        }
+
+        kiapi::common::commands::GetItemsResponse itemsResponse;
+
+        if( !response.message().UnpackTo( &itemsResponse ) )
+        {
+            m_lastError = wxS( "Failed to unpack GetItemsResponse" );
+            return false;
+        }
+
+        if( itemsResponse.status() != kiapi::common::types::IRS_OK )
+        {
+            m_lastError = wxString::Format( wxS( "GetItems returned non-OK status: %s" ),
+                                            magic_enum::enum_name( itemsResponse.status() ) );
+            return false;
+        }
+
+        for( const google::protobuf::Any& item : itemsResponse.items() )
+        {
+            FOOTPRINT candidate( nullptr );
+
+            if( !candidate.Deserialize( item ) )
+                continue;
+
+            const PCB_FIELD* reference = std::as_const( candidate ).GetField( FIELD_T::REFERENCE );
+
+            if( reference && reference->GetText() == aReference )
+            {
+                *aFootprint = std::move( candidate );
+                return true;
+            }
+        }
+
+        m_lastError = wxS( "No footprint with reference " ) + aReference;
+        return false;
+    }
+
     bool CloseDocument( const kiapi::common::types::DocumentSpecifier* aDocument,
                         kiapi::common::ApiStatusCode*                  aStatus = nullptr )
     {
@@ -351,7 +385,7 @@ public:
 
         kiapi::common::ApiResponse response;
 
-        if( !sendCommand( request, &response ) )
+        if( !send( request, response ) )
         {
             m_lastError = wxS( "Failed to send command" );
             return false;
@@ -366,6 +400,42 @@ public:
         return true;
     }
 
+    bool CloseAllDocuments()
+    {
+        kiapi::common::commands::CloseAllDocuments request;
+        kiapi::common::ApiResponse                 response;
+
+        if( !send( request, response ) )
+            return false;
+
+        if( response.status().status() != kiapi::common::AS_OK )
+        {
+            m_lastError = response.status().error_message();
+            return false;
+        }
+
+        return true;
+    }
+
+    bool SaveDocument( const kiapi::common::types::DocumentSpecifier& aDocument )
+    {
+        kiapi::common::commands::SaveDocument request;
+        *request.mutable_document() = aDocument;
+
+        kiapi::common::ApiResponse response;
+
+        if( !send( request, response ) )
+            return false;
+
+        if( response.status().status() != kiapi::common::AS_OK )
+        {
+            m_lastError = response.status().error_message();
+            return false;
+        }
+
+        return true;
+    }
+
     /**
      * Send an arbitrary job request and receive a RunJobResponse.
      */
@@ -374,7 +444,7 @@ public:
     {
         kiapi::common::ApiResponse apiResponse;
 
-        if( !sendCommand( aJobRequest, &apiResponse ) )
+        if( !send( aJobRequest, apiResponse ) )
             return false;
 
         if( apiResponse.status().status() != kiapi::common::AS_OK )
@@ -395,74 +465,23 @@ public:
     template <typename T>
     bool SendCommand( const T& aMessage, kiapi::common::ApiResponse* aResponse )
     {
-        return sendCommand( aMessage, aResponse );
+        return send( aMessage, *aResponse );
     }
 
 private:
-    template <typename T>
-    bool sendCommand( const T& aMessage, kiapi::common::ApiResponse* aResponse )
+    bool send( const google::protobuf::Message& aRequest, kiapi::common::ApiResponse& aResponse )
     {
-        if( !m_isConnected )
+        if( !m_client.Send( aRequest, aResponse, "kicad.qa" ) )
         {
-            m_lastError = wxS( "API client is not connected" );
-            return false;
-        }
-
-        kiapi::common::ApiRequest request;
-        request.mutable_header()->set_client_name( "kicad.qa" );
-
-        if( !request.mutable_message()->PackFrom( aMessage ) )
-        {
-            m_lastError = wxS( "Failed to pack command into ApiRequest" );
-            return false;
-        }
-
-        std::string requestStr = request.SerializeAsString();
-        void*       sendBuf = nng_alloc( requestStr.size() );
-
-        if( !sendBuf )
-        {
-            m_lastError = wxS( "nng_alloc failed" );
-            return false;
-        }
-
-        memcpy( sendBuf, requestStr.data(), requestStr.size() );
-
-        int ret = nng_send( m_socket, sendBuf, requestStr.size(), NNG_FLAG_ALLOC );
-
-        if( ret != 0 )
-        {
-            m_lastError = wxString::Format( wxS( "nng_send failed: %s" ), wxString::FromUTF8( nng_strerror( ret ) ) );
-            return false;
-        }
-
-        char*  reply = nullptr;
-        size_t replySize = 0;
-
-        ret = nng_recv( m_socket, &reply, &replySize, NNG_FLAG_ALLOC );
-
-        if( ret != 0 )
-        {
-            m_lastError = wxString::Format( wxS( "nng_recv failed: %s" ), wxString::FromUTF8( nng_strerror( ret ) ) );
-            return false;
-        }
-
-        std::string responseStr( reply, replySize );
-        nng_free( reply, replySize );
-
-        if( !aResponse->ParseFromString( responseStr ) )
-        {
-            m_lastError = wxS( "Failed to parse reply from KiCad" );
+            m_lastError = m_client.GetLastError();
             return false;
         }
 
         return true;
     }
 
-    nng_socket m_socket;
-    bool       m_isOpen = false;
-    bool       m_isConnected = false;
-    wxString   m_lastError;
+    KICAD_API_CLIENT m_client;
+    wxString         m_lastError;
 };
 
 
@@ -494,10 +513,16 @@ public:
         if( m_ready )
         {
             if( isProcessAlive() )
+            {
+                // A new testcase is starting up, make sure old things are closed
+                Client().CloseAllDocuments();
                 return true;
+            }
 
             m_ready = false;
         }
+
+        BOOST_TEST_MESSAGE( "Starting API server with CLI path: " << aCliPath );
 
         if( !startServerProcess( aCliPath, aError ) )
             return false;
@@ -756,8 +781,12 @@ public:
         m_cliPath = wxString::FromUTF8( QA_KICAD_CLI_PATH );
     }
 
-    ~API_SERVER_E2E_FIXTURE() = default;
+    ~API_SERVER_E2E_FIXTURE()
+    {
+        API_SERVER_MANAGER::Instance().Client().CloseAllDocuments();
+    }
 
+    /// Starts the API server if not already running.  If running, closes any open documents.
     bool Start( const wxString& aCliPathOverride = wxString() )
     {
         wxString cliPath = aCliPathOverride.IsEmpty() ? m_cliPath : aCliPathOverride;

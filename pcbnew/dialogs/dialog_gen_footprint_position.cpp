@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /*
@@ -35,14 +31,13 @@
 #include <confirm.h>
 #include <pcb_edit_frame.h>
 #include <project/project_file.h>
-#include <bitmaps.h>
 #include <reporter.h>
 #include <tools/board_editor_control.h>
 #include <wildcards_and_files_ext.h>
 #include <kiface_base.h>
 #include <string_utils.h>
 #include <widgets/wx_html_report_panel.h>
-#include <widgets/std_bitmap_button.h>
+#include <widgets/wx_dirpickerctrl.h>
 #include <exporters/place_file_exporter.h>
 #include "gerber_placefile_writer.h"
 #include <jobs/job_export_pcb_pos.h>
@@ -56,7 +51,18 @@ DIALOG_GEN_FOOTPRINT_POSITION::DIALOG_GEN_FOOTPRINT_POSITION( PCB_EDIT_FRAME* aE
     m_messagesPanel->SetFileName( Prj().GetProjectPath() + wxT( "report.txt" ) );
     m_messagesPanel->MsgPanelSetMinSize( wxSize( -1, 160 ) );
 
-    m_browseButton->SetBitmap( KiBitmapBundle( BITMAPS::small_folder ) );
+    m_outputPath->SetupPathHandlers(
+            [&]( const wxString& aRawPath )
+            {
+                std::function<bool( wxString* )> textResolver =
+                        [&]( wxString* token ) -> bool
+                        {
+                            return m_editFrame->GetBoard()->ResolveTextVar( token, 0 );
+                        };
+
+                return ExpandPathVariables( aRawPath, &Prj(), &textResolver );
+            },
+            Prj().GetProjectPath() );
 
     m_variantChoiceCtrl->Append( m_editFrame->GetBoard()->GetVariantNamesForUI() );
 
@@ -97,7 +103,7 @@ DIALOG_GEN_FOOTPRINT_POSITION::DIALOG_GEN_FOOTPRINT_POSITION( JOB_EXPORT_PCB_POS
 {
     SetTitle( m_job->GetSettingsDialogTitle() );
 
-    m_browseButton->Hide();
+    m_outputPath->HideBrowseButton();
     m_units = m_job->m_units == JOB_EXPORT_PCB_POS::UNITS::INCH ? EDA_UNITS::INCH : EDA_UNITS::MM;
     m_staticTextDir->SetLabel( _( "Output file:" ) );
 
@@ -121,7 +127,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::TransferDataToWindow()
 {
     if( m_job )
     {
-        m_outputDirectoryName->SetValue( m_job->GetConfiguredOutputPath() );
+        m_outputPath->SetPath( m_job->GetConfiguredOutputPath() );
 
         m_unitsCtrl->SetSelection( static_cast<int>( m_job->m_units ) );
         m_singleFile->SetValue( m_job->m_singleFile );
@@ -153,97 +159,66 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::TransferDataToWindow()
 }
 
 
+JOB_EXPORT_PCB_POS::FORMAT DIALOG_GEN_FOOTPRINT_POSITION::selectedFormat() const
+{
+    return static_cast<JOB_EXPORT_PCB_POS::FORMAT>( m_formatCtrl->GetSelection() );
+}
+
+
+void DIALOG_GEN_FOOTPRINT_POSITION::updateOptionCheckbox( wxUpdateUIEvent& aEvent, bool aSupported )
+{
+    if( !aSupported )
+        static_cast<wxCheckBox*>( aEvent.GetEventObject() )->SetValue( false );
+
+    aEvent.Enable( aSupported );
+}
+
+
 void DIALOG_GEN_FOOTPRINT_POSITION::onUpdateUIUnits( wxUpdateUIEvent& event )
 {
-    m_unitsLabel->Enable( m_formatCtrl->GetSelection() != 2 );
-    m_unitsCtrl->Enable( m_formatCtrl->GetSelection() != 2 );
+    bool textFormat = selectedFormat() != JOB_EXPORT_PCB_POS::FORMAT::GERBER;
+
+    m_unitsLabel->Enable( textFormat );
+    m_unitsCtrl->Enable( textFormat );
 }
 
 
 void DIALOG_GEN_FOOTPRINT_POSITION::onUpdateUIFileOpt( wxUpdateUIEvent& event )
 {
-    m_singleFile->Enable( m_formatCtrl->GetSelection() != 2 );
+    m_singleFile->Enable( selectedFormat() != JOB_EXPORT_PCB_POS::FORMAT::GERBER );
 }
 
 
 void DIALOG_GEN_FOOTPRINT_POSITION::onUpdateUIOnlySMD( wxUpdateUIEvent& event )
 {
-    if( m_formatCtrl->GetSelection() == 2 )
-    {
-        m_onlySMD->SetValue( false );
-        m_onlySMD->Enable( false );
-    }
-    else
-    {
-        m_onlySMD->Enable( true );
-    }
+    JOB_EXPORT_PCB_POS::FILTER filter = JOB_EXPORT_PCB_POS::FILTER::SMD_ONLY;
+
+    updateOptionCheckbox( event, JOB_EXPORT_PCB_POS::FormatSupportsFilter( selectedFormat(), filter ) );
 }
 
 
 void DIALOG_GEN_FOOTPRINT_POSITION::onUpdateUInegXcoord( wxUpdateUIEvent& event )
 {
-    if( m_formatCtrl->GetSelection() == 2 )
-    {
-        m_negateXcb->SetValue( false );
-        m_negateXcb->Enable( false );
-    }
-    else
-    {
-        m_negateXcb->Enable( true );
-    }
+    updateOptionCheckbox( event, selectedFormat() != JOB_EXPORT_PCB_POS::FORMAT::GERBER );
 }
+
 
 void DIALOG_GEN_FOOTPRINT_POSITION::onUpdateUIExcludeTH( wxUpdateUIEvent& event )
 {
-    if( m_formatCtrl->GetSelection() == 2 )
-    {
-        if( event.GetEventObject() == m_excludeTH )
-            m_excludeTH->SetValue( false );
-        else if( event.GetEventObject() == m_excludeDNP )
-            m_excludeDNP->SetValue( false );
-        else if( event.GetEventObject() == m_excludeBOM )
-            m_excludeBOM->SetValue( false );
+    JOB_EXPORT_PCB_POS::FILTER filter = JOB_EXPORT_PCB_POS::FILTER::EXCLUDE_TH;
 
-        event.Enable( false );
-    }
-    else
-    {
-        event.Enable( true );
-    }
+    if( event.GetEventObject() == m_excludeDNP )
+        filter = JOB_EXPORT_PCB_POS::FILTER::EXCLUDE_DNP;
+    else if( event.GetEventObject() == m_excludeBOM )
+        filter = JOB_EXPORT_PCB_POS::FILTER::EXCLUDE_BOM;
+
+    updateOptionCheckbox( event, JOB_EXPORT_PCB_POS::FormatSupportsFilter( selectedFormat(), filter ) );
 }
 
 
 void DIALOG_GEN_FOOTPRINT_POSITION::onUpdateUIincludeBoardEdge( wxUpdateUIEvent& event )
 {
-    m_cbIncludeBoardEdge->Enable( m_formatCtrl->GetSelection() == 2 );
-}
-
-
-void DIALOG_GEN_FOOTPRINT_POSITION::onOutputDirectoryBrowseClicked( wxCommandEvent& event )
-{
-    // Build the absolute path of current output directory to preselect it in the file browser.
-    wxString path = ExpandEnvVarSubstitutions( m_outputDirectoryName->GetValue(), &Prj() );
-    path = Prj().AbsolutePath( path );
-
-    wxDirDialog dirDialog( this, _( "Select Output Directory" ), path );
-
-    if( dirDialog.ShowModal() == wxID_CANCEL )
-        return;
-
-    wxFileName dirName = wxFileName::DirName( dirDialog.GetPath() );
-
-    if( IsOK( this, _( "Use a relative path?" ) ) )
-    {
-        wxString boardFilePath = ( (wxFileName) m_editFrame->GetBoard()->GetFileName() ).GetPath();
-
-        if( !dirName.MakeRelativeTo( boardFilePath ) )
-        {
-            DisplayErrorMessage( this, _( "Cannot make path relative (target volume different from board "
-                                          "file volume)!" ) );
-        }
-    }
-
-    m_outputDirectoryName->SetValue( dirName.GetFullPath() );
+    m_cbIncludeBoardEdge->Enable( selectedFormat() == JOB_EXPORT_PCB_POS::FORMAT::GERBER );
 }
 
 
@@ -253,21 +228,21 @@ void DIALOG_GEN_FOOTPRINT_POSITION::onGenerate( wxCommandEvent& event )
     {
         m_units  = m_unitsCtrl->GetSelection() == 0 ? EDA_UNITS::INCH : EDA_UNITS::MM;
 
-        m_outputDirectory = m_outputDirectoryName->GetValue();
+        m_outputDirectory = m_outputPath->GetResolvedPath();
         // Keep unix directory format convention in cfg files
         m_outputDirectory.Replace( wxT( "\\" ), wxT( "/" ) );
 
-        if( m_formatCtrl->GetSelection() == 2 )
+        if( selectedFormat() == JOB_EXPORT_PCB_POS::FORMAT::GERBER )
             CreateGerberFiles();
         else
             CreateAsciiFiles();
     }
     else
     {
-        m_job->SetConfiguredOutputPath( m_outputDirectoryName->GetValue() );
+        m_job->SetConfiguredOutputPath( m_outputPath->GetPath() );
         m_job->m_units = m_unitsCtrl->GetSelection() == 0 ? JOB_EXPORT_PCB_POS::UNITS::INCH
                                                           : JOB_EXPORT_PCB_POS::UNITS::MM;
-        m_job->m_format = static_cast<JOB_EXPORT_PCB_POS::FORMAT>( m_formatCtrl->GetSelection() );
+        m_job->m_format = selectedFormat();
         m_job->m_side = JOB_EXPORT_PCB_POS::SIDE::BOTH;
         m_job->m_singleFile = m_singleFile->GetValue();
         m_job->m_gerberBoardEdge = m_cbIncludeBoardEdge->GetValue();
@@ -301,7 +276,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateGerberFiles()
             };
 
     wxString path = m_outputDirectory;
-    path = ExpandTextVars( path, &textResolver );
+    path = ExpandTextVars( path, &textResolver, INTERNAL );
     path = ExpandEnvVarSubstitutions( path, &Prj() );
 
     wxFileName outputDir = wxFileName::DirName( path );
@@ -328,7 +303,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateGerberFiles()
     wxString                filename = exporter.GetPlaceFileName( fn.GetFullPath(), F_Cu );
 
     int fpcount = exporter.CreatePlaceFile( filename, F_Cu, m_cbIncludeBoardEdge->GetValue(),
-                                            m_excludeDNP->GetValue(), ExcludeBOM() );
+                                            ExcludeDNP(), ExcludeBOM() );
 
     if( fpcount < 0 )
     {
@@ -350,7 +325,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateGerberFiles()
     filename = exporter.GetPlaceFileName( fn.GetFullPath(), B_Cu );
 
     fpcount = exporter.CreatePlaceFile( filename, B_Cu, m_cbIncludeBoardEdge->GetValue(),
-                                        m_excludeDNP->GetValue(), ExcludeBOM() );
+                                        ExcludeDNP(), ExcludeBOM() );
 
     if( fpcount < 0 )
     {
@@ -382,7 +357,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateAsciiFiles()
     BOARD*     brd = m_editFrame->GetBoard();
     wxString   msg;
     bool       singleFile = OneFileOnly();
-    bool       useCSVfmt = m_formatCtrl->GetSelection() == 1;
+    bool       useCSVfmt = selectedFormat() == JOB_EXPORT_PCB_POS::FORMAT::CSV;
     bool       useAuxOrigin = m_useDrillPlaceOrigin->GetValue();
     int        fullcount = 0;
     int        topSide = true;
@@ -418,7 +393,7 @@ bool DIALOG_GEN_FOOTPRINT_POSITION::CreateAsciiFiles()
             };
 
     wxString path = m_outputDirectory;
-    path = ExpandTextVars( path, &textResolver );
+    path = ExpandTextVars( path, &textResolver, INTERNAL );
     path = ExpandEnvVarSubstitutions( path, &Prj() );
 
     wxFileName outputDir = wxFileName::DirName( path );
@@ -592,7 +567,11 @@ int BOARD_EDITOR_CONTROL::GenFootprintsReport( const TOOL_EVENT& aEvent )
     wxFileName fn;
 
     wxString    boardFilePath = ( (wxFileName) board->GetFileName() ).GetPath();
+#ifdef __WXMAC__
+    wxDirDialog dirDialog( m_frame, _( "Select Output Folder" ), boardFilePath );
+#else
     wxDirDialog dirDialog( m_frame, _( "Select Output Directory" ), boardFilePath );
+#endif
 
     if( dirDialog.ShowModal() == wxID_CANCEL )
         return 0;

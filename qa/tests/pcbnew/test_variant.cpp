@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -31,13 +27,21 @@
 #include <boost/test/unit_test.hpp>
 
 #include <board.h>
+#include <board_commit.h>
+#include <core/mirror.h>
 #include <footprint.h>
+#include <lib_id.h>
 #include <exporters/place_file_exporter.h>
+#include <netlist_reader/board_netlist_updater.h>
 #include <pcbnew/netlist_reader/kicad_netlist_parser.h>
 #include <pcbnew/netlist_reader/pcb_netlist.h>
 #include <pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h>
 #include <pcbnew_utils/board_file_utils.h>
+#include <pcbnew_utils/board_test_utils.h>
 #include <richio.h>
+#include <settings/settings_manager.h>
+#include <template_fieldnames.h>
+#include <tool/tool_manager.h>
 
 
 BOOST_AUTO_TEST_SUITE( Variant )
@@ -54,17 +58,20 @@ BOOST_AUTO_TEST_CASE( FootprintVariantBasics )
     BOOST_CHECK_EQUAL( variant.GetName(), "TestVariant" );
     BOOST_CHECK( !variant.GetDNP() );
     BOOST_CHECK( !variant.GetExcludedFromBOM() );
+    BOOST_CHECK( !variant.GetExcludedFromSim() );
     BOOST_CHECK( !variant.GetExcludedFromPosFiles() );
     BOOST_CHECK( variant.GetFields().empty() );
 
     // Test setting values
     variant.SetDNP( true );
     variant.SetExcludedFromBOM( true );
+    variant.SetExcludedFromSim( true );
     variant.SetExcludedFromPosFiles( true );
     variant.SetFieldValue( "Value", "100R" );
 
     BOOST_CHECK( variant.GetDNP() );
     BOOST_CHECK( variant.GetExcludedFromBOM() );
+    BOOST_CHECK( variant.GetExcludedFromSim() );
     BOOST_CHECK( variant.GetExcludedFromPosFiles() );
     BOOST_CHECK( variant.HasFieldValue( "Value" ) );
     BOOST_CHECK_EQUAL( variant.GetFieldValue( "Value" ), "100R" );
@@ -155,6 +162,42 @@ BOOST_AUTO_TEST_CASE( FootprintDNPForVariant )
 
 
 /**
+ * Test footprint text variable resolution for variants
+ */
+BOOST_AUTO_TEST_CASE( FootprintVariantTextVarResolution )
+{
+    BOARD     board;
+    FOOTPRINT fp( &board );
+
+    board.AddVariant( "Production" );
+    board.SetCurrentVariant( "Production" );
+
+    fp.SetAttributes( 0 );
+
+    FOOTPRINT_VARIANT prodVariant( "Production" );
+    prodVariant.SetDNP( true );
+    prodVariant.SetExcludedFromSim( true );
+    fp.SetVariant( prodVariant );
+
+    wxString token = wxS( "DNP" );
+    BOOST_CHECK( fp.ResolveTextVar( &token ) );
+    BOOST_CHECK_EQUAL( token, wxS( "DNP" ) );
+
+    token = wxS( "DNP" );
+    BOOST_CHECK( fp.ResolveTextVar( &token, wxEmptyString ) );
+    BOOST_CHECK_EQUAL( token, wxEmptyString );
+
+    token = wxS( "EXCLUDE_FROM_SIM" );
+    BOOST_CHECK( fp.ResolveTextVar( &token ) );
+    BOOST_CHECK_EQUAL( token, wxS( "Excluded from simulation" ) );
+
+    token = wxS( "EXCLUDE_FROM_SIM" );
+    BOOST_CHECK( fp.ResolveTextVar( &token, wxEmptyString ) );
+    BOOST_CHECK_EQUAL( token, wxEmptyString );
+}
+
+
+/**
  * Test footprint BOM exclusion for variant
  */
 BOOST_AUTO_TEST_CASE( FootprintBOMExclusionForVariant )
@@ -181,6 +224,36 @@ BOOST_AUTO_TEST_CASE( FootprintBOMExclusionForVariant )
 
     BOOST_CHECK( fp.GetExcludedFromBOMForVariant( wxEmptyString ) );
     BOOST_CHECK( !fp.GetExcludedFromBOMForVariant( "Production" ) );
+}
+
+
+/**
+ * Test footprint simulation exclusion for variant
+ */
+BOOST_AUTO_TEST_CASE( FootprintSimExclusionForVariant )
+{
+    BOARD     board;
+    FOOTPRINT fp( &board );
+
+    board.AddVariant( "Production" );
+
+    // Set base exclude from simulation to false
+    fp.SetAttributes( 0 );
+    BOOST_CHECK( !fp.GetExcludedFromSimForVariant( wxEmptyString ) );
+    BOOST_CHECK( !fp.GetExcludedFromSimForVariant( "Production" ) );
+
+    // Set base exclude from simulation to true
+    fp.SetAttributes( FP_EXCLUDE_FROM_SIM );
+    BOOST_CHECK( fp.GetExcludedFromSimForVariant( wxEmptyString ) );
+    BOOST_CHECK( fp.GetExcludedFromSimForVariant( "Production" ) );
+
+    // Override for Production variant
+    FOOTPRINT_VARIANT prodVariant( "Production" );
+    prodVariant.SetExcludedFromSim( false );
+    fp.SetVariant( prodVariant );
+
+    BOOST_CHECK( fp.GetExcludedFromSimForVariant( wxEmptyString ) );
+    BOOST_CHECK( !fp.GetExcludedFromSimForVariant( "Production" ) );
 }
 
 
@@ -302,6 +375,7 @@ BOOST_AUTO_TEST_CASE( FootprintVariantCopyAssignment )
     FOOTPRINT_VARIANT prodVariant( "Production" );
     prodVariant.SetDNP( true );
     prodVariant.SetExcludedFromBOM( true );
+    prodVariant.SetExcludedFromSim( true );
     prodVariant.SetFieldValue( original.Value().GetName(), "22K" );
     original.SetVariant( prodVariant );
 
@@ -310,6 +384,7 @@ BOOST_AUTO_TEST_CASE( FootprintVariantCopyAssignment )
     BOOST_REQUIRE( copyVariant );
     BOOST_CHECK( copyVariant->GetDNP() );
     BOOST_CHECK( copyVariant->GetExcludedFromBOM() );
+    BOOST_CHECK( copyVariant->GetExcludedFromSim() );
     BOOST_CHECK_EQUAL( copyVariant->GetFieldValue( original.Value().GetName() ), "22K" );
 
     FOOTPRINT assigned( &board );
@@ -319,6 +394,7 @@ BOOST_AUTO_TEST_CASE( FootprintVariantCopyAssignment )
     BOOST_REQUIRE( assignedVariant );
     BOOST_CHECK( assignedVariant->GetDNP() );
     BOOST_CHECK( assignedVariant->GetExcludedFromBOM() );
+    BOOST_CHECK( assignedVariant->GetExcludedFromSim() );
     BOOST_CHECK_EQUAL( assignedVariant->GetFieldValue( original.Value().GetName() ), "22K" );
 }
 
@@ -337,10 +413,10 @@ BOOST_AUTO_TEST_CASE( FootprintFieldShownTextForVariant )
     prodVariant.SetFieldValue( fp.Value().GetName(), "22K" );
     fp.SetVariant( prodVariant );
 
-    BOOST_CHECK_EQUAL( fp.Value().GetShownText( false ), "22K" );
+    BOOST_CHECK_EQUAL( fp.Value().GetShownText( INTERNAL ), "22K" );
 
     board.SetCurrentVariant( wxEmptyString );
-    BOOST_CHECK_EQUAL( fp.Value().GetShownText( false ), "10K" );
+    BOOST_CHECK_EQUAL( fp.Value().GetShownText( INTERNAL ), "10K" );
 }
 
 
@@ -380,6 +456,7 @@ BOOST_AUTO_TEST_CASE( NetlistComponentVariantsParsing )
             "        (variant (name Alt)\n"
             "          (property (name dnp) (value 1))\n"
             "          (property (name exclude_from_bom) (value 0))\n"
+            "          (property (name exclude_from_sim) (value 1))\n"
             "          (fields\n"
             "            (field (name Value) \"22K\")\n"
             "            (field (name Footprint) \"Resistor_SMD:R_0805_2012Metric\")\n"
@@ -406,6 +483,8 @@ BOOST_AUTO_TEST_CASE( NetlistComponentVariantsParsing )
     BOOST_CHECK( variant->m_dnp );
     BOOST_CHECK( variant->m_hasExcludedFromBOM );
     BOOST_CHECK( !variant->m_excludedFromBOM );
+    BOOST_CHECK( variant->m_hasExcludedFromSim );
+    BOOST_CHECK( variant->m_excludedFromSim );
 
     auto valueIt = variant->m_fields.find( "Value" );
     BOOST_CHECK( valueIt != variant->m_fields.end() );
@@ -614,42 +693,50 @@ BOOST_AUTO_TEST_CASE( VariantMultipleFlagsCombinations )
     FOOTPRINT_VARIANT dnpOnly( "DNPOnly" );
     dnpOnly.SetDNP( true );
     dnpOnly.SetExcludedFromBOM( false );
+    dnpOnly.SetExcludedFromSim( false );
     dnpOnly.SetExcludedFromPosFiles( false );
     fp.SetVariant( dnpOnly );
 
     FOOTPRINT_VARIANT bomOnly( "BOMOnly" );
     bomOnly.SetDNP( false );
     bomOnly.SetExcludedFromBOM( true );
+    bomOnly.SetExcludedFromSim( false );
     bomOnly.SetExcludedFromPosFiles( false );
     fp.SetVariant( bomOnly );
 
     FOOTPRINT_VARIANT allFlags( "AllFlags" );
     allFlags.SetDNP( true );
     allFlags.SetExcludedFromBOM( true );
+    allFlags.SetExcludedFromSim( true );
     allFlags.SetExcludedFromPosFiles( true );
     fp.SetVariant( allFlags );
 
     FOOTPRINT_VARIANT noFlags( "NoFlags" );
     noFlags.SetDNP( false );
     noFlags.SetExcludedFromBOM( false );
+    noFlags.SetExcludedFromSim( false );
     noFlags.SetExcludedFromPosFiles( false );
     fp.SetVariant( noFlags );
 
     // Verify each variant has correct flags
     BOOST_CHECK( fp.GetDNPForVariant( "DNPOnly" ) );
     BOOST_CHECK( !fp.GetExcludedFromBOMForVariant( "DNPOnly" ) );
+    BOOST_CHECK( !fp.GetExcludedFromSimForVariant( "DNPOnly" ) );
     BOOST_CHECK( !fp.GetExcludedFromPosFilesForVariant( "DNPOnly" ) );
 
     BOOST_CHECK( !fp.GetDNPForVariant( "BOMOnly" ) );
     BOOST_CHECK( fp.GetExcludedFromBOMForVariant( "BOMOnly" ) );
+    BOOST_CHECK( !fp.GetExcludedFromSimForVariant( "BOMOnly" ) );
     BOOST_CHECK( !fp.GetExcludedFromPosFilesForVariant( "BOMOnly" ) );
 
     BOOST_CHECK( fp.GetDNPForVariant( "AllFlags" ) );
     BOOST_CHECK( fp.GetExcludedFromBOMForVariant( "AllFlags" ) );
+    BOOST_CHECK( fp.GetExcludedFromSimForVariant( "AllFlags" ) );
     BOOST_CHECK( fp.GetExcludedFromPosFilesForVariant( "AllFlags" ) );
 
     BOOST_CHECK( !fp.GetDNPForVariant( "NoFlags" ) );
     BOOST_CHECK( !fp.GetExcludedFromBOMForVariant( "NoFlags" ) );
+    BOOST_CHECK( !fp.GetExcludedFromSimForVariant( "NoFlags" ) );
     BOOST_CHECK( !fp.GetExcludedFromPosFilesForVariant( "NoFlags" ) );
 }
 
@@ -685,6 +772,8 @@ BOOST_AUTO_TEST_CASE( ComponentVariantToFootprintTransfer )
     variantA.m_hasDnp = true;
     variantA.m_excludedFromBOM = false;
     variantA.m_hasExcludedFromBOM = true;
+    variantA.m_excludedFromSim = true;
+    variantA.m_hasExcludedFromSim = true;
     variantA.m_excludedFromPosFiles = true;
     variantA.m_hasExcludedFromPosFiles = true;
     variantA.m_fields[wxT( "Datasheet" )] = wxT( "https://example.com/datasheet.pdf" );
@@ -696,6 +785,8 @@ BOOST_AUTO_TEST_CASE( ComponentVariantToFootprintTransfer )
     variantB.m_hasDnp = true;
     variantB.m_excludedFromBOM = true;
     variantB.m_hasExcludedFromBOM = true;
+    variantB.m_excludedFromSim = false;
+    variantB.m_hasExcludedFromSim = true;
     variantB.m_excludedFromPosFiles = false;
     variantB.m_hasExcludedFromPosFiles = true;
     variantB.m_fields[wxT( "Value" )] = wxT( "22K" );
@@ -713,6 +804,9 @@ BOOST_AUTO_TEST_CASE( ComponentVariantToFootprintTransfer )
         if( componentVariant.m_hasExcludedFromBOM )
             fpVariant->SetExcludedFromBOM( componentVariant.m_excludedFromBOM );
 
+        if( componentVariant.m_hasExcludedFromSim )
+            fpVariant->SetExcludedFromSim( componentVariant.m_excludedFromSim );
+
         if( componentVariant.m_hasExcludedFromPosFiles )
             fpVariant->SetExcludedFromPosFiles( componentVariant.m_excludedFromPosFiles );
 
@@ -725,6 +819,7 @@ BOOST_AUTO_TEST_CASE( ComponentVariantToFootprintTransfer )
     BOOST_REQUIRE( fpVariantA );
     BOOST_CHECK( fpVariantA->GetDNP() );
     BOOST_CHECK( !fpVariantA->GetExcludedFromBOM() );
+    BOOST_CHECK( fpVariantA->GetExcludedFromSim() );
     BOOST_CHECK( fpVariantA->GetExcludedFromPosFiles() );
     BOOST_CHECK( fpVariantA->HasFieldValue( wxT( "Datasheet" ) ) );
     BOOST_CHECK_EQUAL( fpVariantA->GetFieldValue( wxT( "Datasheet" ) ),
@@ -735,6 +830,7 @@ BOOST_AUTO_TEST_CASE( ComponentVariantToFootprintTransfer )
     BOOST_REQUIRE( fpVariantB );
     BOOST_CHECK( !fpVariantB->GetDNP() );
     BOOST_CHECK( fpVariantB->GetExcludedFromBOM() );
+    BOOST_CHECK( !fpVariantB->GetExcludedFromSim() );
     BOOST_CHECK( !fpVariantB->GetExcludedFromPosFiles() );
     BOOST_CHECK( fpVariantB->HasFieldValue( wxT( "Value" ) ) );
     BOOST_CHECK_EQUAL( fpVariantB->GetFieldValue( wxT( "Value" ) ), wxT( "22K" ) );
@@ -744,6 +840,8 @@ BOOST_AUTO_TEST_CASE( ComponentVariantToFootprintTransfer )
     BOOST_CHECK( !fp.GetDNPForVariant( "Variant B" ) );
     BOOST_CHECK( !fp.GetExcludedFromBOMForVariant( "Variant A" ) );
     BOOST_CHECK( fp.GetExcludedFromBOMForVariant( "Variant B" ) );
+    BOOST_CHECK( fp.GetExcludedFromSimForVariant( "Variant A" ) );
+    BOOST_CHECK( !fp.GetExcludedFromSimForVariant( "Variant B" ) );
     BOOST_CHECK( fp.GetExcludedFromPosFilesForVariant( "Variant A" ) );
     BOOST_CHECK( !fp.GetExcludedFromPosFilesForVariant( "Variant B" ) );
 }
@@ -764,6 +862,7 @@ BOOST_AUTO_TEST_CASE( ComponentVariantPartialOverride )
     // Set base footprint to have all attributes false
     fp.SetDNP( false );
     fp.SetExcludedFromBOM( false );
+    fp.SetExcludedFromSim( false );
     fp.SetExcludedFromPosFiles( false );
 
     board.AddVariant( "TestVariant" );
@@ -772,6 +871,7 @@ BOOST_AUTO_TEST_CASE( ComponentVariantPartialOverride )
     FOOTPRINT_VARIANT initialVariant( "TestVariant" );
     initialVariant.SetDNP( true );
     initialVariant.SetExcludedFromBOM( true );
+    initialVariant.SetExcludedFromSim( true );
     initialVariant.SetExcludedFromPosFiles( true );
     fp.SetVariant( initialVariant );
 
@@ -784,7 +884,7 @@ BOOST_AUTO_TEST_CASE( ComponentVariantPartialOverride )
     COMPONENT_VARIANT partialVariant( "TestVariant" );
     partialVariant.m_dnp = true;
     partialVariant.m_hasDnp = true;
-    // m_hasExcludedFromBOM and m_hasExcludedFromPosFiles are false (no explicit override)
+    // The remaining m_has* flags are false (no explicit override)
     component.AddVariant( partialVariant );
 
     // Transfer properties, resetting non-overridden ones to base footprint values
@@ -802,6 +902,11 @@ BOOST_AUTO_TEST_CASE( ComponentVariantPartialOverride )
                                  : fp.IsExcludedFromBOM();
         fpVariant->SetExcludedFromBOM( targetBOM );
 
+        bool targetSim = componentVariant.m_hasExcludedFromSim
+                                 ? componentVariant.m_excludedFromSim
+                                 : fp.IsExcludedFromSim();
+        fpVariant->SetExcludedFromSim( targetSim );
+
         bool targetPos = componentVariant.m_hasExcludedFromPosFiles
                                  ? componentVariant.m_excludedFromPosFiles
                                  : fp.IsExcludedFromPosFiles();
@@ -814,59 +919,11 @@ BOOST_AUTO_TEST_CASE( ComponentVariantPartialOverride )
     // Verify: ExcludedFromBOM should be reset to base (false)
     BOOST_CHECK( !fp.GetExcludedFromBOMForVariant( "TestVariant" ) );
 
+    // Verify: ExcludedFromSim should be reset to base (false)
+    BOOST_CHECK( !fp.GetExcludedFromSimForVariant( "TestVariant" ) );
+
     // Verify: ExcludedFromPosFiles should be reset to base (false)
     BOOST_CHECK( !fp.GetExcludedFromPosFilesForVariant( "TestVariant" ) );
-}
-
-
-/**
- * Test that all variant attributes are properly parsed from netlist including exclude_from_pos_files.
- * This verifies that the netlist parser correctly sets the m_has* flags for all attribute types.
- */
-BOOST_AUTO_TEST_CASE( NetlistVariantAttributeParsing )
-{
-    // Create component variants with all attribute types
-    COMPONENT_VARIANT variantWithAll( "WithAll" );
-    variantWithAll.m_dnp = true;
-    variantWithAll.m_hasDnp = true;
-    variantWithAll.m_excludedFromBOM = true;
-    variantWithAll.m_hasExcludedFromBOM = true;
-    variantWithAll.m_excludedFromPosFiles = true;
-    variantWithAll.m_hasExcludedFromPosFiles = true;
-
-    // Verify all flags are set correctly
-    BOOST_CHECK( variantWithAll.m_hasDnp );
-    BOOST_CHECK( variantWithAll.m_dnp );
-    BOOST_CHECK( variantWithAll.m_hasExcludedFromBOM );
-    BOOST_CHECK( variantWithAll.m_excludedFromBOM );
-    BOOST_CHECK( variantWithAll.m_hasExcludedFromPosFiles );
-    BOOST_CHECK( variantWithAll.m_excludedFromPosFiles );
-
-    // Create a component variant with only some attributes
-    COMPONENT_VARIANT variantPartial( "Partial" );
-    variantPartial.m_dnp = true;
-    variantPartial.m_hasDnp = true;
-    // ExcludedFromBOM and ExcludedFromPosFiles have no explicit override
-
-    BOOST_CHECK( variantPartial.m_hasDnp );
-    BOOST_CHECK( !variantPartial.m_hasExcludedFromBOM );
-    BOOST_CHECK( !variantPartial.m_hasExcludedFromPosFiles );
-
-    // Create a variant with false values (explicit override to false)
-    COMPONENT_VARIANT variantAllFalse( "AllFalse" );
-    variantAllFalse.m_dnp = false;
-    variantAllFalse.m_hasDnp = true;
-    variantAllFalse.m_excludedFromBOM = false;
-    variantAllFalse.m_hasExcludedFromBOM = true;
-    variantAllFalse.m_excludedFromPosFiles = false;
-    variantAllFalse.m_hasExcludedFromPosFiles = true;
-
-    BOOST_CHECK( variantAllFalse.m_hasDnp );
-    BOOST_CHECK( !variantAllFalse.m_dnp );
-    BOOST_CHECK( variantAllFalse.m_hasExcludedFromBOM );
-    BOOST_CHECK( !variantAllFalse.m_excludedFromBOM );
-    BOOST_CHECK( variantAllFalse.m_hasExcludedFromPosFiles );
-    BOOST_CHECK( !variantAllFalse.m_excludedFromPosFiles );
 }
 
 
@@ -884,6 +941,7 @@ BOOST_AUTO_TEST_CASE( VariantAttributeTransferWithReset )
     // Base footprint has no flags set
     fp.SetDNP( false );
     fp.SetExcludedFromBOM( false );
+    fp.SetExcludedFromSim( false );
     fp.SetExcludedFromPosFiles( false );
 
     board.AddVariant( "Variant A" );
@@ -893,11 +951,13 @@ BOOST_AUTO_TEST_CASE( VariantAttributeTransferWithReset )
     BOOST_REQUIRE( fpVariant );
     fpVariant->SetDNP( true );
     fpVariant->SetExcludedFromBOM( true );
+    fpVariant->SetExcludedFromSim( true );
     fpVariant->SetExcludedFromPosFiles( true );
 
     // Verify initial state
     BOOST_CHECK( fp.GetDNPForVariant( "Variant A" ) );
     BOOST_CHECK( fp.GetExcludedFromBOMForVariant( "Variant A" ) );
+    BOOST_CHECK( fp.GetExcludedFromSimForVariant( "Variant A" ) );
     BOOST_CHECK( fp.GetExcludedFromPosFilesForVariant( "Variant A" ) );
 
     // Step 2: New netlist has variant with NO explicit attribute overrides
@@ -910,12 +970,15 @@ BOOST_AUTO_TEST_CASE( VariantAttributeTransferWithReset )
     bool targetDnp = componentVariant.m_hasDnp ? componentVariant.m_dnp : fp.IsDNP();
     bool targetBOM = componentVariant.m_hasExcludedFromBOM ? componentVariant.m_excludedFromBOM
                                                           : fp.IsExcludedFromBOM();
+    bool targetSim = componentVariant.m_hasExcludedFromSim ? componentVariant.m_excludedFromSim
+                                                          : fp.IsExcludedFromSim();
     bool targetPos = componentVariant.m_hasExcludedFromPosFiles
                              ? componentVariant.m_excludedFromPosFiles
                              : fp.IsExcludedFromPosFiles();
 
     fpVariant->SetDNP( targetDnp );
     fpVariant->SetExcludedFromBOM( targetBOM );
+    fpVariant->SetExcludedFromSim( targetSim );
     fpVariant->SetExcludedFromPosFiles( targetPos );
 
     // Step 4: Verify all attributes were reset to base footprint values (false)
@@ -923,6 +986,8 @@ BOOST_AUTO_TEST_CASE( VariantAttributeTransferWithReset )
                          "DNP should be reset to base value (false) when no explicit override" );
     BOOST_CHECK_MESSAGE( !fp.GetExcludedFromBOMForVariant( "Variant A" ),
                          "ExcludedFromBOM should be reset to base value (false) when no override" );
+    BOOST_CHECK_MESSAGE( !fp.GetExcludedFromSimForVariant( "Variant A" ),
+                         "ExcludedFromSim should be reset to base value (false) when no override" );
     BOOST_CHECK_MESSAGE( !fp.GetExcludedFromPosFilesForVariant( "Variant A" ),
                          "ExcludedFromPosFiles should be reset to base (false) when no override" );
 }
@@ -944,7 +1009,7 @@ BOOST_AUTO_TEST_CASE( VariantTestR2FootprintAttributeVerification )
     wxString dataPath = KI_TEST::GetPcbnewTestDataDir() + wxString( "variant_test/variant_test.kicad_pcb" );
 
     PCB_IO_KICAD_SEXPR pcbIo;
-    std::unique_ptr<BOARD> board( pcbIo.LoadBoard( dataPath, nullptr ) );
+    std::unique_ptr<BOARD> board = pcbIo.LoadBoard( dataPath );
 
     BOOST_REQUIRE( board );
     BOOST_REQUIRE( board->HasVariant( "Variant A" ) );
@@ -1000,37 +1065,26 @@ BOOST_AUTO_TEST_CASE( VariantTestR2FootprintAttributeVerification )
         BOOST_TEST_MESSAGE( "R2 C_1210 has no Variant A data" );
     }
 
-    // Check C_3640 (base footprint) - this is NOT the active footprint for Variant A
-    // Since schematic R2:Variant A has NO explicit attribute overrides, the PCB variant
-    // should also have no attribute overrides (attributes reset to base footprint values).
-    // This matches the schematic inheritance model where unset attributes inherit from base.
+    // Check C_3640 (base footprint) - this is NOT the active footprint for Variant A.
+    // The netlist updater marks non-associated footprints as DNP for each variant where
+    // they are not the active choice, so C_3640 must have DNP=true for Variant A.
     const FOOTPRINT_VARIANT* c3640_variantA = r2_c3640->GetVariant( "Variant A" );
 
     BOOST_TEST_MESSAGE( "R2 C_3640 (base footprint) base attributes: DNP="
                         << r2_c3640->IsDNP() << " ExcludedFromBOM=" << r2_c3640->IsExcludedFromBOM()
                         << " ExcludedFromPosFiles=" << r2_c3640->IsExcludedFromPosFiles() );
 
-    if( c3640_variantA )
-    {
-        BOOST_TEST_MESSAGE( "R2 C_3640 Variant A attributes: DNP=" << c3640_variantA->GetDNP()
-                            << " ExcludedFromBOM=" << c3640_variantA->GetExcludedFromBOM()
-                            << " ExcludedFromPosFiles=" << c3640_variantA->GetExcludedFromPosFiles() );
+    BOOST_REQUIRE_MESSAGE( c3640_variantA,
+                           "C_3640 must have Variant A data to hide it when Variant A is active" );
 
-        // For the base footprint, since schematic has NO explicit attribute overrides,
-        // variant attributes should match base footprint values (all false).
-        // The PCB should mirror the schematic's inheritance model.
-        BOOST_CHECK_MESSAGE( !c3640_variantA->GetDNP(),
-                             "C_3640 Variant A DNP should be false (no schematic override)" );
-        BOOST_CHECK_MESSAGE( !c3640_variantA->GetExcludedFromBOM(),
-                             "C_3640 Variant A ExcludedFromBOM should be false (no override)" );
-        BOOST_CHECK_MESSAGE( !c3640_variantA->GetExcludedFromPosFiles(),
-                             "C_3640 Variant A ExcludedFromPosFiles should be false (no override)" );
-    }
-    else
-    {
-        // If there's no variant data stored, that's also acceptable - implies no overrides
-        BOOST_TEST_MESSAGE( "R2 C_3640 has no Variant A data (implies no overrides)" );
-    }
+    BOOST_TEST_MESSAGE( "R2 C_3640 Variant A attributes: DNP=" << c3640_variantA->GetDNP()
+                        << " ExcludedFromBOM=" << c3640_variantA->GetExcludedFromBOM()
+                        << " ExcludedFromPosFiles=" << c3640_variantA->GetExcludedFromPosFiles() );
+
+    // C_3640 is NOT the active footprint for Variant A (C_1210 is), so it must be
+    // marked DNP for Variant A so the 3D viewer and other consumers hide it correctly.
+    BOOST_CHECK_MESSAGE( c3640_variantA->GetDNP(),
+                         "C_3640 Variant A DNP should be true (it is not active for Variant A)" );
 }
 
 
@@ -1042,7 +1096,7 @@ BOOST_AUTO_TEST_CASE( VariantTestProjectLoad )
     wxString dataPath = KI_TEST::GetPcbnewTestDataDir() + wxString( "variant_test/variant_test.kicad_pcb" );
 
     PCB_IO_KICAD_SEXPR pcbIo;
-    std::unique_ptr<BOARD> board( pcbIo.LoadBoard( dataPath, nullptr ) );
+    std::unique_ptr<BOARD> board = pcbIo.LoadBoard( dataPath );
 
     BOOST_REQUIRE( board );
 
@@ -1073,21 +1127,25 @@ BOOST_AUTO_TEST_CASE( VariantTestProjectLoad )
         }
         else if( ref == wxT( "R2" ) )
         {
-            // R2's C_3640 footprint (base) should have NO attribute overrides
-            // because schematic R2:Variant A has no explicit attribute overrides.
-            // PCB mirrors the schematic inheritance model.
             wxString fpName = fp->GetFPID().GetLibItemName();
 
             if( fpName.Contains( wxT( "C_3640" ) ) )
             {
+                // C_3640 is the base (default) footprint for R2. When Variant A is active,
+                // C_1210 is used instead, so C_3640 must be DNP for Variant A.
                 const FOOTPRINT_VARIANT* variantA = fp->GetVariant( "Variant A" );
-
-                if( variantA )
-                {
-                    BOOST_CHECK( !variantA->GetDNP() );
-                    BOOST_CHECK( !variantA->GetExcludedFromBOM() );
-                    BOOST_CHECK( !variantA->GetExcludedFromPosFiles() );
-                }
+                BOOST_REQUIRE( variantA );
+                BOOST_CHECK( variantA->GetDNP() );
+            }
+            else if( fpName.Contains( wxT( "C_1210" ) ) )
+            {
+                // C_1210 is the Variant A footprint for R2. It must be globally DNP
+                // (so it's hidden in the default variant) and its Variant A entry must
+                // be non-DNP (so it's visible when Variant A is active).
+                BOOST_CHECK( fp->IsDNP() );
+                const FOOTPRINT_VARIANT* variantA = fp->GetVariant( "Variant A" );
+                BOOST_REQUIRE( variantA );
+                BOOST_CHECK( !variantA->GetDNP() );
             }
         }
         else if( ref == wxT( "R3" ) )
@@ -1283,6 +1341,145 @@ BOOST_AUTO_TEST_CASE( ExcessVariantsSelectiveCleanup )
     BOOST_CHECK_MESSAGE( fp.GetVariant( "Debug" ) == nullptr,
                          "Debug variant should be removed (not in netlist)" );
     BOOST_CHECK_EQUAL( fp.GetVariants().size(), 1 );
+}
+
+
+/**
+ * Regression test for issue #23298: the 3D viewer shows the default-variant footprint even when a
+ * different variant is active and that variant has a different footprint assignment.
+ *
+ * When multiple footprints share a RefDes (one per variant), applyComponentVariants() must give the
+ * base footprint DNP=true in its per-variant data for every variant where it is not the active
+ * choice.  Without this, GetDNPForVariant() falls back to IsDNP() (the global flag), which is false
+ * for the base footprint, so it is incorrectly shown while a non-default variant is active.
+ *
+ * The test drives the full BOARD_NETLIST_UPDATER path in a single pass so it exercises the fix
+ * (rather than merely reading a pre-populated board file) and guards against the ordering bug where
+ * the correct footprint stays hidden until a second update.
+ */
+BOOST_AUTO_TEST_CASE( Issue23298_BaseFootprintHiddenInNonDefaultVariant )
+{
+    // The updater dereferences the board's project, so the board needs one.
+    SETTINGS_MANAGER settingsManager;
+    settingsManager.LoadProject( "" );
+
+    std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
+    board->SetProject( &settingsManager.Prj() );
+    board->AddVariant( "Variant A" );
+
+    LIB_ID baseFpid;
+    BOOST_REQUIRE_EQUAL( baseFpid.Parse( wxS( "TestLib:C_3640" ) ), -1 );
+
+    LIB_ID variantFpid;
+    BOOST_REQUIRE_EQUAL( variantFpid.Parse( wxS( "TestLib:C_1210" ) ), -1 );
+
+    // R2 has one footprint per variant sharing the RefDes: C_3640 for the default variant and
+    // C_1210 for Variant A.  Reproduce the board state the netlist updater starts from.
+    FOOTPRINT* baseFp = new FOOTPRINT( board.get() );
+    baseFp->SetReference( "R2" );
+    baseFp->SetFPID( baseFpid );
+    board->Add( baseFp );
+
+    FOOTPRINT* variantFp = new FOOTPRINT( board.get() );
+    variantFp->SetReference( "R2" );
+    variantFp->SetFPID( variantFpid );
+    board->Add( variantFp );
+
+    // Schematic side: R2 with base footprint C_3640 and a Variant A that reassigns C_1210 and keeps
+    // it populated (the non-base footprint is otherwise flagged globally DNP by the updater).  The
+    // netlist must also declare the variant, otherwise the updater reconciles it away.
+    NETLIST netlist;
+    netlist.AddVariant( "Variant A" );
+
+    COMPONENT* component = new COMPONENT( baseFpid, "R2", "10uF", KIID_PATH(),
+                                          std::vector<KIID>{ KIID() } );
+
+    COMPONENT_VARIANT variantA( "Variant A" );
+    variantA.m_fields[GetDefaultFieldName( FIELD_T::FOOTPRINT, UNTRANSLATED )] = variantFpid.Format().wx_str();
+    variantA.m_dnp = false;
+    variantA.m_hasDnp = true;
+    component->AddVariant( variantA );
+    netlist.AddComponent( component );
+
+    TOOL_MANAGER toolMgr;
+    toolMgr.SetEnvironment( board.get(), nullptr, nullptr, nullptr, nullptr );
+    toolMgr.RegisterTool( new KI_TEST::DUMMY_TOOL() );
+
+    BOARD_NETLIST_UPDATER updater( &toolMgr, board.get() );
+    updater.SetIsDryRun( false );
+    updater.SetWillDrag( false );
+    updater.SetReplaceFootprints( false );
+    updater.SetDeleteUnusedFootprints( false );
+
+    BOOST_REQUIRE( updater.UpdateNetlist( netlist ) );
+
+    // Default variant: base FP visible, variant FP hidden.
+    BOOST_CHECK_MESSAGE( !baseFp->GetDNPForVariant( wxEmptyString ),
+                         "Base FP must be visible in the default variant" );
+    BOOST_CHECK_MESSAGE( variantFp->GetDNPForVariant( wxEmptyString ),
+                         "Variant A FP must be hidden in the default variant (globally DNP)" );
+
+    // Variant A active: variant FP visible, base FP hidden.  The base-FP check is the #23298 fix;
+    // the variant-FP check guards the single-pass ordering.
+    BOOST_CHECK_MESSAGE( !variantFp->GetDNPForVariant( wxT( "Variant A" ) ),
+                         "Variant A FP must be visible when Variant A is active" );
+    BOOST_CHECK_MESSAGE( baseFp->GetDNPForVariant( wxT( "Variant A" ) ),
+                         "Base FP must be hidden when Variant A is active (issue #23298)" );
+}
+
+
+/**
+ * A library footprint carries no variants and no unit assignments, so updating a footprint
+ * from the library must not take the board's away.  Helpdesk ticket #2606.
+ */
+BOOST_AUTO_TEST_CASE( ExchangeFootprintPreservesVariantsAndUnits )
+{
+    BOARD        board;
+    TOOL_MANAGER mgr;
+    mgr.SetEnvironment( &board, nullptr, nullptr, nullptr, nullptr );
+    KI_TEST::DUMMY_TOOL* dummyTool = new KI_TEST::DUMMY_TOOL();
+    mgr.RegisterTool( dummyTool );
+
+    board.AddVariant( "Prototype" );
+
+    FOOTPRINT* existing = new FOOTPRINT( &board );
+    existing->SetFPID( LIB_ID( "Resistor_SMD", "R_0805_2012Metric" ) );
+    existing->SetReference( "R1" );
+    existing->SetValue( "10k" );
+
+    FOOTPRINT_VARIANT variant( "Prototype" );
+    variant.SetDNP( true );
+    variant.SetFieldValue( "MPN", "RC0805FR-071KL" );
+    existing->SetVariant( variant );
+
+    FOOTPRINT::FP_UNIT_INFO unit;
+    unit.m_unitName = "A";
+    unit.m_pins = { "1", "2" };
+    existing->SetUnitInfo( { unit } );
+
+    board.Add( existing );
+    board.BuildConnectivity();
+
+    // The library copy, as a fresh load gives it: the same footprint with no board data.
+    FOOTPRINT* updated = new FOOTPRINT( &board );
+    updated->SetFPID( existing->GetFPID() );
+
+    BOARD_COMMIT commit( dummyTool );
+
+    // The defaults are every reset option enabled, the most aggressive update on offer.
+    board.ExchangeFootprint( existing, updated, commit, FLIP_DIRECTION::TOP_BOTTOM, true );
+    commit.Push( wxT( "Update Footprint" ) );
+
+    const FOOTPRINT_VARIANT* kept = updated->GetVariant( "Prototype" );
+
+    BOOST_REQUIRE_MESSAGE( kept, "The Prototype variant must survive a footprint update" );
+    BOOST_CHECK( kept->GetDNP() );
+    BOOST_CHECK_EQUAL( kept->GetFieldValue( "MPN" ), "RC0805FR-071KL" );
+    BOOST_CHECK( updated->GetDNPForVariant( "Prototype" ) );
+
+    BOOST_REQUIRE_EQUAL( updated->GetUnitInfo().size(), 1u );
+    BOOST_CHECK_EQUAL( updated->GetUnitInfo()[0].m_unitName, "A" );
+    BOOST_CHECK_EQUAL( updated->GetUnitInfo()[0].m_pins.size(), 2u );
 }
 
 

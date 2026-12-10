@@ -13,9 +13,12 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+
+#include <limits>
+#include <set>
 
 #include <wx/bitmap.h>
 #include <wx/filename.h>
@@ -117,6 +120,9 @@ BITMAP_STORE::BITMAP_STORE() :
 }
 
 
+BITMAP_STORE::~BITMAP_STORE() = default;
+
+
 wxBitmap BITMAP_STORE::GetBitmap( BITMAPS aBitmapId, int aHeight )
 {
     return wxBitmap( getImage( aBitmapId, aHeight ) );
@@ -186,9 +192,13 @@ wxBitmapBundle BITMAP_STORE::GetBitmapBundleDef( BITMAPS aBitmapId, int aDefHeig
 
         wxImage img = getImage( info.id, info.height );
 
-        if( info.height > largestHeight )
+        // A native-size icon (height < 0) has no fixed height. Treat it as the largest source so the
+        // resample-to-default below can build a bundle from it.
+        int effectiveHeight = info.height < 0 ? std::numeric_limits<int>::max() : info.height;
+
+        if( effectiveHeight > largestHeight )
         {
-            largestHeight = info.height;
+            largestHeight = effectiveHeight;
             largestImage = img;
         }
 
@@ -209,6 +219,51 @@ wxBitmapBundle BITMAP_STORE::GetBitmapBundleDef( BITMAPS aBitmapId, int aDefHeig
         largestImage = resampleImage( wxImage( is, wxBITMAP_TYPE_PNG ), aDefHeight, aDefHeight );
         bmps.push_back( wxBitmap( largestImage ) );
     }
+
+#ifdef __WXOSX__
+    // OSX doesn't align text in trees properly when 2x bitmaps are not provided, apparently
+    int size2x = aDefHeight * 2;
+
+    if( !sizes.contains( size2x ) && largestImage.IsOk() )
+        bmps.push_back( wxBitmap( resampleImage( largestImage, size2x, size2x ) ) );
+#endif
+
+    return wxBitmapBundle::FromBitmaps( bmps );
+}
+
+
+wxBitmapBundle BITMAP_STORE::MakeBitmapBundleDef( const wxVector<wxBitmap>& aBitmaps, int aDefHeight )
+{
+    wxVector<wxBitmap> bmps;
+    std::set<int>      sizes;
+    int                largestHeight = 0;
+    wxImage            largestImage;
+
+    for( const wxBitmap& bmp : aBitmaps )
+    {
+        wxImage img = bmp.ConvertToImage();
+
+        if( !img.IsOk() )
+            continue;
+
+        if( img.GetHeight() > largestHeight )
+        {
+            largestHeight = img.GetHeight();
+            largestImage = img;
+        }
+
+        if( img.GetHeight() >= aDefHeight )
+        {
+            sizes.emplace( img.GetHeight() );
+            bmps.push_back( wxBitmap( img ) );
+        }
+    }
+
+    if( !sizes.contains( aDefHeight ) && largestImage.IsOk() )
+        bmps.push_back( wxBitmap( resampleImage( largestImage, aDefHeight, aDefHeight ) ) );
+
+    if( bmps.empty() )
+        return wxBitmapBundle();
 
 #ifdef __WXOSX__
     // OSX doesn't align text in trees properly when 2x bitmaps are not provided, apparently
@@ -257,9 +312,11 @@ wxBitmapBundle BITMAP_STORE::GetDisabledBitmapBundleDef( BITMAPS aBitmapId, int 
 
         wxImage img = getImage( info.id, info.height ).ConvertToDisabled( KIPLATFORM::UI::IsDarkTheme() ? 70 : 255 );
 
-        if( info.height > largestHeight )
+        int effectiveHeight = info.height < 0 ? std::numeric_limits<int>::max() : info.height;
+
+        if( effectiveHeight > largestHeight )
         {
-            largestHeight = info.height;
+            largestHeight = effectiveHeight;
             largestImage = img;
         }
 

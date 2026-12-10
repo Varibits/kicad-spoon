@@ -16,33 +16,50 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <bitmaps.h>
+#include <api/api_handler_common.h>
+#include <api/api_handler_libraries.h>
+#include <api/api_handler_symbol.h>
+#include <api/api_server.h>
+#include <api/api_plugin_manager.h>
+#include <api/api_utils.h>
 #include <wx/hyperlink.h>
 #include <base_screen.h>
+#include <cli/exit_codes.h>
 #include <confirm.h>
 #include <core/kicad_algo.h>
 #include <core/throttle.h>
+#include <dialogs/dialog_library_source_setup.h>
+#include <dialogs/dialog_mdw_library_checkin.h>
 #include <eeschema_id.h>
+#include <eeschema_jobs_handler.h>
 #include <eeschema_settings.h>
 #include <env_paths.h>
 #include <gal/graphics_abstraction_layer.h>
 #include <kidialog.h>
 #include <kiface_base.h>
 #include <kiplatform/app.h>
+#include <kiplatform/io.h>
+#include <jobs/job_sym_upgrade.h>
 #include <kiway_mail.h>
+#include <diff_merge/sym_digest.h>
+#include <diff_merge/sym_lib_differ.h>
 #include <symbol_edit_frame.h>
+#include <symbol_tree_synchronizing_adapter.h>
+#include <sch_edit_frame.h>
 #include <lib_symbol_library_manager.h>
 #include <symbol_editor/symbol_editor_settings.h>
+#include <symbol_editor/symbol_editor_tab_context.h>
 #include <paths.h>
+#include <libraries/library_manager.h>
+#include <mdw/client/mdw_library_sources.h>
 #include <pgm_base.h>
 #include <project_sch.h>
+#include <reporter.h>
+#include <sch_file_versions.h>
 #include <sch_painter.h>
 #include <sch_view.h>
 #include <settings/color_settings.h>
@@ -64,6 +81,7 @@
 #include <tools/sch_actions.h>
 #include <tools/sch_inspection_tool.h>
 #include <tools/sch_point_editor.h>
+#include <tools/ee_graphic_tool.h>
 #include <tools/ee_grid_helper.h>
 #include <tools/sch_selection_tool.h>
 #include <tools/sch_find_replace_tool.h>
@@ -78,7 +96,10 @@
 #include <widgets/wx_progress_reporters.h>
 #include <widgets/panel_sch_selection_filter.h>
 #include <widgets/sch_properties_panel.h>
+#include <widgets/editor_tabs_panel.h>
+#include <widgets/kicad_tab_art.h>
 #include <widgets/lib_tree.h>
+#include <widgets/mdw_part_actions.h>
 #include <widgets/symbol_tree_pane.h>
 #include <widgets/wx_aui_utils.h>
 #include <widgets/filedlg_hook_new_library.h>
@@ -86,13 +107,53 @@
 #include <panel_sym_lib_table.h>
 #include <string_utils.h>
 #include <libraries/symbol_library_adapter.h>
+#include <wx/dir.h>
 #include <wx/msgdlg.h>
 #include <wx/combobox.h>
 #include <wx/log.h>
+#include <wx/wfstream.h>
+#include <wx/zipstrm.h>
+#include <wx/app.h>
 #include <trace_helpers.h>
+
+#include <algorithm>
+#include <iterator>
+#include <map>
+#include <set>
+#include <utility>
 
 
 bool SYMBOL_EDIT_FRAME::m_showDeMorgan = false;
+
+
+/**
+ * A wxDirTraverser to filter out symbol (.kicad_sym) files in an unpacked symbol library.
+ */
+class UNPACKED_SYMBOL_LIBRARY_DIR_TRAVERSER : public wxDirTraverser
+{
+public:
+    UNPACKED_SYMBOL_LIBRARY_DIR_TRAVERSER( std::vector<wxString>& aFiles ) :
+        m_files( aFiles) { }
+
+    virtual wxDirTraverseResult OnFile( const wxString& aFilename ) override
+    {
+        wxFileName fn( aFilename );
+        wxString   ext( FILEEXT::KiCadSymbolLibFileExtension );
+
+        if( ext.CmpNoCase( fn.GetExt() ) == 0 )
+            m_files.push_back( aFilename );
+
+        return wxDIR_CONTINUE;
+    }
+
+    virtual wxDirTraverseResult OnDir( const wxString& WXUNUSED( aDirname ) ) override
+    {
+        return wxDIR_CONTINUE;
+    }
+
+private:
+    std::vector<wxString>& m_files;
+};
 
 
 BEGIN_EVENT_TABLE( SYMBOL_EDIT_FRAME, SCH_BASE_FRAME )
@@ -117,15 +178,21 @@ END_EVENT_TABLE()
 
 
 SYMBOL_EDIT_FRAME::SYMBOL_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
-        SCH_BASE_FRAME( aKiway, aParent, FRAME_SCH_SYMBOL_EDITOR, _( "Library Editor" ),
+        SCH_BASE_FRAME( aKiway, aParent, FRAME_SCH_SYMBOL_EDITOR, _( "Symbol Editor" ),
                         wxDefaultPosition, wxDefaultSize, KICAD_DEFAULT_DRAWFRAME_STYLE,
                         LIB_EDIT_FRAME_NAME ),
+        m_teamPart( this, *this,
+                    [this]()
+                    {
+                        updateInfoBar();
+                    } ),
         m_unitSelectBox( nullptr ),
         m_bodyStyleSelectBox( nullptr ),
-        m_isSymbolFromSchematic( false )
+        m_drawSpecificUnit( false ),
+        m_drawSpecificBodyStyle( true ),
+        m_isSymbolFromSchematic( false ),
+        m_libTreeAutoHiddenForSchematicEdit( false )
 {
-    m_SyncPinEdit = false;
-
     m_symbol = nullptr;
     m_treePane = nullptr;
     m_libMgr = nullptr;
@@ -159,7 +226,6 @@ SYMBOL_EDIT_FRAME::SYMBOL_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     m_treePane->GetLibTree()->SetSortMode( (LIB_TREE_MODEL_ADAPTER::SORT_MODE) m_settings->m_LibrarySortMode );
 
     resolveCanvasType();
-    SwitchCanvas( m_canvasType );
 
     // Ensure axis are always drawn
     KIGFX::GAL_DISPLAY_OPTIONS& gal_opts = GetGalDisplayOptions();
@@ -180,11 +246,13 @@ SYMBOL_EDIT_FRAME::SYMBOL_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
 
     ReCreateMenuBar();
 
+    wxTheApp->Bind( EDA_EVT_PLUGIN_AVAILABILITY_CHANGED,
+                    &SYMBOL_EDIT_FRAME::onPluginAvailabilityChanged, this );
+
     m_toolbarSettings = GetToolbarSettings<SYMBOL_EDIT_TOOLBAR_SETTINGS>( "symbol_editor-toolbars" );
     configureToolbars();
     RecreateToolbars();
 
-    UpdateTitle();
     UpdateSymbolMsgPanelInfo();
     RebuildSymbolUnitAndBodyStyleLists();
 
@@ -210,8 +278,39 @@ SYMBOL_EDIT_FRAME::SYMBOL_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     m_auimgr.AddPane( m_tbRight, EDA_PANE().VToolbar().Name( "RightToolbar" )
                       .Right().Layer( 2 ) );
 
-    // Center
-    m_auimgr.AddPane( GetCanvas(), wxAuiPaneInfo().Name( "DrawFrame" )
+    m_tabsPanel = new EDITOR_TABS_PANEL( this, GetCanvas() );
+
+    m_tabsPanel->onActivateTab =
+            [this]( int aIdx )
+            {
+                if( SYMBOL_EDITOR_TAB_CONTEXT* ctx = symbolTabContextForIndex( aIdx ) )
+                    activateSymbolTab( ctx );
+            };
+
+    m_tabsPanel->onCloseTabRequested =
+            [this]( int aIdx ) -> bool
+            {
+                return promptAndCloseSymbolTab( aIdx );
+            };
+
+    m_tabsPanel->onQueryVisualState =
+            [this]( int aIdx ) -> TAB_VISUAL_STATE
+            {
+                // The panel model owns preview. Read modified from the live context.
+                const std::vector<EDITOR_TABS_MODEL::ENTRY>& entries = m_tabsPanel->Model().Entries();
+
+                if( aIdx < 0 || aIdx >= static_cast<int>( entries.size() ) )
+                    return TAB_VISUAL_STATE{};
+
+                bool modified = entries[aIdx].modified;
+
+                if( SYMBOL_EDITOR_TAB_CONTEXT* ctx = symbolTabContextForIndex( aIdx ) )
+                    modified = ctx->IsModified();
+
+                return ResolveTabVisualState( entries[aIdx].preview, modified );
+            };
+
+    m_auimgr.AddPane( m_tabsPanel, wxAuiPaneInfo().Name( "DrawFrame" )
                       .CentrePane() );
 
     // Columns; layers 1 - 3
@@ -242,6 +341,9 @@ SYMBOL_EDIT_FRAME::SYMBOL_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     wxAuiPaneInfo& selectionFilterPane = m_auimgr.GetPane( wxS( "SelectionFilter" ) );
     // The selection filter doesn't need to grow in the vertical direction when docked
     selectionFilterPane.dock_proportion = 0;
+
+    // wx 3.3.3 turns a -1 min height into 1, and a legacy perspective restores one
+    selectionFilterPane.min_size.y = m_selectionFilterPanel->GetBestSize().y;
 
     propertiesPaneInfo.Show( m_settings->m_AuiPanels.show_properties );
     updateSelectionFilterVisbility();
@@ -277,6 +379,8 @@ SYMBOL_EDIT_FRAME::SYMBOL_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     m_toolManager->RunAction( ACTIONS::zoomFitScreen );
 
     m_acceptedExts.emplace( FILEEXT::KiCadSymbolLibFileExtension, &ACTIONS::ddAddLibrary );
+    m_acceptedExts.emplace( wxS( "dxf" ), &SCH_ACTIONS::ddImportGraphics );
+    m_acceptedExts.emplace( FILEEXT::SVGFileExtension, &SCH_ACTIONS::ddImportGraphics );
     DragAcceptFiles( true );
 
     KIPLATFORM::APP::SetShutdownBlockReason( this, _( "Library changes are unsaved" ) );
@@ -286,35 +390,87 @@ SYMBOL_EDIT_FRAME::SYMBOL_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     Bind( wxEVT_CHAR, &TOOL_DISPATCHER::DispatchWxEvent, m_toolDispatcher );
     Bind( wxEVT_CHAR_HOOK, &TOOL_DISPATCHER::DispatchWxEvent, m_toolDispatcher );
 
+    // GTK rejects WXK_TAB as an accelerator so cycle tabs from the char hook ahead of the dispatcher.
+    Bind( wxEVT_CHAR_HOOK, &SYMBOL_EDIT_FRAME::OnTabCharHook, this );
+
+    m_staleLibrariesTimer.Bind( wxEVT_TIMER,
+                                [this]( wxTimerEvent& )
+                                {
+                                    refreshStaleLibraries( false );
+                                } );
+
     // Ensure the window is on top
     Raise();
+
+    // The tree's first lifecycle states come from a listing that lands after the sync below
+    listenForTeamListings();
 
     // run SyncLibraries with progress reporter enabled. The progress reporter is useful
     // in debug mode because the loading time of ecah library can be really noticeable
     SyncLibraries( true );
+
+    m_apiHandler = std::make_unique<API_HANDLER_SYMBOL>( this );
+    Pgm().GetApiServer().RegisterHandler( m_apiHandler.get() );
+
+    if( Kiface().IsSingle() )
+    {
+        m_apiHandlerCommon = std::make_unique<API_HANDLER_COMMON>();
+        Pgm().GetApiServer().RegisterHandler( m_apiHandlerCommon.get() );
+        m_apiLibrariesHandler = std::make_unique<API_HANDLER_LIBRARIES>(
+                LIBRARY_TABLE_TYPE::DESIGN_BLOCK );
+        Pgm().GetApiServer().RegisterHandler( m_apiLibrariesHandler.get() );
+    }
+
+    // Must follow SyncLibraries so persisted tabs can resolve against the loaded libraries.
+    restoreSymbolTabsFromSettings();
 }
 
 
 SYMBOL_EDIT_FRAME::~SYMBOL_EDIT_FRAME()
 {
+    m_staleLibrariesTimer.Stop();
+
+    // Ensure that teardowns without doCloseWindow() are fully unregistered
+    Pgm().GetApiServer().DeregisterHandler( m_apiHandler.get() );
+
+    if( Kiface().IsSingle() )
+    {
+        Pgm().GetApiServer().DeregisterHandler( m_apiHandlerCommon.get() );
+        Pgm().GetApiServer().DeregisterHandler( m_apiLibrariesHandler.get() );
+    }
+
+    // Hand the borrowed canvas back before the base destructor frees it, else the panel reparents
+    // freed memory on its own teardown.
+    m_tabsPanel->ReleaseSharedCanvas();
+
     // Shutdown all running tools
     if( m_toolManager )
         m_toolManager->ShutdownAllTools();
 
     setSymWatcher( nullptr );
 
-    if( IsSymbolFromSchematic() )
+    if( m_activeTab )
     {
-        delete m_symbol;
+        // Hand the working objects back so the context deletes them exactly once below; raw deleting
+        // here would double-free with the context dtor and leak the swapped-in undo list. Covers an
+        // active instance tab too, whose m_isSymbolFromSchematic mirror is only frame state.
+        ClearUndoRedoList();
+        m_activeTab->AdoptWorkingObjects( m_symbol, static_cast<SCH_SCREEN*>( GetScreen() ) );
+        m_activeTab = nullptr;
         m_symbol = nullptr;
-
-        SCH_SCREEN* screen = GetScreen();
-        delete screen;
-        m_isSymbolFromSchematic = false;
+        SetScreen( m_dummyScreen );
+    }
+    else
+    {
+        // No active tab owns the current screen, so let EDA_DRAW_FRAME free it.
+        SetScreen( m_dummyScreen );
     }
 
-    // current screen is destroyed in EDA_DRAW_FRAME
-    SetScreen( m_dummyScreen );
+    // Free each detached context's undo/redo with the frame on the dummy screen to avoid double-frees.
+    for( const std::unique_ptr<SYMBOL_EDITOR_TAB_CONTEXT>& ctx : m_tabContexts )
+        clearSymbolTabUndoRedo( *ctx );
+
+    m_tabContexts.clear();
 
     if( SYMBOL_EDITOR_SETTINGS* cfg = GetAppSettings<SYMBOL_EDITOR_SETTINGS>( "symbol_editor" ) )
         Pgm().GetSettingsManager().Save( cfg );
@@ -343,7 +499,33 @@ void SYMBOL_EDIT_FRAME::SaveSettings( APP_SETTINGS_BASE* aCfg )
 
     GetGalDisplayOptions().m_axesEnabled = true;
 
+    // The library tree is hidden while editing a symbol from the schematic. Force it visible in the
+    // serialized AUI layout so the user's preference survives a restart, but only touch the pane
+    // metadata (not ToggleLibraryTree) to avoid a mid-session repaint/flicker and a spurious tree
+    // width capture below.
+    wxAuiPaneInfo& treePane = m_auimgr.GetPane( m_treePane );
+    wxAuiPaneInfo& filterPane = m_auimgr.GetPane( wxS( "SelectionFilter" ) );
+
+    const bool treeShown = treePane.IsShown();
+    const bool filterShown = filterPane.IsShown();
+
+    // Gate on the pending-restore flag alone, not the active-tab schematic state, which is cleared
+    // when a schematic tab closes while the tree stays auto-hidden.
+    const bool forceTreeShown = m_libTreeAutoHiddenForSchematicEdit && !treeShown;
+
+    if( forceTreeShown )
+    {
+        treePane.Show( true );
+        updateSelectionFilterVisbility();
+    }
+
     SCH_BASE_FRAME::SaveSettings( GetSettings() );
+
+    if( forceTreeShown )
+    {
+        treePane.Show( treeShown );
+        filterPane.Show( filterShown );
+    }
 
     m_settings->m_ShowPinElectricalType  = GetRenderSettings()->m_ShowPinsElectricalType;
     m_settings->m_ShowHiddenPins = GetRenderSettings()->m_ShowHiddenPins;
@@ -363,12 +545,14 @@ void SYMBOL_EDIT_FRAME::SaveSettings( APP_SETTINGS_BASE* aCfg )
         if( SCH_SELECTION_TOOL* selTool = toolMgr->GetTool<SCH_SELECTION_TOOL>() )
             m_settings->m_SelectionFilter = selTool->GetFilter();
     }
+
+    storeSymbolTabsToSettings();
 }
 
 
 APP_SETTINGS_BASE* SYMBOL_EDIT_FRAME::config() const
 {
-    return static_cast<APP_SETTINGS_BASE*>( GetSettings() );
+    return GetSettings();
 }
 
 
@@ -387,8 +571,8 @@ void SYMBOL_EDIT_FRAME::setupTools()
 {
     // Create the manager and dispatcher & route draw panel events to the dispatcher
     m_toolManager = new TOOL_MANAGER;
-    m_toolManager->SetEnvironment( GetScreen(), GetCanvas()->GetView(),
-                                   GetCanvas()->GetViewControls(), GetSettings(), this );
+    m_toolManager->SetEnvironment( GetScreen(), GetCanvas()->GetView(), GetCanvas()->GetViewControls(), GetSettings(),
+                                   this );
     m_actions = new SCH_ACTIONS();
     m_toolDispatcher = new TOOL_DISPATCHER( m_toolManager );
 
@@ -401,6 +585,7 @@ void SYMBOL_EDIT_FRAME::setupTools()
     m_toolManager->RegisterTool( new SCH_INSPECTION_TOOL );
     m_toolManager->RegisterTool( new SYMBOL_EDITOR_PIN_TOOL );
     m_toolManager->RegisterTool( new SYMBOL_EDITOR_DRAWING_TOOLS );
+    m_toolManager->RegisterTool( new EE_GRAPHIC_TOOL );
     m_toolManager->RegisterTool( new SCH_POINT_EDITOR );
     m_toolManager->RegisterTool( new SCH_FIND_REPLACE_TOOL );
     m_toolManager->RegisterTool( new SYMBOL_EDITOR_MOVE_TOOL );
@@ -425,7 +610,7 @@ void SYMBOL_EDIT_FRAME::setupUIConditions()
     ACTION_MANAGER*   mgr = m_toolManager->GetActionManager();
     EDITOR_CONDITIONS cond( this );
 
-    wxASSERT( mgr );
+    wxCHECK2( mgr, return );
 
 #define ENABLE( x ) ACTION_CONDITIONS().Enable( x )
 #define CHECK( x )  ACTION_CONDITIONS().Check( x )
@@ -436,28 +621,40 @@ void SYMBOL_EDIT_FRAME::setupUIConditions()
                 return m_symbol;
             };
 
-    auto isEditableCond =
+    auto isGraphicallyEditableCond =
             [this]( const SELECTION& )
             {
-                // Only root symbols from the new s-expression libraries or the schematic
-                // are editable.
-                return IsSymbolEditable() && !IsSymbolAlias();
+                return IsSymbolGraphicallyEditable();
             };
 
     auto isEditableInAliasCond =
             [this]( const SELECTION& )
             {
-                // Less restrictive than isEditableCond
+                // Less restrictive than isGraphicallyEditableCond
                 // Symbols fields (root symbols and aliases) from the new s-expression libraries
                 // or in the schematic are editable.
                 return IsSymbolEditable();
             };
 
-    auto symbolModifiedCondition =
+    auto canUpdateFieldsCond =
+            [this]( const SELECTION& )
+            {
+                return IsSymbolEditable() && m_symbol && m_symbol->CanUpdateFieldsFromParent();
+            };
+
+    auto revertableCondition =
             [this]( const SELECTION& sel )
             {
-                return m_libMgr && m_libMgr->IsSymbolModified( GetTargetLibId().GetLibItemName(),
-                                                               GetTargetLibId().GetLibNickname() );
+                if( !m_libMgr )
+                    return false;
+
+                const LIB_ID target = GetTargetLibId();
+
+                // A library row reverts the whole library
+                if( target.GetLibItemName().empty() )
+                    return m_libMgr->IsLibraryModified( target.GetLibNickname() );
+
+                return m_libMgr->IsSymbolModified( target.GetLibItemName(), target.GetLibNickname() );
             };
 
     auto libSelectedCondition =
@@ -491,39 +688,57 @@ void SYMBOL_EDIT_FRAME::setupUIConditions()
                 return IsSymbolFromSchematic();
             };
 
+    // Pinned copies keep the entry enabled since GTK shows no tooltip on a disabled item, so the click explains
+    auto canCheckInCondition =
+            [this]( const SELECTION& )
+            {
+                return MdwCanCheckInLibrary( LIBRARY_TABLE_TYPE::SYMBOL, GetTreeLIBID().GetLibNickname() );
+            };
+
     // clang-format off
     mgr->SetConditions( ACTIONS::saveAll,                       ENABLE( SELECTION_CONDITIONS::ShowAlways ) );
     mgr->SetConditions( ACTIONS::save,                          ENABLE( SELECTION_CONDITIONS::ShowAlways ) );
     mgr->SetConditions( SCH_ACTIONS::saveLibraryAs,             ENABLE( libSelectedCondition ) );
+    mgr->SetConditions( ACTIONS::exportForOlderVersion,         ENABLE( libSelectedCondition ) );
+    mgr->SetConditions( ACTIONS::checkInTeamLibrary,            ENABLE( canCheckInCondition ) );
     mgr->SetConditions( SCH_ACTIONS::saveSymbolAs,              ENABLE( saveSymbolAsCondition ) );
     mgr->SetConditions( SCH_ACTIONS::saveSymbolCopyAs,          ENABLE( saveSymbolAsCondition ) );
     mgr->SetConditions( SCH_ACTIONS::newSymbol,                 ENABLE( SELECTION_CONDITIONS::ShowAlways ) );
     mgr->SetConditions( SCH_ACTIONS::importSymbol,              ENABLE( SELECTION_CONDITIONS::ShowAlways ) );
     mgr->SetConditions( SCH_ACTIONS::editLibSymbolWithLibEdit,  ENABLE( isSymbolFromSchematicCond ) );
 
-    mgr->SetConditions( ACTIONS::undo,                ENABLE( haveSymbolCond && cond.UndoAvailable() ) );
-    mgr->SetConditions( ACTIONS::redo,                ENABLE( haveSymbolCond && cond.RedoAvailable() ) );
-    mgr->SetConditions( ACTIONS::revert,              ENABLE( symbolModifiedCondition ) );
+    auto editableCond =
+            [this]( const SELECTION& )
+            {
+                return !IsContentReadOnly();
+            };
+
+    mgr->SetConditions( ACTIONS::undo, ENABLE( haveSymbolCond && editableCond && cond.UndoAvailable() ) );
+    mgr->SetConditions( ACTIONS::redo, ENABLE( haveSymbolCond && editableCond && cond.RedoAvailable() ) );
+    mgr->SetConditions( ACTIONS::revert,              ENABLE( revertableCondition ) );
 
     mgr->SetConditions( ACTIONS::toggleGrid,          CHECK( cond.GridVisible() ) );
     mgr->SetConditions( ACTIONS::toggleGridOverrides, CHECK( cond.GridOverrides() ) );
 
-    mgr->SetConditions( ACTIONS::cut,                 ENABLE( isEditableCond ) );
+    mgr->SetConditions( ACTIONS::cut,                 ENABLE( isGraphicallyEditableCond ) );
     mgr->SetConditions( ACTIONS::copy,                ENABLE( haveSymbolCond ) );
     mgr->SetConditions( ACTIONS::copyAsText,          ENABLE( haveSymbolCond ) );
-    mgr->SetConditions( ACTIONS::paste,               ENABLE( isEditableCond &&
-                                                              SELECTION_CONDITIONS::Idle && cond.NoActiveTool() ) );
-    mgr->SetConditions( ACTIONS::doDelete,            ENABLE( isEditableCond ) );
-    mgr->SetConditions( ACTIONS::duplicate,           ENABLE( isEditableCond ) );
+    mgr->SetConditions( ACTIONS::paste,               ENABLE( isGraphicallyEditableCond && SELECTION_CONDITIONS::Idle && cond.NoActiveTool() ) );
+    mgr->SetConditions( ACTIONS::doDelete,            ENABLE( isGraphicallyEditableCond ) );
+    mgr->SetConditions( ACTIONS::duplicate,           ENABLE( isGraphicallyEditableCond ) );
     mgr->SetConditions( ACTIONS::selectAll,           ENABLE( haveSymbolCond ) );
     mgr->SetConditions( ACTIONS::unselectAll,         ENABLE( haveSymbolCond ) );
 
     // These actions in symbol editor when editing alias field rotations are allowed.
-    mgr->SetConditions( SCH_ACTIONS::rotateCW,        ENABLE( isEditableInAliasCond ) );
-    mgr->SetConditions( SCH_ACTIONS::rotateCCW,       ENABLE( isEditableInAliasCond ) );
+    mgr->SetConditions( SCH_ACTIONS::rotateCW,        ENABLE( SELECTION_CONDITIONS::NotEmpty && isEditableInAliasCond )
+                                                          .HotkeyEnable( isEditableInAliasCond ) );
+    mgr->SetConditions( SCH_ACTIONS::rotateCCW,       ENABLE( SELECTION_CONDITIONS::NotEmpty && isEditableInAliasCond )
+                                                          .HotkeyEnable( isEditableInAliasCond ) );
 
-    mgr->SetConditions( SCH_ACTIONS::mirrorH,         ENABLE( isEditableCond ) );
-    mgr->SetConditions( SCH_ACTIONS::mirrorV,         ENABLE( isEditableCond ) );
+    mgr->SetConditions( SCH_ACTIONS::mirrorH,         ENABLE( SELECTION_CONDITIONS::NotEmpty && isGraphicallyEditableCond )
+                                                          .HotkeyEnable( isGraphicallyEditableCond ) );
+    mgr->SetConditions( SCH_ACTIONS::mirrorV,         ENABLE( SELECTION_CONDITIONS::NotEmpty && isGraphicallyEditableCond )
+                                                          .HotkeyEnable( isGraphicallyEditableCond ) );
 
     mgr->SetConditions( ACTIONS::zoomTool,            CHECK( cond.CurrentTool( ACTIONS::zoomTool ) ) );
     mgr->SetConditions( ACTIONS::selectionTool,       CHECK( cond.CurrentTool( ACTIONS::selectionTool ) ) );
@@ -588,7 +803,7 @@ void SYMBOL_EDIT_FRAME::setupUIConditions()
     auto syncedPinsModeCond =
             [this]( const SELECTION& )
             {
-                return m_SyncPinEdit;
+                return SynchronizePins();
             };
 
     auto haveDatasheetCond =
@@ -600,14 +815,15 @@ void SYMBOL_EDIT_FRAME::setupUIConditions()
     mgr->SetConditions( ACTIONS::showDatasheet,            ENABLE( haveDatasheetCond ) );
     mgr->SetConditions( SCH_ACTIONS::symbolProperties,     ENABLE( symbolSelectedInTreeCondition || ( canEditProperties && haveSymbolCond ) ) );
     mgr->SetConditions( SCH_ACTIONS::runERC,               ENABLE( haveSymbolCond ) );
-    mgr->SetConditions( SCH_ACTIONS::pinTable,             ENABLE( isEditableCond && haveSymbolCond ) );
-    mgr->SetConditions( SCH_ACTIONS::updateSymbolFields,   ENABLE( isEditableCond && haveSymbolCond ) );
+    mgr->SetConditions( SCH_ACTIONS::pinTable,             ENABLE( isGraphicallyEditableCond && haveSymbolCond ) );
+    mgr->SetConditions( SCH_ACTIONS::editSymbolPinMaps,    ENABLE( isGraphicallyEditableCond && haveSymbolCond ) );
+    mgr->SetConditions( SCH_ACTIONS::updateSymbolFields,   ENABLE( canUpdateFieldsCond ) );
     mgr->SetConditions( SCH_ACTIONS::cycleBodyStyle,       ENABLE( multiBodyStyleModeCond ) );
 
     mgr->SetConditions( SCH_ACTIONS::toggleSyncedPinsMode, ACTION_CONDITIONS().Enable( multiUnitModeCond ).Check( syncedPinsModeCond ) );
 
 // Only enable a tool if the symbol is edtable
-#define EDIT_TOOL( tool ) ACTION_CONDITIONS().Enable( isEditableCond ).Check( cond.CurrentTool( tool ) )
+#define EDIT_TOOL( tool ) ACTION_CONDITIONS().Enable( isGraphicallyEditableCond ).Check( cond.CurrentTool( tool ) )
 
     mgr->SetConditions( ACTIONS::deleteTool,             EDIT_TOOL( ACTIONS::deleteTool ) );
     mgr->SetConditions( SCH_ACTIONS::placeSymbolPin,     EDIT_TOOL( SCH_ACTIONS::placeSymbolPin ) );
@@ -615,9 +831,10 @@ void SYMBOL_EDIT_FRAME::setupUIConditions()
     mgr->SetConditions( SCH_ACTIONS::drawSymbolTextBox,  EDIT_TOOL( SCH_ACTIONS::drawSymbolTextBox ) );
     mgr->SetConditions( SCH_ACTIONS::drawRectangle,      EDIT_TOOL( SCH_ACTIONS::drawRectangle ) );
     mgr->SetConditions( SCH_ACTIONS::drawCircle,         EDIT_TOOL( SCH_ACTIONS::drawCircle ) );
-    mgr->SetConditions( SCH_ACTIONS::drawEllipse, EDIT_TOOL( SCH_ACTIONS::drawEllipse ) );
-    mgr->SetConditions( SCH_ACTIONS::drawEllipseArc, EDIT_TOOL( SCH_ACTIONS::drawEllipseArc ) );
+    mgr->SetConditions( SCH_ACTIONS::drawEllipse,        EDIT_TOOL( SCH_ACTIONS::drawEllipse ) );
+    mgr->SetConditions( SCH_ACTIONS::drawEllipseArc,     EDIT_TOOL( SCH_ACTIONS::drawEllipseArc ) );
     mgr->SetConditions( SCH_ACTIONS::drawArc,            EDIT_TOOL( SCH_ACTIONS::drawArc ) );
+    setArcModeConditions( SCH_ACTIONS::drawArc, isGraphicallyEditableCond );
     mgr->SetConditions( SCH_ACTIONS::drawBezier,         EDIT_TOOL( SCH_ACTIONS::drawBezier ) );
     mgr->SetConditions( SCH_ACTIONS::drawSymbolLines,    EDIT_TOOL( SCH_ACTIONS::drawSymbolLines ) );
     mgr->SetConditions( SCH_ACTIONS::drawSymbolPolygon,  EDIT_TOOL( SCH_ACTIONS::drawSymbolPolygon ) );
@@ -630,35 +847,39 @@ void SYMBOL_EDIT_FRAME::setupUIConditions()
 }
 
 
+void SYMBOL_EDIT_FRAME::onPluginAvailabilityChanged( wxCommandEvent& aEvt )
+{
+    wxLogTrace( traceApi, "Symbol editor frame: EDA_EVT_PLUGIN_AVAILABILITY_CHANGED" );
+    RecreateToolbars();
+    ReCreateMenuBar();
+    aEvt.Skip();
+}
+
+
 bool SYMBOL_EDIT_FRAME::CanCloseSymbolFromSchematic( bool doClose )
 {
     if( IsContentModified() )
     {
-        SCH_EDIT_FRAME* schframe = (SCH_EDIT_FRAME*) Kiway().Player( FRAME_SCH, false );
-        wxString        msg = _( "Save changes to '%s' before closing?" );
+        wxString msg = _( "Save changes to '%s' before closing?" );
 
-        switch( UnsavedChangesDialog( this, wxString::Format( msg, m_reference ), nullptr ) )
+        if( !HandleUnsavedChanges( this, wxString::Format( msg, m_reference ),
+                                   [&]() -> bool
+                                   {
+                                       SCH_EDIT_FRAME* schframe = (SCH_EDIT_FRAME*) Kiway().Player( FRAME_SCH, false );
+                                       LIB_SYMBOL*     symbol = GetCurSymbol();
+
+                                       if( schframe && symbol )  // Should be always the case
+                                           return schframe->SaveSymbolToSchematic( *symbol, m_schematicSymbolUUID );
+
+                                       return false;
+                                    } ) )
         {
-        case wxID_YES:
-            if( schframe && GetCurSymbol() )  // Should be always the case
-                schframe->SaveSymbolToSchematic( *GetCurSymbol(), m_schematicSymbolUUID );
-
-            break;
-
-        case wxID_NO:
-            break;
-
-        default:
-        case wxID_CANCEL:
             return false;
         }
     }
 
     if( doClose )
-    {
         SetCurSymbol( nullptr, false );
-        UpdateTitle();
-    }
 
     return true;
 }
@@ -666,16 +887,53 @@ bool SYMBOL_EDIT_FRAME::CanCloseSymbolFromSchematic( bool doClose )
 
 bool SYMBOL_EDIT_FRAME::canCloseWindow( wxCloseEvent& aEvent )
 {
-    // Shutdown blocks must be determined and vetoed as early as possible
-    if( KIPLATFORM::APP::SupportsShutdownBlockReason()
-            && aEvent.GetId() == wxEVT_QUERY_END_SESSION
-            && IsContentModified() )
+    // Shutdown blocks must be determined and vetoed as early as possible, before any modal prompt.
+    // IsContentModified only sees the active tab, so also account for dirty inactive instance tabs.
+    if( isBlockableSessionEnd() && ( IsContentModified() || hasDirtyInactiveInstanceTabs() ) )
     {
+        aEvent.Veto();
         return false;
     }
 
     if( m_isSymbolFromSchematic && !CanCloseSymbolFromSchematic( false ) )
+    {
+        aEvent.Veto();
         return false;
+    }
+
+    // Prompt for any dirty inactive instance (symbols from the schematic) tabs, which the active-tab
+    // checks above miss.
+    if( !promptToSaveInactiveInstanceTabs() )
+        return false;
+
+    // A dirty unsaved tab has no library buffer for saveAllLibraries to prompt about, so ask here
+    if( m_activeTab && m_activeTab->IsUnsaved() && GetScreen()->IsContentModified() )
+    {
+        wxString msg = wxString::Format( _( "Save changes to '%s' before closing?" ),
+                                         m_activeTab->GetDisplayName( true ) );
+
+        KIDIALOG dlg( this, msg, _( "Confirmation" ), wxYES_NO | wxCANCEL | wxICON_WARNING );
+        dlg.SetYesNoCancelLabels( _( "Save" ), _( "Discard Changes" ), _( "Cancel" ) );
+
+        switch( dlg.ShowModal() )
+        {
+        case wxID_YES:
+            if( !saveCurrentSymbol() )
+            {
+                aEvent.Veto();
+                return false;
+            }
+
+            break;
+
+        case wxID_NO:
+            break;
+
+        default:
+            aEvent.Veto();
+            return false;
+        }
+    }
 
     if( !saveAllLibraries( true ) )
         return false;
@@ -690,6 +948,20 @@ bool SYMBOL_EDIT_FRAME::canCloseWindow( wxCloseEvent& aEvent )
 void SYMBOL_EDIT_FRAME::doCloseWindow()
 {
     SCH_BASE_FRAME::doCloseWindow();
+
+    if( Pgm().ApiServerOrNull() )
+    {
+        Pgm().GetApiServer().DeregisterHandler( m_apiHandler.get() );
+
+        if( Kiface().IsSingle() )
+        {
+            Pgm().GetApiServer().DeregisterHandler( m_apiHandlerCommon.get() );
+            Pgm().GetApiServer().DeregisterHandler( m_apiLibrariesHandler.get() );
+        }
+    }
+
+    wxTheApp->Unbind( EDA_EVT_PLUGIN_AVAILABILITY_CHANGED,
+                      &SYMBOL_EDIT_FRAME::onPluginAvailabilityChanged, this );
 
     if( GetLibTree() )
         GetLibTree()->ShutdownPreviews();
@@ -768,14 +1040,9 @@ void SYMBOL_EDIT_FRAME::ToggleProperties()
     updateSelectionFilterVisbility();
 
     if( show )
-    {
-        SetAuiPaneSize( m_auimgr, propertiesPaneInfo,
-                        m_settings->m_AuiPanels.properties_panel_width, -1 );
-    }
+        SetAuiPaneSize( m_auimgr, propertiesPaneInfo, m_settings->m_AuiPanels.properties_panel_width, -1 );
     else
-    {
         m_settings->m_AuiPanels.properties_panel_width = m_propertiesPanel->GetSize().x;
-    }
 
     m_auimgr.Update();
     Refresh();
@@ -784,6 +1051,10 @@ void SYMBOL_EDIT_FRAME::ToggleProperties()
 
 void SYMBOL_EDIT_FRAME::ToggleLibraryTree()
 {
+    // An explicit toggle makes the live visibility authoritative, so drop any pending restore that
+    // LoadSymbolFromSchematic's auto-hide left behind.
+    m_libTreeAutoHiddenForSchematicEdit = false;
+
     wxAuiPaneInfo& treePane = m_auimgr.GetPane( m_treePane );
     treePane.Show( !IsLibraryTreeShown() );
     updateSelectionFilterVisbility();
@@ -860,7 +1131,7 @@ bool SYMBOL_EDIT_FRAME::IsSymbolFromLegacyLibrary() const
     {
         SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( &Prj() );
 
-        if( auto row = adapter->GetRow( m_symbol->GetLibNickname() ); row.has_value() )
+        if( std::optional<LIBRARY_TABLE_ROW*> row = adapter->GetRow( m_symbol->GetLibNickname() ); row.has_value() )
         {
             if( ( *row )->Type() == SCH_IO_MGR::ShowType( SCH_IO_MGR::SCH_LEGACY ) )
                 return true;
@@ -871,33 +1142,129 @@ bool SYMBOL_EDIT_FRAME::IsSymbolFromLegacyLibrary() const
 }
 
 
-wxString SYMBOL_EDIT_FRAME::GetCurLib() const
+void SYMBOL_EDIT_FRAME::updateInfoBar()
 {
-    wxString libNickname = Prj().GetRString( PROJECT::SCH_LIBEDIT_CUR_LIB );
+    // Use CallAfter so that we update the canvas before waiting for the infobar animation
+    CallAfter(
+            [this]()
+            {
+                WX_INFOBAR& infobar = *GetInfoBar();
+                infobar.RemoveAllButtons();
 
-    if( !libNickname.empty() )
-    {
-        if( !PROJECT_SCH::SymbolLibAdapter( &Prj() )->HasLibrary( libNickname ) )
-        {
-            Prj().SetRString( PROJECT::SCH_LIBEDIT_CUR_LIB, wxEmptyString );
-            libNickname = wxEmptyString;
-        }
-    }
+                wxArrayString msgs;
+                int           infobarFlags = wxICON_INFORMATION;
+                wxString      symbolName;
+                wxString      libName;
 
-    return libNickname;
-}
+                if( m_symbol )
+                {
+                    symbolName = m_symbol->GetName();
+                    libName = m_symbol->GetLibId().GetLibNickname().wx_str();
+                }
 
+                if( IsSymbolFromSchematic() )
+                {
+                    msgs.push_back( wxString::Format( _( "Editing %s from schematic.  Saving will update the "
+                                                         "schematic only." ),
+                                                      m_reference ) );
 
-wxString SYMBOL_EDIT_FRAME::SetCurLib( const wxString& aLibNickname )
-{
-    wxString old = GetCurLib();
+                    infobar.AddLink( wxString::Format( _( "Open symbol from library %s" ), UnescapeString( libName ) ),
+                            [this]( wxHyperlinkEvent& aEvent )
+                            {
+                                GetToolManager()->RunAction( SCH_ACTIONS::editLibSymbolWithLibEdit );
+                            } );
+                }
+                else if( IsSymbolFromLegacyLibrary() )
+                {
+                    msgs.push_back( _( "Symbols in legacy libraries are not editable.  Use Manage Symbol "
+                                       "Libraries to migrate to current format." ) );
 
-    if( aLibNickname.empty() || !PROJECT_SCH::SymbolLibAdapter( &Prj() )->HasLibrary( aLibNickname ) )
-        Prj().SetRString( PROJECT::SCH_LIBEDIT_CUR_LIB, wxEmptyString );
-    else
-        Prj().SetRString( PROJECT::SCH_LIBEDIT_CUR_LIB, aLibNickname );
+                    infobar.AddLink( _( "Manage symbol libraries" ),
+                            [this]( wxHyperlinkEvent& aEvent )
+                            {
+                                InvokeSchEditSymbolLibTable( &Kiway(), this );
+                            } );
+                }
+                else if( IsSymbolAlias() )
+                {
+                    msgs.push_back( wxString::Format( _( "Symbol %s is a derived symbol. Symbol graphics will "
+                                                         "not be editable." ),
+                                                      UnescapeString( symbolName ) ) );
 
-    return old;
+                    // Don't assume the parent symbol shared pointer is still valid.
+                    if( std::shared_ptr<LIB_SYMBOL> rootSymbol = m_symbol->GetRootSymbol() )
+                    {
+                        int      unit = GetUnit();
+                        int      bodyStyle = GetBodyStyle();
+                        wxString rootSymbolName = rootSymbol->GetName();
+
+                        infobar.AddLink( wxString::Format( _( "Open %s" ), UnescapeString( rootSymbolName ) ),
+                                [this, libName, rootSymbolName, unit, bodyStyle]( wxHyperlinkEvent& aEvent )
+                                {
+                                    LoadSymbolFromLib( libName, rootSymbolName, unit, bodyStyle );
+                                } );
+                    }
+                }
+
+                if( m_symbol && !IsSymbolFromSchematic() )
+                {
+                    MdwAddPartLinks( infobar, msgs, *this,
+                                     [this, id = m_symbol->GetLibId()]( const MDW_PART_ACTION& aAction )
+                                     {
+                                         // A link clicked after its part was closed or replaced acts on nothing
+                                         if( m_symbol && !IsSymbolFromSchematic() && m_symbol->GetLibId() == id )
+                                             MdwRunPartAction( *this, aAction.id, { id }, aAction.target );
+                                     } );
+                }
+
+                if( m_symbol
+                        && !IsSymbolFromSchematic()
+                        && m_libMgr->IsLibraryReadOnly( m_symbol->GetLibId().GetFullLibraryName() ) )
+                {
+                    msgs.push_back( _( "Library is read-only.  Changes cannot be saved to this library." ) );
+
+                    infobar.AddLink( _( "Create an editable copy" ),
+                            [this, libName]( wxHyperlinkEvent& aEvent )
+                            {
+                                wxString msg = wxString::Format( _( "Create an editable copy of the symbol or "
+                                                                    "the entire library (%s)?" ),
+                                                                 UnescapeString( libName ) );
+
+                                KIDIALOG errorDlg( this, msg, _( "Select type of item to save" ),
+                                                   wxYES_NO | wxCANCEL | wxICON_QUESTION );
+                                // These buttons are in a weird order(?)
+                                errorDlg.SetYesNoCancelLabels( _( "Copy symbol" ), _( "Cancel" ), _( "Copy library" ) );
+
+                                int choice = errorDlg.ShowModal();
+
+                                switch( choice )
+                                {
+                                case wxID_YES:    SaveSymbolCopyAs( true ); break;
+                                case wxID_CANCEL: SaveLibraryAs();          break;
+                                default:          return;
+                                }
+
+                                // Get rid of the save-will-update-schematic-only (or any other dismissable warning)
+                                WX_INFOBAR* local_infobar = GetInfoBar();
+
+                                if( local_infobar->IsShownOnScreen() && local_infobar->HasCloseButton() )
+                                    local_infobar->Dismiss();
+
+                                GetCanvas()->ForceRefresh();
+                            } );
+                }
+
+                if( msgs.empty() )
+                {
+                    infobar.Dismiss();
+                }
+                else
+                {
+                    wxString msg = wxJoin( msgs, '\n', '\0' );
+                    infobar.AddCloseButton();
+                    infobar.ShowMessage( msg, infobarFlags );
+                }
+            } );
 }
 
 
@@ -907,30 +1274,23 @@ void SYMBOL_EDIT_FRAME::SetCurSymbol( LIB_SYMBOL* aSymbol, bool aUpdateZoom )
 
     m_toolManager->RunAction( ACTIONS::selectionClear );
     GetCanvas()->GetView()->Clear();
-    delete m_symbol;
+
+    // Install the replacement and refresh the active context before freeing the old symbol, so the
+    // context never observes a freed pointer.
+    LIB_SYMBOL* oldSymbol = m_symbol;
 
     m_symbol = aSymbol;
+
+    if( m_activeTab )
+        m_activeTab->RefreshFrameOwnedObjects( m_symbol, static_cast<SCH_SCREEN*>( GetScreen() ) );
+
+    delete oldSymbol;
 
     // select the current symbol in the tree widget
     if( !IsSymbolFromSchematic() && m_symbol )
         GetLibTree()->SelectLibId( m_symbol->GetLibId() );
     else
         GetLibTree()->Unselect();
-
-    wxString symbolName;
-    wxString libName;
-
-    if( m_symbol )
-    {
-        symbolName = m_symbol->GetName();
-        libName = UnescapeString( m_symbol->GetLibId().GetLibNickname() );
-    }
-
-    // retain in case this wxFrame is re-opened later on the same PROJECT
-    Prj().SetRString( PROJECT::SCH_LIBEDIT_CUR_SYMBOL, symbolName );
-
-    // Ensure synchronized pin edit can be enabled only symbols with interchangeable units
-    m_SyncPinEdit = aSymbol && aSymbol->IsRoot() && aSymbol->IsMultiUnit() && !aSymbol->UnitsLocked();
 
     m_toolManager->ResetTools( TOOL_BASE::MODEL_RELOAD );
 
@@ -945,125 +1305,11 @@ void SYMBOL_EDIT_FRAME::SetCurSymbol( LIB_SYMBOL* aSymbol, bool aUpdateZoom )
     if( aUpdateZoom )
         m_toolManager->RunAction( ACTIONS::zoomFitScreen );
 
+    refreshTeamPart( true );
+
     GetCanvas()->Refresh();
     m_propertiesPanel->UpdateData();
-
-    WX_INFOBAR& infobar = *GetInfoBar();
-    infobar.RemoveAllButtons();
-
-    wxArrayString msgs;
-    int           infobarFlags = wxICON_INFORMATION;
-
-    if( IsSymbolFromSchematic() )
-    {
-        msgs.push_back( wxString::Format( _( "Editing symbol %s from schematic.  Saving will "
-                                             "update the schematic only." ),
-                                          m_reference ) );
-
-        wxString         link = wxString::Format( _( "Open symbol from library %s" ), libName );
-        wxHyperlinkCtrl* button = new wxHyperlinkCtrl( &infobar, wxID_ANY, link, wxEmptyString );
-
-        button->Bind( wxEVT_COMMAND_HYPERLINK, std::function<void( wxHyperlinkEvent& aEvent )>(
-                [this, symbolName, libName]( wxHyperlinkEvent& aEvent )
-                {
-                    GetToolManager()->RunAction( SCH_ACTIONS::editLibSymbolWithLibEdit );
-                } ) );
-
-        infobar.AddButton( button );
-    }
-    else if( IsSymbolFromLegacyLibrary() )
-    {
-        msgs.push_back( _( "Symbols in legacy libraries are not editable.  Use Manage Symbol "
-                           "Libraries to migrate to current format." ) );
-
-        wxString         link = _( "Manage symbol libraries" );
-        wxHyperlinkCtrl* button = new wxHyperlinkCtrl( &infobar, wxID_ANY, link, wxEmptyString );
-
-        button->Bind( wxEVT_COMMAND_HYPERLINK, std::function<void( wxHyperlinkEvent& aEvent )>(
-                [this]( wxHyperlinkEvent& aEvent )
-                {
-                    InvokeSchEditSymbolLibTable( &Kiway(), this );
-                } ) );
-
-        infobar.AddButton( button );
-    }
-    else if( IsSymbolAlias() )
-    {
-        msgs.push_back( wxString::Format( _( "Symbol %s is a derived symbol. Symbol graphics will "
-                                             "not be editable." ),
-                                          UnescapeString( symbolName ) ) );
-
-        // Don't assume the parent symbol shared pointer is still valid.
-        if( std::shared_ptr<LIB_SYMBOL> rootSymbol = m_symbol->GetRootSymbol() )
-        {
-            int      unit = GetUnit();
-            int      bodyStyle = GetBodyStyle();
-            wxString rootSymbolName = rootSymbol->GetName();
-            wxString link = wxString::Format( _( "Open %s" ), UnescapeString( rootSymbolName ) );
-
-            wxHyperlinkCtrl* button = new wxHyperlinkCtrl( &infobar, wxID_ANY, link,
-                                                           wxEmptyString );
-
-            button->Bind( wxEVT_COMMAND_HYPERLINK, std::function<void( wxHyperlinkEvent& aEvent )>(
-                    [this, rootSymbolName, unit, bodyStyle]( wxHyperlinkEvent& aEvent )
-                    {
-                        LoadSymbolFromCurrentLib( rootSymbolName, unit, bodyStyle );
-                    } ) );
-
-            infobar.AddButton( button );
-        }
-    }
-
-    if( m_symbol
-            && !IsSymbolFromSchematic()
-            && m_libMgr->IsLibraryReadOnly( m_symbol->GetLibId().GetFullLibraryName() ) )
-    {
-        msgs.push_back( _( "Library is read-only.  Changes cannot be saved to this library." ) );
-
-        wxString         link = wxString::Format( _( "Create an editable copy" ) );
-        wxHyperlinkCtrl* button = new wxHyperlinkCtrl( &infobar, wxID_ANY, link, wxEmptyString );
-
-        button->Bind( wxEVT_COMMAND_HYPERLINK, std::function<void( wxHyperlinkEvent& aEvent )>(
-                [this, symbolName, libName]( wxHyperlinkEvent& aEvent )
-                {
-                    wxString msg = wxString::Format( _( "Create an editable copy of the symbol or "
-                                                        "the entire library (%s)?" ),
-                                                     libName );
-
-                    KIDIALOG errorDlg( this, msg, _( "Select type of item to save" ),
-                                       wxYES_NO | wxCANCEL | wxICON_QUESTION );
-                    // These buttons are in a weird order(?)
-                    errorDlg.SetYesNoCancelLabels( _( "Copy symbol" ), _( "Cancel" ),
-                                                   _( "Copy library" ) );
-
-                    int choice = errorDlg.ShowModal();
-
-                    switch( choice )
-                    {
-                    case wxID_YES:
-                        SaveSymbolCopyAs( true );
-                        break;
-                    case wxID_CANCEL:
-                        SaveLibraryAs();
-                        break;
-                    default:
-                        // Do nothing
-                        break;
-                    }
-                } ) );
-
-        infobar.AddButton( button );
-    }
-
-    if( msgs.empty() )
-    {
-        infobar.Dismiss();
-    }
-    else
-    {
-        wxString msg = wxJoin( msgs, '\n', '\0' );
-        infobar.ShowMessage( msg, infobarFlags );
-    }
+    updateInfoBar();
 }
 
 
@@ -1076,20 +1322,59 @@ LIB_SYMBOL_LIBRARY_MANAGER& SYMBOL_EDIT_FRAME::GetLibManager()
 
 void SYMBOL_EDIT_FRAME::OnModify()
 {
+    // The properties panel and dialogs edit past the editable checks, so a locked symbol is put back here
+    if( IsContentReadOnly() )
+    {
+        wxBell();
+
+        m_teamPart.RefuseEdit( this,
+                               [this]()
+                               {
+                                   if( !m_symbol )
+                                       return false;
+
+                                   if( LIB_SYMBOL* saved = m_libMgr->GetBufferedSymbol( m_symbol->GetName(),
+                                                                                        m_symbol->GetLibNickname() ) )
+                                   {
+                                       SetCurSymbol( new LIB_SYMBOL( *saved ), false );
+                                   }
+
+                                   // The message panel still describes the value that was just refused
+                                   UpdateMsgPanel();
+                                   return true;
+                               } );
+        return;
+    }
+
     EDA_BASE_FRAME::OnModify();
 
     GetScreen()->SetContentModified();
 
-    if( !IsSymbolFromSchematic() )
-        storeCurrentSymbol();
+    if( !IsSymbolFromSchematic() && !( m_activeTab && m_activeTab->IsUnsaved() ) )
+    {
+        if( m_symbol && GetScreen()->IsContentModified() )
+            m_libMgr->UpdateSymbol( m_symbol, m_symbol->GetLibNickname() ); // UpdateSymbol() makes a copy
+    }
 
     if( m_isClosing )
         return;
 
-    GetLibTree()->RefreshLibTree();
+    wxString teamMessage = m_teamPart.Message();
+    refreshTeamPart( false );
 
-    if( !GetTitle().StartsWith( "*" ) )
-        UpdateTitle();
+    if( m_teamPart.Message() != teamMessage )
+        updateInfoBar();
+
+    // Clear preview so a later library-open gets its own tab instead of replacing this edited one.
+    if( m_activeTab )
+    {
+        m_activeTab->SetPreview( false );
+
+        if( int idx = m_tabsPanel->FindTab( m_activeTab->GetTabKey() ); idx >= 0 )
+            m_tabsPanel->MarkModified( idx, true );
+    }
+
+    GetLibTree()->RefreshLibTree();
 }
 
 
@@ -1138,7 +1423,7 @@ void SYMBOL_EDIT_FRAME::SetBodyStyle( int aBodyStyle )
 
 bool SYMBOL_EDIT_FRAME::SynchronizePins()
 {
-    return m_SyncPinEdit && m_symbol && m_symbol->IsMultiUnit() && !m_symbol->UnitsLocked();
+    return m_settings && m_settings->m_SyncPinEdit && m_symbol && m_symbol->IsMultiUnit() && !m_symbol->UnitsLocked();
 }
 
 
@@ -1165,7 +1450,7 @@ wxString SYMBOL_EDIT_FRAME::AddLibraryFile( bool aCreateNew )
     wxCHECK( optTable.has_value(), wxEmptyString );
     LIBRARY_TABLE* table = optTable.value();
 
-    wxString libName = fn.GetName();
+    wxString libName = LIB_ID::FixIllegalLibNicknameChars( fn.GetName() );
 
     if( libName.IsEmpty() )
         return wxEmptyString;
@@ -1180,6 +1465,16 @@ wxString SYMBOL_EDIT_FRAME::AddLibraryFile( bool aCreateNew )
 
     if( aCreateNew )
     {
+        // The file browser already asked to overwrite, so drop the old file here.
+        // CreateLibrary fails on an existing path.
+        if( fn.FileExists() && !wxRemoveFile( fn.GetFullPath() ) )
+        {
+            DisplayError( this, wxString::Format( _( "Could not overwrite the library file '%s'.\n"
+                                                     "Make sure you have write permissions and try again." ),
+                                                  fn.GetFullPath() ) );
+            return wxEmptyString;
+        }
+
         if( !m_libMgr->CreateLibrary( fn.GetFullPath(), scope ) )
         {
             DisplayError( this, wxString::Format( _( "Could not create the library file '%s'.\n"
@@ -1218,9 +1513,14 @@ wxString SYMBOL_EDIT_FRAME::AddLibraryFile( bool aCreateNew )
     if( success )
         adapter->LoadOne( fn.GetName() );
 
-    std::string packet = fn.GetFullPath().ToStdString();
-    this->Kiway().ExpressMail( FRAME_SCH_SYMBOL_EDITOR, MAIL_RELOAD_LIB, packet );
-    this->Kiway().ExpressMail( FRAME_SCH_SYMBOL_EDITOR, MAIL_LIB_EDIT, packet );
+    SyncLibraries( false );
+
+    if( m_treePane )
+    {
+        LIB_ID libId( fn.GetName(), wxEmptyString );
+        GetLibTree()->SelectLibId( libId );
+        GetLibTree()->CenterLibId( libId );
+    }
 
     return fn.GetFullPath();
 }
@@ -1333,28 +1633,39 @@ wxString SYMBOL_EDIT_FRAME::getTargetLib() const
 }
 
 
-void SYMBOL_EDIT_FRAME::SyncLibraries( bool aShowProgress, bool aPreloadCancelled,
-                                       const wxString& aForceRefresh )
+void SYMBOL_EDIT_FRAME::SyncLibraries( bool aShowProgress, bool aPreloadCancelled, const wxString& aForceRefresh )
 {
+    wxLogTrace( wxT( "KICAD_TABS_DBG" ),
+                wxT( "SYMBOL_EDIT_FRAME::SyncLibraries enter (progress=%d, forceRefresh='%s')" ),
+                aShowProgress, aForceRefresh );
+
     // Prevent re-entrant calls.  The progress dialog yields the event loop during Sync(),
     // which can dispatch queued UI events (e.g. menu clicks queued while the app was busy
     // loading libraries).  A re-entrant call would corrupt the library tree mid-rebuild.
     if( m_syncLibrariesInProgress )
+    {
+        wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "SYMBOL_EDIT_FRAME::SyncLibraries re-entrant; skipping" ) );
         return;
+    }
 
     m_syncLibrariesInProgress = true;
 
-    auto resetGuard = [this]( bool* )
-    {
-        m_syncLibrariesInProgress = false;
-    };
+    auto resetGuard =
+            [this]( bool* )
+            {
+                m_syncLibrariesInProgress = false;
+            };
 
     std::unique_ptr<bool, decltype( resetGuard )> guard( &m_syncLibrariesInProgress, resetGuard );
 
-    LIB_ID selected;
+    LIB_ID              selected;
+    std::vector<LIB_ID> expanded;
 
     if( m_treePane )
+    {
         selected = GetLibTree()->GetSelectedLibId();
+        expanded = GetLibTree()->GetExpandedLibraries();
+    }
 
     // Ensure any in-progress background library preloading is complete before syncing the
     // tree. Without this, libraries still in LOADING state get skipped by Sync(), resulting
@@ -1405,7 +1716,16 @@ void SYMBOL_EDIT_FRAME::SyncLibraries( bool aShowProgress, bool aPreloadCancelle
                 GetLibTree()->Unselect();
         }
 
+        wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "SYMBOL_EDIT_FRAME::SyncLibraries Regenerate" ) );
         GetLibTree()->Regenerate( true );
+
+        // Sync() collapsed the tree, so re-expand the libraries that were open before it.
+        for( const LIB_ID& libId : expanded )
+            GetLibTree()->ExpandLibId( libId );
+
+        // A filter selects its best match, which tree actions would take for the user's choice
+        if( selected.GetLibNickname().empty() )
+            GetLibTree()->Unselect();
 
         // Try to select the parent library, in case the symbol is not found
         if( !found && selected.IsValid() )
@@ -1416,15 +1736,9 @@ void SYMBOL_EDIT_FRAME::SyncLibraries( bool aShowProgress, bool aPreloadCancelle
             if( found )
                 GetLibTree()->SelectLibId( selected );
         }
-
-        // If no selection, see if there's a current symbol to centre
-        if( !selected.IsValid() && m_symbol )
-        {
-            LIB_ID current( GetCurLib(), m_symbol->GetName() );
-            GetLibTree()->CenterLibId( current );
-        }
     }
 
+    wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "SYMBOL_EDIT_FRAME::SyncLibraries exit" ) );
 }
 
 
@@ -1445,38 +1759,132 @@ void SYMBOL_EDIT_FRAME::UpdateLibraryTree( const wxDataViewItem& aTreeItem, LIB_
     if( aTreeItem.IsOk() )   // Can be not found in tree if the current footprint is imported
                              // from file therefore not yet in tree.
     {
-        static_cast<LIB_TREE_NODE_ITEM*>( aTreeItem.GetID() )->Update( aSymbol );
+        m_libMgr->GetAdapter()->UpdateItem( *static_cast<LIB_TREE_NODE_ITEM*>( aTreeItem.GetID() ), aSymbol );
         GetLibTree()->RefreshLibTree();
     }
 }
 
 
-bool SYMBOL_EDIT_FRAME::backupFile( const wxFileName& aOriginalFile, const wxString& aBackupExt )
+bool SYMBOL_EDIT_FRAME::backupLibrary( const wxFileName& aOriginalFile, wxString& aErrorMsg )
 {
-    if( aOriginalFile.FileExists() )
+    wxFileName backupFileName;
+
+    if( !aOriginalFile.IsDir() && aOriginalFile.FileExists() )
     {
-        wxFileName backupFileName( aOriginalFile );
-        backupFileName.SetExt( aBackupExt );
+        backupFileName = aOriginalFile;
+        backupFileName.SetExt( wxT( "bak" ) );
 
         if( backupFileName.FileExists() )
-            wxRemoveFile( backupFileName.GetFullPath() );
+        {
+            if( !wxRemoveFile( backupFileName.GetFullPath() ) )
+            {
+                aErrorMsg.Printf( _( "Failed to remove existing library backup file '%s'." ),
+                                  backupFileName.GetFullPath() );
+                return false;
+            }
+        }
 
         if( !wxCopyFile( aOriginalFile.GetFullPath(), backupFileName.GetFullPath() ) )
         {
-            DisplayError( this, wxString::Format( _( "Failed to save backup to '%s'." ),
-                                                  backupFileName.GetFullPath() ) );
+            aErrorMsg.Printf( _( "Failed to save backup to '%s'." ), backupFileName.GetFullPath() );
+            return false;
+        }
+    }
+    else if( aOriginalFile.IsDir() && aOriginalFile.DirExists() )
+    {
+        backupFileName.SetPath( aOriginalFile.GetPath() );
+        backupFileName.SetName( backupFileName.GetDirs().Last() + wxString( "_backup" ) );
+        backupFileName.SetExt( "zip" );
+
+        std::vector<wxString> libFiles;
+        wxDir libDir( aOriginalFile.GetPath() );
+        UNPACKED_SYMBOL_LIBRARY_DIR_TRAVERSER libTraverser( libFiles );
+
+        if( backupFileName.FileExists() )
+        {
+            if( !wxRemoveFile( backupFileName.GetFullPath() ) )
+            {
+                aErrorMsg.Printf( _( "Failed to remove existing library backup file '%s'." ),
+                                  backupFileName.GetFullPath() );
+                return false;
+            }
+        }
+
+        if( !libDir.IsOpened() )
+        {
+            aErrorMsg.Printf( _( "Error opening unpacked library directory: '%s'." ), aOriginalFile.GetPath() );
+            return false;
+        }
+
+        libDir.Traverse( libTraverser, wxEmptyString, wxDIR_FILES );
+
+        wxFFileOutputStream ostream( backupFileName.GetFullPath() );
+
+        if( !ostream.IsOk() )
+        {
+            aErrorMsg.Printf( _( "Failed to create library backup file '%s'." ), backupFileName.GetFullPath() );
+            return false;
+        }
+
+        // Use a large I/O buffer to improve compatibility with cloud-synced folders.
+        if( FILE* fp = ostream.GetFile()->fp() )
+            setvbuf( fp, nullptr, _IOFBF, KIPLATFORM::IO::CLOUD_SYNC_BUFFER_SIZE );
+
+        wxZipOutputStream zipstream( ostream, -1, wxConvUTF8 );
+
+        for( const wxString& fileName : libFiles )
+        {
+            wxFileName fn( fileName );
+            wxFileSystem fsFile;
+
+            fn.MakeRelativeTo( aOriginalFile.GetPath() );
+
+            wxString relativeFn = fn.GetFullPath();
+
+            // Read input file and add it to the zip file:
+            wxFSFile* infile = nullptr;
+            wxString  sysError;
+
+            {
+                // Failures are reported through an error dialog, prevent wx from popping its own dialog.
+                wxLogNull suppressSysErrorPopups;
+                infile = fsFile.OpenFile( fileName );
+
+                if( !infile )
+                {
+                    if( unsigned long code = wxSysErrorCode() )
+                        sysError = wxSysErrorMsgStr( code );
+                }
+            }
+
+            if( infile )
+            {
+                zipstream.PutNextEntry( relativeFn, infile->GetModificationTime() );
+                infile->GetStream()->Read( zipstream );
+                zipstream.CloseEntry();
+
+                delete infile;
+            }
+            else
+            {
+                if( sysError.IsEmpty() )
+                    aErrorMsg.Printf( _( "Failed to archive file '%s'." ), relativeFn );
+                else
+                    aErrorMsg.Printf( _( "Failed to archive file '%s': %s" ), relativeFn, sysError );
+
+                zipstream.Close();
+                return false;
+            }
+        }
+
+        if( !zipstream.Close() )
+        {
+            aErrorMsg.Printf( _( "Failed to create file '%s'." ), backupFileName.GetFullPath() );
             return false;
         }
     }
 
     return true;
-}
-
-
-void SYMBOL_EDIT_FRAME::storeCurrentSymbol()
-{
-    if( m_symbol && !GetCurLib().IsEmpty() && GetScreen()->IsContentModified() )
-        m_libMgr->UpdateSymbol( m_symbol, GetCurLib() ); // UpdateSymbol() makes a copy
 }
 
 
@@ -1487,18 +1895,6 @@ bool SYMBOL_EDIT_FRAME::IsCurrentSymbol( const LIB_ID& aLibId ) const
 
     // Now we can compare the libId of the current symbol and the root symbol
     return ( symbol && m_symbol && symbol->GetLibId() == m_symbol->GetLibId() );
-}
-
-
-void SYMBOL_EDIT_FRAME::emptyScreen()
-{
-    GetLibTree()->Unselect();
-    SetCurLib( wxEmptyString );
-    SetCurSymbol( nullptr, false );
-    SetScreen( m_dummyScreen );
-    ClearUndoRedoList();
-    m_toolManager->RunAction( ACTIONS::zoomFitScreen );
-    Refresh();
 }
 
 
@@ -1513,6 +1909,8 @@ void SYMBOL_EDIT_FRAME::CommonSettingsChanged( int aFlags )
         GetRenderSettings()->m_ShowHiddenFields = cfg->m_ShowHiddenFields;
         GetRenderSettings()->m_ShowPinAltIcons = cfg->m_ShowPinAltIcons;
 
+        // This editor always shows the axes, whatever a settings file not yet saved by it says
+        cfg->m_Window.grid.axes_enabled = true;
         GetGalDisplayOptions().ReadWindowSettings( cfg->m_Window );
     }
 
@@ -1528,6 +1926,18 @@ void SYMBOL_EDIT_FRAME::CommonSettingsChanged( int aFlags )
 
     if( aFlags & ENVVARS_CHANGED )
         SyncLibraries( true );
+
+    // The workspace preference decides whether the open symbol is a team part at all, and which libraries
+    // show a lifecycle, and so what a filter matches
+    if( m_teamPart.IntegrationToggled() )
+    {
+        refreshTeamPart( true );
+        updateInfoBar();
+        m_libMgr->GetAdapter()->RefreshLifecycle();
+
+        if( m_treePane )
+            m_treePane->GetLibTree()->Regenerate( true );
+    }
 
     Layout();
     SendSizeEvent();
@@ -1569,9 +1979,12 @@ void SYMBOL_EDIT_FRAME::SetScreen( BASE_SCREEN* aScreen )
 {
     SCH_BASE_FRAME::SetScreen( aScreen );
 
-    // Let tools add things to the view if necessary
     if( m_toolManager )
+    {
+        m_toolManager->SetEnvironment( aScreen, GetCanvas()->GetView(), GetCanvas()->GetViewControls(), GetSettings(),
+                                       this );
         m_toolManager->ResetTools( TOOL_BASE::MODEL_RELOAD );
+    }
 }
 
 
@@ -1701,6 +2114,8 @@ void SYMBOL_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
 {
     const std::string& payload = mail.GetPayload();
 
+    wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "SYMBOL_EDIT_FRAME::KiwayMailIn cmd=%d" ), (int) mail.Command() );
+
     switch( mail.Command() )
     {
     case MAIL_LIB_EDIT:
@@ -1724,45 +2139,87 @@ void SYMBOL_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
 
             libNickname = ( *libTableRow )->Nickname();
 
-            if( !adapter->HasLibrary( libNickname, true ) )
+            // An editor created for this mail starts its library preload only afterwards
+            if( !adapter->LoadEnabledLibrary( libNickname ) )
             {
-                msg.Printf( _( "The symbol library '%s' is not enabled in the current configuration." ),
-                            UnescapeString( libNickname ) );
-                msg += wxS( "\n" ) + _( "Use Manage Symbol Libraries to edit the configuration." );
-                DisplayErrorMessage( this, _( "Symbol library not enabled." ), msg );
+                reportLibraryNotEnabled( libNickname );
                 break;
             }
 
-            SetCurLib( libNickname );
-
-            if( m_treePane )
-            {
-                LIB_ID id( libNickname, wxEmptyString );
-                GetLibTree()->SelectLibId( id );
-                GetLibTree()->ExpandLibId( id );
-                GetLibTree()->CenterLibId( id );
-            }
+            // A new editor's tree gets its rows only from the preload's reload
+            if( !m_treePane || selectTreeLibrary( libNickname ) )
+                m_pendingTreeLibrary.clear();
+            else
+                m_pendingTreeLibrary = libNickname;
         }
 
         break;
 
-    case MAIL_RELOAD_LIB:
+    case MAIL_SCH_EDIT_LIBID:
     {
-        wxString          currentLib = GetCurLib();
+        LIB_ID libId;
+        const int badPos = libId.Parse( wxString::FromUTF8( payload ) );
 
-        FreezeLibraryTree();
-
-        // Check if the currently selected symbol library been removed or disabled.
-        if( !currentLib.empty()
-            && !PROJECT_SCH::SymbolLibAdapter( &Prj() )->HasLibrary( currentLib, true ) )
+        if( badPos == -1 && libId.IsValid() )
         {
-            SetCurLib( wxEmptyString );
-            emptyScreen();
+            SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( &Prj() );
+            const wxString          nickname = libId.GetLibNickname();
+
+            // An editor created for this mail starts its library preload only afterwards
+            if( !adapter->LoadEnabledLibrary( nickname ) )
+            {
+                reportLibraryNotEnabled( nickname );
+                break;
+            }
+
+            SYMBOL_AVAILABILITY availability = m_libMgr->SymbolAvailability( libId.GetLibItemName(), nickname );
+
+            if( availability == SYMBOL_AVAILABILITY::RENAMED_OR_DELETED )
+            {
+                reportSymbolRenamedOrDeleted( libId );
+                break;
+            }
+
+            // The part can have left its library since the request named it
+            if( availability == SYMBOL_AVAILABILITY::MISSING )
+            {
+                DisplayErrorMessage( this, wxString::Format( _( "Symbol '%s' was not found in library '%s'." ),
+                                                             UnescapeString( libId.GetLibItemName() ),
+                                                             UnescapeString( nickname ) ) );
+                break;
+            }
+
+            if( LoadSymbol( libId, 1, BODY_STYLE::BASE ) )
+                m_pendingTreeLibrary.clear();
+
+            Raise();
         }
 
-        SyncLibraries( true );
-        ThawLibraryTree();
-        RefreshLibraryTree();
+        break;
+    }
+
+    case MAIL_LIB_SAVE_ALL:
+        mail.SetPayload( saveAllLibraries( false ) ? "success" : "failed" );
+        break;
+
+    case MAIL_LIB_HAS_UNSAVED:
+    {
+        // A symbol from the schematic is saved with it, so Save All Libraries could never clear it
+        bool unsaved = HasLibModifications() || ( IsContentModified() && !IsSymbolFromSchematic() );
+        mail.SetPayload( unsaved ? "yes" : "no" );
+        break;
+    }
+
+    case MAIL_RELOAD_LIB:
+    {
+        wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "SYMBOL_EDIT_FRAME::KiwayMailIn MAIL_RELOAD_LIB -> SyncLibraries" ) );
+
+        // Untouched buffers hold the files as they were, and a pull may have changed them since
+        m_staleLibraries.merge( m_libMgr->GetBufferedLibraries() );
+        refreshStaleLibraries( true );
+
+        if( !m_pendingTreeLibrary.IsEmpty() && selectTreeLibrary( m_pendingTreeLibrary ) )
+            m_pendingTreeLibrary.clear();
 
         break;
     }
@@ -1777,19 +2234,20 @@ void SYMBOL_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
         if( !symbol )
             break;
 
-        // If the frame is disabled then a modal/quasi-modal dialog (such as the symbol properties dialog) is
-        // editing the current LIB_SYMBOL.  Refreshing it here would delete the symbol out from under the dialog
-        // and crash on dismissal.  The file watcher timer will retry the reload once the dialog has closed.
-        if( !IsEnabled() )
+        // A modal dialog may be registered before wxGTK disables the frame.  Refreshing the
+        // symbol in either state would delete the LIB_SYMBOL being edited by the dialog.
+        if( !IsEnabled() || Kiway().HasBlockingDialog() )
         {
             wxLogTrace( traceLibWatch, "Deferring symbol refresh; dialog is open on the symbol editor." );
             break;
         }
-        // Same issue exists for the move tool (SENTRY KICAD-8X8).
-        else if( m_toolManager && m_toolManager->GetTool<SYMBOL_EDITOR_MOVE_TOOL>()
-                               && m_toolManager->GetTool<SYMBOL_EDITOR_MOVE_TOOL>()->IsToolActive() )
+        // Defensive backstop for refresh mail that did not originate from this frame's debounce
+        // timer (which already defers while a tool is active).  An interactive tool holds
+        // references into the current symbol, so replacing it here would crash; drop this refresh
+        // and let the originating watcher retry.
+        else if( !ToolStackIsEmpty() )
         {
-            wxLogTrace( traceLibWatch, "Deferring symbol refresh; symbol editor is in move tool." );
+            wxLogTrace( traceLibWatch, "Deferring symbol refresh; an interactive tool is active." );
             break;
         }
 
@@ -1808,23 +2266,11 @@ void SYMBOL_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
 
         if( changedLib == libfullname )
         {
-            wxLogTrace( traceLibWatch, "Refreshing symbol %s", symbol->GetName() );
+            wxLogTrace( traceLibWatch, "Refreshing library %s", libName );
 
-            SetScreen( m_dummyScreen );  // UpdateLibraryBuffer will destroy the old screen
-            m_libMgr->UpdateLibraryBuffer( libName );
-
-            if( LIB_SYMBOL* lib_symbol = m_libMgr->GetBufferedSymbol( symbol->GetName(), libName ) )
-            {
-                // The buffered screen for the symbol
-                SCH_SCREEN* symbol_screen = m_libMgr->GetScreen( lib_symbol->GetName(), libName );
-
-                SetScreen( symbol_screen );
-                SetCurSymbol( new LIB_SYMBOL( *lib_symbol ), false );
-                RebuildSymbolUnitAndBodyStyleLists();
-
-                if( m_toolManager )
-                    m_toolManager->ResetTools( TOOL_BASE::MODEL_RELOAD );
-            }
+            // Rebuilding the buffer would drop unsaved edits in every tab on the library
+            m_staleLibraries.insert( libName );
+            refreshStaleLibraries( false );
         }
 
         break;
@@ -1887,9 +2333,11 @@ void SYMBOL_EDIT_FRAME::ClearUndoORRedoList( UNDO_REDO_LIST whichList, int aItem
 
     UNDO_REDO_CONTAINER& list = ( whichList == UNDO_LIST ) ? m_undoList : m_redoList;
 
+    // UR_TRANSIENT is flagged on the picked item, not the wrapper, so the shared deleters miss it.
+    // Free the items carrying UR_TRANSIENT. m_symbol never carries it, so the live copy is safe.
     if( aItemCount < 0 )
     {
-        list.ClearCommandList();
+        freeTransientUndoCommands( list, m_symbol );
     }
     else
     {
@@ -1901,10 +2349,15 @@ void SYMBOL_EDIT_FRAME::ClearUndoORRedoList( UNDO_REDO_LIST whichList, int aItem
             PICKED_ITEMS_LIST* curr_cmd = list.m_CommandsList[0];
             list.m_CommandsList.erase( list.m_CommandsList.begin() );
 
-            curr_cmd->ClearListAndDeleteItems( []( EDA_ITEM* aItem )
-                                               {
-                                                   delete aItem;
-                                               } );
+            for( unsigned jj = 0; jj < curr_cmd->GetCount(); ++jj )
+            {
+                EDA_ITEM* item = curr_cmd->GetPickedItem( jj );
+
+                if( item && item->HasFlag( UR_TRANSIENT ) && item != m_symbol )
+                    delete item;
+            }
+
+            curr_cmd->ClearItemsList();
             delete curr_cmd;    // Delete command
         }
     }
@@ -1914,6 +2367,19 @@ void SYMBOL_EDIT_FRAME::ClearUndoORRedoList( UNDO_REDO_LIST whichList, int aItem
 SELECTION& SYMBOL_EDIT_FRAME::GetCurrentSelection()
 {
     return m_toolManager->GetTool<SCH_SELECTION_TOOL>()->GetSelection();
+}
+
+
+bool SYMBOL_EDIT_FRAME::libTreeAutoHiddenForSchematicEdit( bool aWasFromSchematic,
+                                                           bool aRestorePending, bool aTreeShownNow )
+{
+    // Auto-hiding a visible tree schedules its restore. A chained schematic edit finds the tree
+    // already auto-hidden, so keep the pending restore rather than dropping it. An explicit user
+    // toggle clears the flag elsewhere, so a tree hidden without a pending restore stays that way.
+    if( aTreeShownNow )
+        return true;
+
+    return aWasFromSchematic && aRestorePending;
 }
 
 
@@ -1971,37 +2437,46 @@ void SYMBOL_EDIT_FRAME::LoadSymbolFromSchematic( SCH_SYMBOL* aSymbol )
 
     symbol->SetFields( fullSetOfFields );
 
-    if( m_symbol )
-        SetCurSymbol( nullptr, false );
-
-    m_isSymbolFromSchematic = true;
-    m_schematicSymbolUUID = aSymbol->m_Uuid;
-    m_reference = symbol->GetReferenceField().GetText();
-    m_unit = std::max( 1, aSymbol->GetUnit() );
-    m_bodyStyle = std::max( 1, aSymbol->GetBodyStyle() );
+    const wxString reference = symbol->GetReferenceField().GetText();
+    const int      unit = std::max( 1, aSymbol->GetUnit() );
+    const int      bodyStyle = std::max( 1, aSymbol->GetBodyStyle() );
 
     // Optimize default edit options for this symbol
     // Usually if units are locked, graphic items are specific to each unit
     // and if units are interchangeable, graphic items are common to units
-    SYMBOL_EDITOR_DRAWING_TOOLS* tools = GetToolManager()->GetTool<SYMBOL_EDITOR_DRAWING_TOOLS>();
-    tools->SetDrawSpecificUnit( symbol->UnitsLocked() );
+    SetDrawSpecificUnit( symbol->UnitsLocked() );
 
-    // The buffered screen for the symbol
+    // Hand the transient working symbol/screen to a session-only instance tab, whose activation
+    // restores the frame's schematic-source state so the save path routes back to the schematic.
     SCH_SCREEN* tmpScreen = new SCH_SCREEN();
 
-    SetScreen( tmpScreen );
-    SetCurSymbol( symbol.release(), true );
     setSymWatcher( nullptr );
+
+    SYMBOL_EDITOR_TAB_CONTEXT* ctx = findOrCreateSymbolInstanceTab( symbol.release(), tmpScreen,
+                                                                    aSymbol->m_Uuid, reference, unit,
+                                                                    bodyStyle );
+    wxCHECK( ctx, /* void */ );
 
     ReCreateMenuBar();
     RecreateToolbars();
 
-    if( IsLibraryTreeShown() )
-        ToggleLibraryTree();
+    // Auto-hide the tree while editing a schematic symbol, remembering to restore it in SaveSettings
+    // so the user's preference survives a restart. Hide via the pane directly, not ToggleLibraryTree,
+    // which would treat this as a user toggle and drop the pending restore.
+    m_libTreeAutoHiddenForSchematicEdit = libTreeAutoHiddenForSchematicEdit(
+            m_isSymbolFromSchematic, m_libTreeAutoHiddenForSchematicEdit, IsLibraryTreeShown() );
 
-    UpdateTitle();
+    if( IsLibraryTreeShown() )
+    {
+        m_auimgr.GetPane( m_treePane ).Show( false );
+        updateSelectionFilterVisbility();
+        m_auimgr.Update();
+        Refresh();
+    }
+
     RebuildSymbolUnitAndBodyStyleLists();
     UpdateSymbolMsgPanelInfo();
+    updateInfoBar();
 
     // Let tools add things to the view if necessary
     if( m_toolManager )
@@ -2021,18 +2496,9 @@ bool SYMBOL_EDIT_FRAME::addLibTableEntry( const wxString& aLibFile, LIBRARY_TABL
     LIBRARY_MANAGER&        manager = Pgm().GetLibraryManager();
     const ENV_VAR_MAP&      envVars = Pgm().GetLocalEnvVariables();
 
-    if( adapter->HasLibrary( libNickname ) )
-    {
-        wxString tmp;
-        int suffix = 1;
-
-        while( adapter->HasLibrary( libNickname ) )
-        {
-            tmp.Printf( "%s%d", fn.GetName(), suffix );
-            libNickname = tmp;
-            suffix += 1;
-        }
-    }
+    // Rows that failed to load still own their nickname
+    for( int suffix = 1; adapter->GetRow( libNickname ); ++suffix )
+        libNickname = wxString::Format( wxS( "%s%d" ), fn.GetName(), suffix );
 
     std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, aScope );
     wxCHECK( optTable.has_value(), false );
@@ -2048,7 +2514,7 @@ bool SYMBOL_EDIT_FRAME::addLibTableEntry( const wxString& aLibFile, LIBRARY_TABL
                                                                                     : wxString( wxEmptyString ) );
 
     row->SetURI( normalizedPath );
-    row->SetType( SCH_IO_MGR::ShowType( SCH_IO_MGR::GuessPluginTypeFromLibPath( normalizedPath ) ) );
+    row->SetType( SCH_IO_MGR::ShowType( SCH_IO_MGR::SCH_KICAD ) );
 
     bool success = true;
 
@@ -2078,27 +2544,16 @@ bool SYMBOL_EDIT_FRAME::replaceLibTableEntry( const wxString& aLibNickname, cons
     SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( &Prj() );
     LIBRARY_MANAGER&        manager = Pgm().GetLibraryManager();
     LIBRARY_TABLE*          table = nullptr;
-    LIBRARY_TABLE_SCOPE     scope = LIBRARY_TABLE_SCOPE::GLOBAL;
+    LIBRARY_TABLE_SCOPE     scope = LIBRARY_TABLE_SCOPE::PROJECT;
 
-    // Check the global library table first because checking the project library table
-    // checks the global library table as well due to library chaining.
+    // Prefer the project row, which shadows a global row of the same name
+    if( !adapter->GetRow( aLibNickname, scope ) )
+        scope = LIBRARY_TABLE_SCOPE::GLOBAL;
+
     if( adapter->GetRow( aLibNickname, scope ) )
     {
-        std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, scope );
-        wxCHECK( optTable.has_value(), false );
-        table = optTable.value();
-    }
-    else
-    {
-        scope = LIBRARY_TABLE_SCOPE::PROJECT;
-
-        if( adapter->GetRow( aLibNickname, scope ) )
-        {
-            std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, scope );
-
-            if( optTable.has_value() )
-                table = optTable.value();
-        }
+        if( std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, scope ) )
+            table = optTable.value();
     }
 
     wxCHECK( table, false );
@@ -2150,7 +2605,538 @@ bool SYMBOL_EDIT_FRAME::IsSymbolAlias() const
 
 bool SYMBOL_EDIT_FRAME::IsSymbolEditable() const
 {
+    if( IsContentReadOnly() )
+        return false;
+
     return m_symbol && ( !IsSymbolFromLegacyLibrary() || IsSymbolFromSchematic() );
+}
+
+
+bool SYMBOL_EDIT_FRAME::IsSymbolGraphicallyEditable() const
+{
+    // Cannot edit graphics of symbols from legacy libraries, or of symbol aliases
+    // unless the symbol is from a schematic (in which case it is a working copy of the symbol).
+    if( IsContentReadOnly() )
+        return false;
+
+    return m_symbol && ( ( !IsSymbolFromLegacyLibrary() && !IsSymbolAlias() ) || IsSymbolFromSchematic() );
+}
+
+
+std::optional<MDW_PART_TARGET> SYMBOL_EDIT_FRAME::resolveTeamPart( const wxString& aLibrary, const wxString& aName )
+{
+    if( !MDW_LIBRARY_SOURCES::TeamLibrariesEnabled() )
+        return std::nullopt;
+
+    SYMBOL_LIBRARY_ADAPTER*           adapter = PROJECT_SCH::SymbolLibAdapter( &Prj() );
+    std::optional<LIBRARY_TABLE_ROW*> row = adapter->GetRow( aLibrary );
+
+    if( !row )
+        return std::nullopt;
+
+    const wxString path = LIBRARY_MANAGER::GetFullURI( *row, true );
+
+    std::optional<MDW_PART_TARGET> target = MdwPartTarget(
+            MDW_LIBRARY_TYPE::SYMBOL, **row, aName, MdwTeamPartFile( MDW_LIBRARY_TYPE::SYMBOL, path, aName, nullptr ) );
+
+    // Only the listing knows the file a folder symbol shares with others
+    if( target && target->listed )
+        target->localPath = MdwTeamPartFile( MDW_LIBRARY_TYPE::SYMBOL, path, aName, &target->listed->member );
+
+    return target;
+}
+
+
+bool SYMBOL_EDIT_FRAME::RefuseReleasedChange( const wxString& aLibrary, const wxString& aName )
+{
+    // GetBufferedSymbol reports a missing name as an error, and a new name is not one
+    if( !m_libMgr->SymbolExists( aName, aLibrary ) )
+        return false;
+
+    LIB_SYMBOL* symbol = m_libMgr->GetBufferedSymbol( aName, aLibrary );
+
+    if( !symbol )
+        return false;
+
+    return MDW_PART_CONTROLLER::RefuseReleased( this, ReleasedTeamPart( *symbol, aLibrary ), UnescapeString( aName ) );
+}
+
+
+std::optional<MDW_PART_STATE> SYMBOL_EDIT_FRAME::ReleasedTeamPart( const LIB_SYMBOL& aSymbol, const wxString& aLibrary )
+{
+    // The open part's own state is newer than any listing
+    if( m_symbol && !IsSymbolFromSchematic() && m_symbol->GetLibNickname() == aLibrary
+        && m_symbol->GetName() == aSymbol.GetName() && m_teamPart.IsTeamPart() )
+    {
+        return m_teamPart.ReadOnlyState();
+    }
+
+    return MDW_PART_CONTROLLER::ReleasedState( resolveTeamPart( aLibrary, aSymbol.GetName() ) );
+}
+
+
+void SYMBOL_EDIT_FRAME::listenForTeamListings()
+{
+    m_teamPart.ListenForListings(
+            [this]()
+            {
+                refreshTeamPart( true, true );
+                updateInfoBar();
+            },
+            [this]( const MDW_MEMBER_CHANGES& aChanges )
+            {
+                m_libMgr->GetAdapter()->RefreshLifecycle( aChanges );
+
+                // Rescoring reorders the libraries a running sync walks, and that sync regenerates when done
+                if( m_treePane && !m_syncLibrariesInProgress )
+                    m_treePane->GetLibTree()->RefreshFiltered();
+            } );
+}
+
+
+void SYMBOL_EDIT_FRAME::refreshTeamPart( bool aReload, bool aKeepUnresolved )
+{
+    wxString key = m_symbol && !IsSymbolFromSchematic() ? m_symbol->GetLibId().Format().wx_str() : wxString();
+
+    listenForTeamListings();
+
+    if( aReload || key != m_teamPart.Key() )
+    {
+        std::optional<MDW_PART_TARGET> target;
+
+        if( m_symbol && !IsSymbolFromSchematic() )
+            target = resolveTeamPart( m_symbol->GetLibNickname(), m_symbol->GetName() );
+
+        // A source still coming up after a reconnect resolves nothing yet, and the part stays protected meanwhile
+        if( target || !aKeepUnresolved || key != m_teamPart.Key() )
+        {
+            m_teamPart.SetPart( std::move( target ), m_symbol ? UnescapeString( m_symbol->GetName() ) : wxString(),
+                                key );
+        }
+    }
+
+    // The flattened digest misses what only the saved member holds, such as which parent a derived symbol names
+    if( m_teamPart.IsTeamPart() && m_symbol )
+    {
+        m_teamPart.SetDigest( KICAD_DIFF::SymbolDigest( *m_symbol ),
+                              KICAD_DIFF::SymbolDigest( *m_symbol, KICAD_DIFF::SYMBOL_DIGEST::MEMBER ) );
+    }
+}
+
+
+void SYMBOL_EDIT_FRAME::reportSymbolRenamedOrDeleted( const LIB_ID& aLibId )
+{
+    wxString msg = wxString::Format( _( "Symbol '%s' was renamed or deleted in the Symbol Editor." ),
+                                     UnescapeString( aLibId.GetLibItemName() ) );
+    wxString extra =
+            wxString::Format( _( "Save or revert library '%s' first." ), UnescapeString( aLibId.GetLibNickname() ) );
+
+    DisplayErrorMessage( this, msg, extra );
+}
+
+
+void SYMBOL_EDIT_FRAME::reportLibraryNotEnabled( const wxString& aNickname )
+{
+    wxString msg = wxString::Format( _( "The symbol library '%s' is not enabled in the current configuration." ),
+                                     UnescapeString( aNickname ) );
+
+    msg += wxS( "\n" ) + _( "Use Manage Symbol Libraries to edit the configuration." );
+    DisplayErrorMessage( this, _( "Symbol library not enabled." ), msg );
+}
+
+
+bool SYMBOL_EDIT_FRAME::selectTreeLibrary( const wxString& aNickname )
+{
+    LIB_ID id( aNickname, wxEmptyString );
+
+    if( !m_libMgr->GetAdapter()->FindItem( id ) )
+        return false;
+
+    GetLibTree()->SelectLibId( id );
+    GetLibTree()->ExpandLibId( id );
+    GetLibTree()->CenterLibId( id );
+    return true;
+}
+
+
+void SYMBOL_EDIT_FRAME::refreshStaleLibraries( bool aSync )
+{
+    const std::set<wxString> buffered = m_libMgr->GetBufferedLibraries();
+
+    // A buffer made since is read from the file as it is now
+    std::erase_if( m_staleLibraries,
+                   [&]( const wxString& aLibrary )
+                   {
+                       return !buffered.contains( aLibrary );
+                   } );
+
+    LIB_SYMBOL* current = GetCurSymbol();
+    wxString    lib = current ? current->GetLibId().GetLibNickname().wx_str() : wxString();
+    bool        idle = IsEnabled() && !Kiway().HasBlockingDialog() && ToolStackIsEmpty();
+
+    // The open symbol is a copy, so an unedited one is refreshed when nothing holds on to it
+    bool refresh = current && !IsContentModified() && !IsSymbolFromSchematic() && idle;
+
+    // A tab's copy of a derived symbol links to its parent in the buffer, so a buffer stays while a tab on it
+    // cannot be refreshed with it
+    std::set<wxString> held;
+
+    if( current && !refresh )
+        held.insert( lib );
+
+    for( const std::unique_ptr<SYMBOL_EDITOR_TAB_CONTEXT>& ctx : m_tabContexts )
+    {
+        if( ctx.get() != m_activeTab && ( !idle || ctx->IsModified() ) )
+            held.insert( ctx->GetLibrary() );
+    }
+
+    std::set<wxString> droppable;
+    std::ranges::set_difference( m_staleLibraries, held, std::inserter( droppable, droppable.end() ) );
+
+    // A derived copy's parent lives in the buffer, so a copy the reload removes is flattened before it goes
+    std::map<const LIB_SYMBOL*, std::unique_ptr<LIB_SYMBOL>> flattened;
+
+    auto flatten = [&]( const LIB_SYMBOL* aCopy )
+    {
+        if( aCopy && aCopy->IsDerived() )
+            flattened[aCopy] = aCopy->Flatten();
+    };
+
+    if( refresh && droppable.contains( lib ) )
+        flatten( current );
+
+    for( const std::unique_ptr<SYMBOL_EDITOR_TAB_CONTEXT>& ctx : m_tabContexts )
+    {
+        if( ctx.get() != m_activeTab && droppable.contains( ctx->GetLibrary() ) )
+            flatten( ctx->GetSymbol() );
+    }
+
+    std::vector<wxString> dropped = m_libMgr->DropUnmodifiedBuffers( droppable );
+
+    for( const wxString& library : dropped )
+        m_staleLibraries.erase( library );
+
+    if( !m_staleLibraries.empty() )
+        m_staleLibrariesTimer.StartOnce( 1000 );
+
+    if( dropped.empty() && !aSync )
+        return;
+
+    // Only the pane is frozen. A frozen adapter hides every parent, and the view rebuilt from it
+    // at the end of the sync is left with rows that no longer exist
+    m_treePane->Freeze();
+
+    // Suppress the progress dialog for this background reload. It would steal focus from the
+    // editor that broadcast the reload, and the tree is already frozen around the sync.
+    SyncLibraries( false );
+    m_treePane->Thaw();
+    RefreshLibraryTree();
+
+    auto replacementFor = [&]( const LIB_SYMBOL& aCopy, const wxString& aLibrary ) -> LIB_SYMBOL*
+    {
+        if( m_libMgr->SymbolExists( aCopy.GetName(), aLibrary ) )
+        {
+            if( LIB_SYMBOL* refreshed = m_libMgr->GetBufferedSymbol( aCopy.GetName(), aLibrary ) )
+                return new LIB_SYMBOL( *refreshed );
+        }
+
+        auto it = flattened.find( &aCopy );
+        return it != flattened.end() ? it->second.release() : nullptr;
+    };
+
+    if( refresh && alg::contains( dropped, lib ) )
+    {
+        if( LIB_SYMBOL* replacement = replacementFor( *current, lib ) )
+        {
+            // The undo list holds the replaced copy's items
+            ClearUndoRedoList();
+            SetCurSymbol( replacement, false );
+            RebuildSymbolUnitAndBodyStyleLists();
+
+            if( m_toolManager )
+                m_toolManager->ResetTools( TOOL_BASE::MODEL_RELOAD );
+
+            UpdateMsgPanel();
+        }
+    }
+
+    for( const std::unique_ptr<SYMBOL_EDITOR_TAB_CONTEXT>& ctx : m_tabContexts )
+    {
+        if( ctx.get() == m_activeTab || !ctx->GetSymbol() || !alg::contains( dropped, ctx->GetLibrary() ) )
+            continue;
+
+        if( LIB_SYMBOL* replacement = replacementFor( *ctx->GetSymbol(), ctx->GetLibrary() ) )
+        {
+            clearSymbolTabUndoRedo( *ctx );
+            ctx->ReplaceDetachedSymbol( replacement );
+        }
+    }
+}
+
+
+bool SYMBOL_EDIT_FRAME::reloadSymbolFromLibrary()
+{
+    LIB_SYMBOL* symbol = GetCurSymbol();
+
+    if( !symbol )
+        return false;
+
+    // Capture the name now. UpdateLibraryBuffer() recreates the buffer, so reading it from the
+    // buffer copy afterwards would be a use-after-free.
+    const wxString name = symbol->GetName();
+    const wxString libName = symbol->GetLibId().GetLibNickname();
+
+    m_libMgr->UpdateLibraryBuffer( libName );
+
+    LIB_SYMBOL* refreshed = m_libMgr->GetBufferedSymbol( name, libName );
+
+    if( !refreshed )
+        return false;
+
+    // Undoing past the reload would bring back content the file no longer holds
+    ClearUndoRedoList();
+    SetCurSymbol( new LIB_SYMBOL( *refreshed ), false );
+    RebuildSymbolUnitAndBodyStyleLists();
+
+    if( m_toolManager )
+        m_toolManager->ResetTools( TOOL_BASE::MODEL_RELOAD );
+
+    UpdateMsgPanel();
+    return true;
+}
+
+
+bool SYMBOL_EDIT_FRAME::CanReloadPart( bool aDiscardEdits )
+{
+    // Rebuilding the library buffer would drop unsaved edits and pull the symbol from under a tool
+    if( !m_symbol || IsSymbolFromSchematic() || !IsEnabled() || Kiway().HasBlockingDialog() || !ToolStackIsEmpty() )
+        return false;
+
+    if( aDiscardEdits )
+        return !m_libMgr->IsLibraryModifiedBesides( m_symbol->GetLibNickname(), m_symbol->GetName() );
+
+    return !IsContentModified() && !m_libMgr->IsLibraryModified( m_symbol->GetLibNickname() );
+}
+
+
+bool SYMBOL_EDIT_FRAME::ReloadPart( bool aDiscardEdits )
+{
+    if( !CanReloadPart( aDiscardEdits ) )
+        return false;
+
+    LIB_ID         id = m_symbol->GetLibId();
+    const wxString libName = m_symbol->GetLibNickname();
+    const bool     edited = GetScreen()->IsContentModified()
+                        || m_libMgr->IsSymbolModified( m_symbol->GetName(), libName );
+
+    // Reverting closes the symbol's tabs too, which would otherwise keep their copy of the edits
+    if( aDiscardEdits && edited )
+        Revert( id, false );
+
+    // A same-second rewrite keeps the cached library's timestamp, so its plugin is made afresh
+    PROJECT_SCH::SymbolLibAdapter( &Prj() )->ReloadLibraryEntry( libName );
+
+    return reloadSymbolFromLibrary();
+}
+
+
+std::optional<std::string> SYMBOL_EDIT_FRAME::CurrentFormat( const std::string&              aDestination,
+                                                             const std::vector<std::string>& aFolder,
+                                                             const std::string& aPartFile, const wxString& aName )
+{
+    return KICAD_DIFF::SYM_LIB_DIFFER::UpgradedWithMember( aDestination, aFolder, aPartFile, aName );
+}
+
+
+void SYMBOL_EDIT_FRAME::PopTool( const TOOL_EVENT& aEvent )
+{
+    SCH_BASE_FRAME::PopTool( aEvent );
+
+    if( ToolStackIsEmpty() )
+        m_teamPart.RecheckOutcome();
+}
+
+
+void SYMBOL_EDIT_FRAME::GetLatest()
+{
+    if( m_symbol )
+        MdwUpdatePartLibrary( *this, m_symbol->GetLibNickname() );
+}
+
+
+std::optional<MDW_PART_TARGET> SYMBOL_EDIT_FRAME::ResolvePart( const LIB_ID& aId )
+{
+    return resolveTeamPart( aId.GetLibNickname(), aId.GetLibItemName() );
+}
+
+
+bool SYMBOL_EDIT_FRAME::OpenPart( const LIB_ID& aId )
+{
+    return MdwOpenPartOnce(
+            [&]()
+            {
+                return m_symbol && !IsSymbolFromSchematic() && m_symbol->GetLibId() == aId;
+            },
+            [&]()
+            {
+                LoadSymbol( aId, 0, 0 );
+            } );
+}
+
+
+void SYMBOL_EDIT_FRAME::RefreshPart()
+{
+    refreshTeamPart( false );
+    updateInfoBar();
+}
+
+
+bool SYMBOL_EDIT_FRAME::DescribeForRelease( MDW_RELEASE_ITEM& aItem, const std::vector<LIB_ID>& aReleasing )
+{
+    const wxString library = aItem.id.GetLibNickname();
+    LIB_SYMBOL*    symbol = m_libMgr->GetBufferedSymbol( aItem.id.GetLibItemName(), library );
+
+    if( !symbol )
+        return false;
+
+    aItem.footprint = symbol->GetFootprintField().GetText();
+
+    const bool open = m_symbol && !IsSymbolFromSchematic() && m_symbol->GetLibId() == aItem.id;
+
+    aItem.modified = m_libMgr->IsSymbolModified( aItem.id.GetLibItemName(), library )
+                     || ( open && GetScreen()->IsContentModified() );
+
+    std::optional<LIBRARY_TABLE_ROW*> row = PROJECT_SCH::SymbolLibAdapter( &Prj() )->GetRow( library );
+
+    if( !row )
+        return true;
+
+    for( LIB_SYMBOL* other : m_libMgr->EnumerateSymbols( library ) )
+    {
+        if( m_libMgr->IsSymbolModified( other->GetName(), library )
+            && !alg::contains( aReleasing, LIB_ID( library, other->GetName() ) ) )
+        {
+            aItem.unsaved.Add( UnescapeString( other->GetName() ) );
+        }
+    }
+
+    return true;
+}
+
+
+void SYMBOL_EDIT_FRAME::CheckInLibrary( const wxString& aNickname )
+{
+    MdwCheckInPartLibrary( *this, aNickname, m_libMgr->IsLibraryModified( aNickname ),
+                           [&]()
+                           {
+                               return SaveLibraryHeadless( aNickname );
+                           } );
+}
+
+
+void SYMBOL_EDIT_FRAME::UpgradeLibraryFormat( const wxString& aNickname )
+{
+    const bool open =
+            m_symbol && !IsSymbolFromSchematic() && m_symbol->GetLibId().GetLibNickname().wx_str() == aNickname;
+
+    // The upgrade saves the files under the buffer, whose edits would then be lost or undo the upgrade
+    if( m_libMgr->IsLibraryModified( aNickname ) || ( open && IsContentModified() ) )
+    {
+        DisplayErrorMessage( this, wxString::Format( _( "Save or revert the changes to '%s' before upgrading its "
+                                                        "format." ),
+                                                     aNickname ) );
+        return;
+    }
+
+    auto save = [this]( const wxString& aPath, const wxString& aOutput )
+    {
+        // A handler of its own, so a job another caller runs keeps its reporter
+        EESCHEMA_JOBS_HANDLER handler( &Kiway() );
+        JOB_SYM_UPGRADE       job;
+        WX_STRING_REPORTER    reporter;
+        WX_PROGRESS_REPORTER  progress( this, _( "Upgrading Library Format" ), 1, PR_NO_ABORT );
+
+        job.m_libraryPath = aPath;
+        job.m_outputLibraryPath = aOutput;
+
+        // A folder whose last file is current reads as current, though its other files are not
+        job.m_force = true;
+
+        return handler.RunJob( &job, &reporter, &progress ) == CLI::EXIT_CODES::OK;
+    };
+
+    // The files changed under the buffer, whether the upgrade stood or was put back
+    if( UpgradeTeamLibraryFormat( this, Kiway(), aNickname, SEXPR_SYMBOL_LIB_FILE_VERSION, save ) )
+    {
+        m_staleLibraries.insert( aNickname );
+        refreshStaleLibraries( true );
+    }
+}
+
+
+bool SYMBOL_EDIT_FRAME::SaveForRelease( std::vector<MDW_RELEASE_ITEM>& aItems )
+{
+    std::set<wxString> libraries;
+
+    for( const MDW_RELEASE_ITEM& item : aItems )
+        libraries.insert( item.id.GetLibNickname() );
+
+    // A clean library is left alone, since saving a folder rewrites every file in it
+    for( const wxString& library : libraries )
+    {
+        if( m_libMgr->IsLibraryModified( library ) && !saveLibrary( library, SAVE_LIBRARY_AS::ORIGINAL ) )
+            return false;
+    }
+
+    if( IsLibraryTreeShown() )
+        m_treePane->GetLibTree()->RefreshLibTree();
+
+    bool settled = false;
+
+    for( MDW_RELEASE_ITEM& item : aItems )
+    {
+        const wxString library = item.id.GetLibNickname();
+
+        // A listing still being read again falls back to the one shown, which the backend refuses if it is stale
+        if( std::optional<MDW_PART_TARGET> target = ResolvePart( item.id ) )
+            item.target = std::move( *target );
+
+        MDW_OVERWRITE_ANSWER answer = SettleOverwrittenPart( this, Kiway(), &Prj(), item.target );
+        const bool           open = m_symbol && !IsSymbolFromSchematic() && m_symbol->GetLibId() == item.id;
+
+        if( answer == MDW_OVERWRITE_ANSWER::CANCELLED )
+        {
+            item.held = _( "Not released" );
+            continue;
+        }
+
+        if( answer == MDW_OVERWRITE_ANSWER::REWRITTEN )
+        {
+            if( open )
+                m_teamPart.Settle();
+
+            settled = true;
+            item.held = _( "Rewritten with the version you chose; review it and release again" );
+            continue;
+        }
+
+        // Settling brings the copy up to date, which may have reloaded the symbol
+        const LIB_SYMBOL* symbol = open ? m_symbol : m_libMgr->GetBufferedSymbol( item.id.GetLibItemName(), library );
+
+        if( !symbol )
+        {
+            item.held = _( "No longer in its library" );
+            continue;
+        }
+
+        KICAD_DIFF::SetReleaseDigests( item, *symbol );
+    }
+
+    if( settled )
+        refreshStaleLibraries( true );
+
+    updateInfoBar();
+    return true;
 }
 
 

@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef  __PCB_EDIT_FRAME_H__
@@ -23,7 +23,9 @@
 
 #include "pcb_base_edit_frame.h"
 #include "zones.h"
+#include <board.h>
 #include <mail_type.h>
+#include <mdw/client/mdw_subscription.h>
 #include <settings/app_settings.h>
 #include <variant>
 
@@ -60,38 +62,32 @@ class BOARD_NETLIST_UPDATER;
 class ACTION_MENU;
 class TOOL_ACTION;
 class DIALOG_BOARD_SETUP;
+class DIALOG_FOOTPRINT_FIELDS_TABLE;
 class PCB_DESIGN_BLOCK_PANE;
+class PANEL_CONSTRAINTS;
 class WX_INFOBAR;
 
-#ifdef KICAD_IPC_API
 class KICAD_API_SERVER;
 class API_HANDLER_PCB;
 class API_HANDLER_COMMON;
-#endif
+class API_HANDLER_LIBRARIES;
+class MDW_STATUS_PILL;
 
 enum LAST_PATH_TYPE : unsigned int;
 
 namespace PCB { struct IFACE; }     // KIFACE is in pcbnew.cpp
+
+wxDECLARE_EVENT( EDA_EVT_PCB_LAST_SCH_SHEET_CHANGED, wxCommandEvent );
 
 /**
  * The main frame for Pcbnew.
  *
  * See also class PCB_BASE_FRAME(): Basic class for Pcbnew and GerbView.
  */
-class PCB_EDIT_FRAME : public PCB_BASE_EDIT_FRAME
+class PCB_EDIT_FRAME : public PCB_BASE_EDIT_FRAME, public BOARD_LISTENER
 {
 public:
     virtual ~PCB_EDIT_FRAME();
-
-    /**
-     * Load the footprints for each #SCH_COMPONENT in \a aNetlist from the list of libraries.
-     *
-     * @param aNetlist is the netlist of components to load the footprints into.
-     * @param aReporter is the #REPORTER object to report to.
-     * @throw IO_ERROR if an I/O error occurs or a #PARSE_ERROR if a file parsing error
-     *           occurs while reading footprint library files.
-     */
-    void LoadFootprints( NETLIST& aNetlist, REPORTER& aReporter );
 
     void OnQuit( wxCommandEvent& event );
 
@@ -111,11 +107,6 @@ public:
     void HardRedraw() override;
 
     /**
-     * Rebuilds board connectivity, refreshes canvas.
-     */
-    void RebuildAndRefresh();
-
-    /**
      * Execute a remote command send by Eeschema via a socket, port KICAD_PCB_PORT_SERVICE_NUMBER
      * (currently 4242).
      *
@@ -125,17 +116,24 @@ public:
      */
     void ExecuteRemoteCommand( const char* cmdline ) override;
 
+    void HandleRemoteNetHighlight( const std::vector<wxString>& aNetNames );
+
     void KiwayMailIn( KIWAY_MAIL_EVENT& aEvent ) override;
 
-    /**
-     * Used to find items by selection synchronization spec string.
-     */
-    std::vector<BOARD_ITEM*> FindItemsFromSyncSelection( std::string syncStr );
+    void      SetLastSchematicSheetPath( const KIID_PATH& aPath );
+    KIID_PATH GetLastSchematicSheetPath() const { return m_lastSchematicSheetPath; }
 
     /**
      * @return the name of the wxAuiPaneInfo managing the Search panel
      */
     static const wxString SearchPaneName() { return wxT( "Search" ); }
+    static const wxString ConstraintsPaneName() { return wxT( "Constraints" ); }
+
+    /// Show/hide the dockable geometric-constraint list pane, refreshing it when shown (#2329).
+    void ToggleConstraintsPanel();
+
+    /// The dockable geometric-constraint list pane (#2329), or nullptr.
+    PANEL_CONSTRAINTS* GetConstraintsPanel() const { return m_constraintsPanel; }
 
     /**
      * Show the Find dialog.
@@ -167,6 +165,11 @@ public:
     void UpdateTrackWidthSelectBox( wxChoice* aTrackWidthSelectBox, bool aShowNetclass,
                                     bool aShowEdit );
     void UpdateViaSizeSelectBox( wxChoice* aViaSizeSelectBox, bool aShowNetclass, bool aShowEdit );
+
+    /**
+     * Fill the via stack preset selector with the board's defined presets plus an edit entry.
+     */
+    void UpdateViaStackSelectBox( wxChoice* aViaStackSelectBox );
 
     /**
      * Update the variant selection dropdown with the current board's variant names.
@@ -224,6 +227,20 @@ public:
      */
     bool LoadProjectSettings();
 
+    /// Apply what the project file sets and this frame caches, leaving the local settings alone.
+    void ApplyProjectFileSettings();
+
+    /**
+     * Bring the frame in line with a project file that was reread from disk.
+     *
+     * Every value this frame copies out of the project file and writes back on save or close must be
+     * refreshed here; a copy left stale silently undoes the new file on the next save.
+     */
+    void ReloadProjectFileSettings();
+
+    /// Update what depends on the board's project settings after they changed in memory.
+    void RefreshProjectSettings();
+
     void LoadSettings( APP_SETTINGS_BASE* aCfg ) override;
 
     void SaveSettings( APP_SETTINGS_BASE* aCfg ) override;
@@ -249,7 +266,8 @@ public:
      *       the project file.  The advantage of relative paths is that is more likely to
      *       work when opening the same project from both Windows and Linux.
      *
-     * @param aLastPath - The last file with full path successfully read.
+     * @param aType
+     * @param aLastPath is the last file with full path successfully read.
      */
     void SetLastPath( LAST_PATH_TYPE aType, const wxString& aLastPath );
 
@@ -262,6 +280,10 @@ public:
     void Process_Special_Functions( wxCommandEvent& event );
     void Tracks_and_Vias_Size_Event( wxCommandEvent& event );
 
+    /**
+     * Handle the via stack preset selector on the auxiliary toolbar.
+     */
+    void SelectViaStack_Event( wxCommandEvent& event );
 
 
     /**
@@ -282,6 +304,11 @@ public:
      * to update auxiliary information.
      */
     void OnModify() override;
+
+    /**
+     * Keep the selection and view in step with generated tables rebuilt outside a commit.
+     */
+    void OnBoardItemsChanged( BOARD& aBoard, std::vector<BOARD_ITEM*>& aItems ) override;
 
     /**
      * Change the currently active layer to \a aLayer and also update the #APPEARANCE_CONTROLS.
@@ -318,8 +345,16 @@ public:
      */
     void SetElementVisibility( GAL_LAYER_ID aElement, bool aNewState );
 
-    ///< @copydoc EDA_DRAW_FRAME::UseGalCanvas()
+    /// @copydoc EDA_DRAW_FRAME::ActivateGalCanvas()
     void ActivateGalCanvas() override;
+
+    /**
+     * Tell every hole to redraw its drill symbol.
+     *
+     * A cached GAL group replays until its own item is updated, so changing a map or a
+     * symbol assignment is invisible until the holes themselves are refreshed.
+     */
+    void RefreshDrillSymbols( int aUpdateFlags ) override;
 
     void ShowBoardSetupDialog( const wxString& aInitialPage = wxEmptyString, wxWindow* aParent = nullptr );
 
@@ -379,6 +414,14 @@ public:
     bool OpenProjectFiles( const std::vector<wxString>& aFileSet, int aCtl = 0 ) override;
 
     /**
+     * Reload the board from disk.
+     * The caller handles confirmation before unsaved edits are discarded.
+     *
+     * @return false when there is no filename or the reload fails.
+     */
+    bool ReloadFromDisk();
+
+    /**
      * Write the board data structures to \a a aFileName.
      *
      * Create a backup when requested and update flags (modified and saved flags).
@@ -416,7 +459,7 @@ public:
      */
     bool Clear_Pcb( bool doAskAboutUnsavedChanges, bool aFinal = false );
 
-    ///< @copydoc PCB_BASE_FRAME::SetBoard()
+    /// @copydoc PCB_BASE_FRAME::SetBoard()
     void SetBoard( BOARD* aBoard, PROGRESS_REPORTER* aReporter = nullptr ) override
     {
         SetBoard( aBoard, true, aReporter );
@@ -424,12 +467,12 @@ public:
 
     void SetBoard( BOARD* aBoard, bool aBuildConnectivity, PROGRESS_REPORTER* aReporter = nullptr );
 
-    ///< @copydoc PCB_BASE_FRAME::GetModel()
+    /// @copydoc PCB_BASE_FRAME::GetModel()
     BOARD_ITEM_CONTAINER* GetModel() const override;
 
     std::unique_ptr<GRID_HELPER> MakeGridHelper() override;
 
-    ///< @copydoc PCB_BASE_FRAME::SetPageSettings()
+    /// @copydoc PCB_BASE_FRAME::SetPageSettings()
     void SetPageSettings( const PAGE_INFO& aPageSettings ) override;
 
     bool SaveBoardAsDesignBlock( const wxString& aLibraryName );
@@ -449,12 +492,11 @@ public:
      *                       will be kept or updated.  This library should be in fp lib table,
      *                       and is type is .pretty. False to save footprints in a new library.
      *                       If it is an existing lib, previous footprints will be removed.
-     *
      * @param aLibName optional library name to create, stops dialog call. Must be called with
      *                 \a aStoreInNewLib as true.
+     * @param aLibPath is the path to export the library to.
      */
-    void ExportFootprintsToLibrary( bool aStoreInNewLib, const wxString& aLibName = wxEmptyString,
-                                    wxString* aLibPath = nullptr );
+    void ExportFootprintsToLibrary( bool aStoreInNewLib );
 
     /**
      * Create the file(s) exporting current BOARD to a VRML file.
@@ -471,6 +513,8 @@ public:
      *
      * @param aFullFileName the full filename of the file to create
      * @param aMMtoWRMLunit the VRML scaling factor: 1.0 to export in mm. 0.001 for meters
+     * @param aIncludeUnspecified
+     * @param aIncludeDNP include DNP footprint models on export.
      * @param aExport3DFiles true to copy 3D shapes in the subir a3D_Subdir
      * @param aUseRelativePaths set to true to use relative paths instead of absolute paths
      *                          in the board VRML file URLs.
@@ -486,32 +530,6 @@ public:
                           const wxString& a3D_Subdir, double aXRef, double aYRef );
 
     /**
-     * Export the current BOARD to a Hyperlynx HYP file.
-     */
-    void OnExportHyperlynx();
-
-    /**
-     * Create an IDF3 compliant BOARD (*.emn) and LIBRARY (*.emp) file.
-     *
-     * @param aPcb a pointer to the board to be exported to IDF.
-     * @param aFullFileName the full filename of the export file.
-     * @param aUseThou set to true if the desired IDF unit is thou (mil).
-     * @param aXRef the board Reference Point in mm, X value.
-     * @param aYRef the board Reference Point in mm, Y value.
-     * @param aIncludeUnspecified true to include unspecified-type footprint models
-     * @param aIncludeDNP true to include DNP footprint models
-     * @return true if OK.
-     */
-    bool Export_IDF3( BOARD* aPcb, const wxString& aFullFileName,
-                      bool aUseThou, double aXRef, double aYRef,
-                      bool aIncludeUnspecified, bool aIncludeDNP );
-
-    /**
-     * Export the current BOARD to a STEP assembly.
-     */
-    void OnExportSTEP();
-
-    /**
      * Export the current BOARD to a specctra dsn file.
      *
      * See http://www.autotraxeda.com/docs/SPECCTRA/SPECCTRA.pdf for the specification.
@@ -521,8 +539,11 @@ public:
     bool ExportSpecctraFile( const wxString& aFullFilename );
 
     /**
-     * Import a specctra *.ses file and use it to relocate MODULEs and to replace all vias and
+     * Import a specctra *.ses file and use it to relocate footprints and to replace all vias and
      * tracks in an existing and loaded #BOARD.
+     *
+     * Changes are committed through #BOARD_COMMIT so they participate in undo/redo and refresh
+     * the canvas view (including moved footprints).
      *
      * See http://www.autotraxeda.com/docs/SPECCTRA/SPECCTRA.pdf for the specification.
      */
@@ -534,31 +555,8 @@ public:
     int ShowExchangeFootprintsDialog( FOOTPRINT* aFootprint, bool aUpdateMode, bool aSelectedMode );
 
     /**
-     * Replace \a aExisting footprint by \a aNew footprint using the \a Existing footprint
-     * settings (position, orientation, pad netnames ...).
-     *
-     * The \a aExisting footprint is deleted or put in undo list.
-     *
-     * @param aExisting footprint to replace.
-     * @param aNew footprint to put.
-     * @param aCommit commit that should store the changes.
-     */
-    void ExchangeFootprint( FOOTPRINT* aExisting, FOOTPRINT* aNew, BOARD_COMMIT& aCommit,
-                            bool matchPadPositions,
-                            bool deleteExtraTexts = true,
-                            bool resetTextLayers = true,
-                            bool resetTextEffects = true,
-                            bool resetTextPositions = true,
-                            bool resetTextContent = true,
-                            bool resetFabricationAttrs = true,
-                            bool resetClearanceOverrides = true,
-                            bool reset3DModels = true,
-                            bool* aUpdated = nullptr );
-
-    /**
      * Install the corresponding dialog editor for the given item.
      *
-     * @param aDC the current device context.
      * @param aItem a pointer to the BOARD_ITEM to edit.
      */
     void OnEditItemRequest( BOARD_ITEM* aItem ) override;
@@ -626,9 +624,10 @@ public:
      * Called after netlist is updated.
      *
      * @param aUpdater is the updater object that was run.
-     * @param aRunDragCommand is set to true if the drag command was invoked by this call.
+     * @param aRunDragCommand [out] is set to true if a drag command should be run following this call.
      */
-    void OnNetlistChanged( BOARD_NETLIST_UPDATER& aUpdater, bool* aRunDragCommand );
+    void OnNetlistChanged( BOARD_NETLIST_UPDATER& aUpdater, bool* aRunDragCommand,
+                           bool aInteractive = true );
 
     /**
      * Send a message to the schematic editor to try to find schematic counterparts
@@ -658,6 +657,8 @@ public:
      */
     void SendCrossProbeNetName( const wxString& aNetName );
 
+    bool HandleApiRequest( const std::string& aRequest, std::string& aResponse );
+
     void ShowChangedLanguage() override;
 
     /**
@@ -674,6 +675,10 @@ public:
      * access to the file.
      */
     void UpdateTitle();
+
+    /// Recompute the Design Workspace status pill from the active project's session and
+    /// re-observe its event bus. Safe to call with no binding or in standalone mode.
+    void UpdateWorkspacePill();
 
     /**
      * Called after the preferences dialog is run.
@@ -702,6 +707,9 @@ public:
     DIALOG_BOOK_REPORTER* GetInspectClearanceDialog();
 
     DIALOG_BOOK_REPORTER* GetFootprintDiffDialog();
+
+    DIALOG_FOOTPRINT_FIELDS_TABLE* GetFootprintFieldsTableDialog();
+    bool                           CloseFootprintFieldsTableDialog();
 
     /**
      * Perform auto save when the board has been modified and not saved within the
@@ -741,6 +749,8 @@ protected:
 
     void configureToolbars() override;
 
+    void ReCreateAuxiliaryToolbar() override;
+
     // The Tool Framework initialization
     void setupTools();
     void setupUIConditions() override;
@@ -762,14 +772,37 @@ protected:
      */
     bool doAutoSave() override { return DoAutoSave(); }
 
+    bool canRunAutoSave() const override;
+
+    /**
+     * Return true when an interactive tool operation (routing, dragging, point editing,
+     * zone filling, or a blocked undo/redo) is currently in progress.  Used to gate both
+     * API command acceptance and autosave so neither stomps on a live edit.
+     */
+    bool interactiveOperationInProgress() const;
+
     /**
      * Load the given filename but sets the path to the current project path.
      *
-     * @param full file path of file to be imported.
-     * @param aFileType PCB_FILE_T value for file type
+     * @param aFileName full file path of file to be imported.
+     * @param aFileType PCB_FILE_T value for file type.
+     * @param aProperties is a list of import properties.
      */
     bool importFile( const wxString& aFileName, int aFileType,
                      const std::map<std::string, UTF8>* aProperties = nullptr );
+
+    /**
+     * Reconcile the footprint-library references of a freshly imported non-KiCad board so that
+     * every board footprint FPID resolves to a registered project library.  Reads the generated
+     * cache nickname and provenance source libraries from m_importProperties, falling back to a
+     * nickname derived from the board filename for a standalone import.
+     *
+     * @param aDefinitions are the importer's caller-owned cached library footprints, captured
+     *                     during load before the plugin was destroyed.
+     * @param aBoardPath
+     */
+    void reconcileImportedFootprintLibraries(
+            std::vector<std::unique_ptr<FOOTPRINT>> aDefinitions, const wxString& aBoardPath );
 
     /**
      * @brief Save a board object to a file
@@ -780,7 +813,7 @@ protected:
      *
      * @return
      */
-    bool saveBoardAsFile( BOARD* aBoard, const wxString& aFileName, bool aHeadless = false );
+    bool saveBoardAsFile( BOARD& aBoard, const wxString& aFileName, bool aHeadless = false );
 
     bool saveSelectionToDesignBlock( const wxString& aNickname, PCB_SELECTION& aSelection, DESIGN_BLOCK& aBlock );
 
@@ -791,8 +824,6 @@ protected:
     // protected so that PCB::IFACE::CreateWindow() is the only factory.
     PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent );
 
-    void onSize( wxSizeEvent& aEvent );
-
     int inferLegacyEdgeClearance( BOARD* aBoard, bool aShowUserMsg = true );
 
     void redrawNetnames();
@@ -800,14 +831,14 @@ protected:
     void saveProjectSettings() override;
 
     void onCloseModelessBookReporterDialogs( wxCommandEvent& aEvent );
+    void onCloseFootprintFieldsTableDialog( wxCommandEvent& aEvent );
 
-#ifdef KICAD_IPC_API
     void onPluginAvailabilityChanged( wxCommandEvent& aEvt );
-#endif
 
 public:
     wxChoice* m_SelTrackWidthBox;        // a choice box to display and select current track width
     wxChoice* m_SelViaSizeBox;           // a choice box to display and select current via diameter
+    wxChoice* m_SelViaStackBox;          // a choice box to display and select current via stack preset
     wxChoice* m_CurrentVariantCtrl;      // a choice box to display and select current variant
 
     bool      m_ShowLayerManagerTools;
@@ -838,6 +869,12 @@ public:
     void UpdateProperties() override;
 
 private:
+    /// Recompile the design rules, reporting a parse error in the infobar.
+    void recompileDesignRules();
+
+    /// Add the markers a resolve created for exclusions and redraw every excluded marker.
+    void addExclusionMarkers( const std::vector<PCB_MARKER*>& aMarkers );
+
     friend struct PCB::IFACE;
     friend class APPEARANCE_CONTROLS;
 
@@ -857,9 +894,14 @@ private:
     DIALOG_BOOK_REPORTER*      m_inspectConstraintsDlg;
     DIALOG_BOOK_REPORTER*      m_footprintDiffDlg;
     DIALOG_BOARD_SETUP*        m_boardSetupDlg;
+    DIALOG_FOOTPRINT_FIELDS_TABLE* m_footprintFieldsTableDialog;
 
     std::vector<LIB_ID>    m_designBlockHistoryList;
     PCB_DESIGN_BLOCK_PANE* m_designBlocksPane;
+    // Tool Reset() reads this before the ctor creates the panel.
+    PANEL_CONSTRAINTS* m_constraintsPanel = nullptr; ///< Dockable geometric-constraint list (#2329).
+    MDW_STATUS_PILL*       m_workspacePill = nullptr;
+    MDW_SUBSCRIPTION       m_libraryUpdates;
 
     /// Secondary infobar that stacks above the main one; reserved for load-time
     /// notices (currently the WRL -> STEP migration prompt) that must not be
@@ -873,6 +915,7 @@ private:
      * Keep track of viewport so that track net labels can be adjusted when it changes.
      */
     BOX2D             m_lastNetnamesViewport;
+    double            m_lastNetnamesScale = 0.0;
 
     wxTimer*          m_eventCounterTimer;
 
@@ -882,10 +925,13 @@ private:
     std::vector<KIID> m_crossProbeFlashItems;          ///< Items to flash (by UUID)
     bool              m_crossProbeFlashing = false;    ///< Currently flashing guard
 
-#ifdef KICAD_IPC_API
+    // Most recent schematic path (default to root), used in the footprint fields
+    // table to enable the same schematic scope limiting as the symbol fields table
+    KIID_PATH         m_lastSchematicSheetPath;
+
     std::unique_ptr<API_HANDLER_PCB>    m_apiHandler;
     std::unique_ptr<API_HANDLER_COMMON> m_apiHandlerCommon;
-#endif
+    std::unique_ptr<API_HANDLER_LIBRARIES> m_apiLibrariesHandler;
 };
 
 #endif  // __PCB_EDIT_FRAME_H__

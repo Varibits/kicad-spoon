@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "altium_props_utils.h"
@@ -33,9 +29,12 @@
 #include <wx/translation.h>
 
 
-int32_t ALTIUM_PROPS_UTILS::ConvertToKicadUnit( const double aValue )
+int32_t ALTIUM_PROPS_UTILS::ConvertToKicadUnit( const double aValue, bool* aOutOfRange )
 {
     constexpr double int_limit = ( std::numeric_limits<int>::max() - 10 ) / 2.54;
+
+    if( aOutOfRange )
+        *aOutOfRange = !( aValue >= -int_limit && aValue <= int_limit );
 
     int32_t iu = KiROUND( std::clamp( aValue, -int_limit, int_limit ) * 2.54 );
 
@@ -43,6 +42,16 @@ int32_t ALTIUM_PROPS_UTILS::ConvertToKicadUnit( const double aValue )
     // up most rounding errors.  This allows lossless conversion of increments of 0.05mils and
     // 0.01um.
     return KiROUND( (double) iu / 10.0 ) * 10;
+}
+
+
+KIGFX::COLOR4D ALTIUM_PROPS_UTILS::ConvertColor( int aColor, double aOpacity )
+{
+    const int red = aColor & 0x0000FF;
+    const int green = ( aColor & 0x00FF00 ) >> 8;
+    const int blue = ( aColor & 0xFF0000 ) >> 16;
+
+    return KIGFX::COLOR4D().FromCSSRGBA( red, green, blue, aOpacity );
 }
 
 
@@ -85,8 +94,12 @@ bool ALTIUM_PROPS_UTILS::ReadBool( const std::map<wxString, wxString>& aProps, c
 
 
 int32_t ALTIUM_PROPS_UTILS::ReadKicadUnit( const std::map<wxString, wxString>& aProps,
-                                           const wxString& aKey, const wxString& aDefault )
+                                           const wxString& aKey, const wxString& aDefault,
+                                           bool* aOutOfRange )
 {
+    if( aOutOfRange )
+        *aOutOfRange = false;
+
     const wxString& value = ReadString( aProps, aKey, aDefault );
 
     wxString prefix;
@@ -107,7 +120,7 @@ int32_t ALTIUM_PROPS_UTILS::ReadKicadUnit( const std::map<wxString, wxString>& a
         return 0;
     }
 
-    return ConvertToKicadUnit( mils * 10000 );
+    return ConvertToKicadUnit( mils * 10000, aOutOfRange );
 }
 
 

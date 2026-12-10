@@ -39,6 +39,7 @@
 #include <cmath>
 #include <cstdio>   // used only for debug
 #include <ctime>    // used for representation of x axes involving date
+#include <limits>
 #include <set>
 
 // Memory leak debugging
@@ -53,6 +54,33 @@
 // See doxygen comments.
 double mpWindow::zoomIncrementalFactor = 1.1;
 
+
+bool mpFiniteRange( const std::vector<double>& aValues, double& aMin, double& aMax )
+{
+    bool found = false;
+
+    for( const double value : aValues )
+    {
+        if( !std::isfinite( value ) )
+            continue;
+
+        if( found )
+        {
+            aMin = std::min( aMin, value );
+            aMax = std::max( aMax, value );
+        }
+        else
+        {
+            aMin = value;
+            aMax = value;
+            found = true;
+        }
+    }
+
+    return found;
+}
+
+
 // -----------------------------------------------------------------------------
 // mpLayer
 // -----------------------------------------------------------------------------
@@ -63,7 +91,6 @@ mpLayer::mpLayer() :
         m_type( mpLAYER_UNDEF )
 {
     SetPen( (wxPen&) *wxBLACK_PEN );
-    SetFont( (wxFont&) *wxNORMAL_FONT );
     m_continuous = false;   // Default
     m_showName = true;      // Default
     m_visible = true;
@@ -200,28 +227,15 @@ void mpInfoLegend::Plot( wxDC& dc, mpWindow& w )
 {
     if( m_visible )
     {
-        // Adjust relative position inside the window
         int scrx    = w.GetScrX();
         int scry    = w.GetScrY();
 
-        if( m_winX != scrx || m_winY != scry )
-        {
-            if( m_winX > 1 )
-                m_dim.x = (int) floor( (double) ( m_dim.x * scrx / m_winX ) );
+        // Opaque, so the traces and the grid it overlaps cannot show through and make the
+        // labels hard to read.  It follows the plot's own background, dark mode included.
+        wxBrush background( w.GetBackgroundColour() );
 
-            if( m_winY > 1 )
-            {
-                m_dim.y = (int) floor( (double) ( m_dim.y * scry / m_winY ) );
-                UpdateReference();
-            }
-
-            // Finally update window size
-            m_winX  = scrx;
-            m_winY  = scry;
-        }
-
-        dc.SetBrush( m_brush );
-        dc.SetFont( m_font );
+        dc.SetBrush( background );
+        dc.SetFont( GetPlotFont() );
 
         const int baseWidth = mpLEGEND_MARGIN * 2 + mpLEGEND_LINEWIDTH;
         int       textX = baseWidth, textY = mpLEGEND_MARGIN;
@@ -247,14 +261,27 @@ void mpInfoLegend::Plot( wxDC& dc, mpWindow& w )
         }
 
         dc.SetPen( m_pen );
-        dc.SetBrush( m_brush );
+        dc.SetBrush( background );
         m_dim.width = textX;
 
         if( textY != mpLEGEND_MARGIN )    // Don't draw any thing if there are no visible layers
         {
             textY += mpLEGEND_MARGIN;
             m_dim.height = textY;
+
+            // Clamped rather than scaled with the window, since a pre-layout paint threw it out of the frame
+            // Only m_dim moves, because a drag in progress offsets from m_reference
+            int maxX = std::max( w.GetMarginLeft(), scrx - w.GetMarginRight() - m_dim.width );
+            int maxY = std::max( w.GetMarginTop(), scry - w.GetMarginBottom() - m_dim.height );
+
+            m_dim.x = std::clamp( m_dim.x, w.GetMarginLeft(), maxX );
+            m_dim.y = std::clamp( m_dim.y, w.GetMarginTop(), maxY );
+
             dc.DrawRectangle( m_dim.x, m_dim.y, m_dim.width, m_dim.height );
+
+            // Set explicitly: other layers (e.g. plot cursors) leave their own text colour on
+            // the DC, which would otherwise leak into the legend's labels.
+            dc.SetTextForeground( w.GetForegroundColour() );
 
             for( unsigned int p2 = 0; p2 < w.CountAllLayers(); p2++ )
             {
@@ -336,7 +363,7 @@ void mpFX::Plot( wxDC& dc, mpWindow& w )
 
         if( !m_name.IsEmpty() && m_showName )
         {
-            dc.SetFont( m_font );
+            dc.SetFont( GetPlotFont() );
 
             wxCoord tx, ty;
             dc.GetTextExtent( m_name, &tx, &ty );
@@ -402,7 +429,7 @@ void mpFY::Plot( wxDC& dc, mpWindow& w )
 
         if( !m_name.IsEmpty() && m_showName )
         {
-            dc.SetFont( m_font );
+            dc.SetFont( GetPlotFont() );
 
             wxCoord tx, ty;
             dc.GetTextExtent( m_name, &tx, &ty );
@@ -475,11 +502,15 @@ void mpFXY::Plot( wxDC& dc, mpWindow& w )
     double x, y;
     // Do this to reset the counters to evaluate bounding box for label positioning
     Rewind();
-    GetNextXY( x, y );
-    maxDrawX = x;
-    minDrawX = x;
-    maxDrawY = y;
-    minDrawY = y;
+
+    if( GetNextXY( x, y ) && std::isfinite( x ) && std::isfinite( y ) )
+    {
+        maxDrawX = x;
+        minDrawX = x;
+        maxDrawY = y;
+        minDrawY = y;
+    }
+
     // drawnPoints = 0;
     Rewind();
 
@@ -493,6 +524,10 @@ void mpFXY::Plot( wxDC& dc, mpWindow& w )
 
         while( GetNextXY( x, y ) )
         {
+            // a non-finite sample has no position on the axis, so there is nothing to draw
+            if( !std::isfinite( x ) || !std::isfinite( y ) )
+                continue;
+
             double px = m_scaleX->TransformToPlot( x );
             double py = m_scaleY->TransformToPlot( y );
             wxCoord newX = w.x2p( px );
@@ -554,6 +589,87 @@ void mpFXY::Plot( wxDC& dc, mpWindow& w )
         // because at least on Windows dc.DrawLines() can hang for a lot of points.  Note that
         // this includes the intermediate points when drawing dotted lines.
 
+        // A buffer for the merged points, reused across the runs of a fragmented trace
+        std::vector<wxPoint> drawPoints;
+        drawPoints.reserve( ( endPx - startPx ) * 2 );
+
+        // Short verticals spoil anti-aliasing on Retina displays, so only significant
+        // aggregations are worth the ink; the user can zoom in for detail
+        auto flushVertical =
+                [&]()
+                {
+                    if( count && dupx0 > 1 && abs( ymax0 - ymin0 ) > 2 )
+                        dc.DrawLine( x0, ymin0, x0, ymax0 );
+                };
+
+        auto flushPolyline =
+                [&]()
+                {
+                    if( pointList.size() > 1 )
+                    {
+                        // Second pass optimization is to merge horizontal segments.  This improves
+                        // the look of dotted lines, keeps the point count down, and it's easy.
+                        //
+                        // This pass also includes a final protection to keep MSW from hanging by
+                        // chunking to a size it can handle.
+                        drawPoints.clear();
+
+#ifdef __WXMSW__
+                        int chunkSize = 10000;
+#else
+                        int chunkSize = 100000;
+#endif
+                        wxPenStyle penStyle = dc.GetPen().GetStyle();
+                        bool isSolidPen = ( penStyle == wxPENSTYLE_SOLID
+                                            || penStyle == wxPENSTYLE_TRANSPARENT );
+
+                        if( !isSolidPen )
+                            chunkSize /= 500;
+
+                        drawPoints.push_back( pointList[0] );   // push the first point in list
+
+                        for( size_t ii = 1; ii < pointList.size()-1; ii++ )
+                        {
+                            // Skip intermediate points between the first point and the last point
+                            // of the segment candidate. This optimization merges horizontal line
+                            // segments, which breaks non-solid pen styles by altering segment
+                            // lengths.
+                            if( isSolidPen
+                                && drawPoints.back().y == pointList[ii].y
+                                && drawPoints.back().y == pointList[ii+1].y )
+                            {
+                                continue;
+                            }
+                            else
+                            {
+                                drawPoints.push_back( pointList[ii] );
+
+                                if( (int) drawPoints.size() > chunkSize )
+                                {
+                                    dc.DrawLines( (int) drawPoints.size(), &drawPoints[0] );
+                                    drawPoints.clear();
+
+                                    // Restart the line with the current point
+                                    drawPoints.push_back( pointList[ii] );
+                                }
+                            }
+                        }
+
+                        // push the last point to draw in list
+                        if( drawPoints.back() != pointList.back() )
+                            drawPoints.push_back( pointList.back() );
+
+                        dc.DrawLines( (int) drawPoints.size(), &drawPoints[0] );
+                    }
+
+                    pointList.clear();
+                    count = 0;
+
+                    // offRight allows one point past the right edge so the line reaches it; each
+                    // run of points gets that allowance for itself
+                    offRight = false;
+                };
+
         // Our first-pass optimization is to exclude points outside the view, and aggregate all
         // contiguous y values found at a single x value into a vertical line.
         while( hasNext )
@@ -561,6 +677,15 @@ void mpFXY::Plot( wxDC& dc, mpWindow& w )
             x = nextX;
             y = nextY;
             hasNext = GetNextXY( nextX, nextY );
+
+            // A non-finite sample has no position on the axis, so end the run of points here and
+            // let the trace show a gap rather than a line bridging the missing data
+            if( !std::isfinite( x ) || !std::isfinite( y ) )
+            {
+                flushVertical();
+                flushPolyline();
+                continue;
+            }
 
             double px = m_scaleX->TransformToPlot( x );
             double py = m_scaleY->TransformToPlot( y );
@@ -574,6 +699,10 @@ void mpFXY::Plot( wxDC& dc, mpWindow& w )
             // is drawn, the x1 low limit is startPx-1 in plot coordinates
             if( x1 < startPx-1 )
             {
+                // a non-finite neighbour cannot pull this point into view
+                if( !std::isfinite( nextX ) )
+                    continue;
+
                 wxCoord nextX1 = w.x2p( m_scaleX->TransformToPlot( nextX ) );
 
                 if( nextX1 < startPx-1 )
@@ -589,12 +718,7 @@ void mpFXY::Plot( wxDC& dc, mpWindow& w )
 
             if( !count || line_start.x != x1 )
             {
-                // We've aggregated a bunch of y values with a shared x value, so we need to draw
-                // a vertical line.  However, short vertical segments spoil anti-aliasing on
-                // Retina displays, so only draw them if they're "significant" (the user should
-                // zoom in if they need a more accurate picture).
-                if( count && dupx0 > 1 && abs( ymax0 - ymin0 ) > 2 )
-                    dc.DrawLine( x0, ymin0, x0, ymax0 );
+                flushVertical();
 
                 x0 = x1;
                 ymin0 = ymax0 = y1;
@@ -615,67 +739,12 @@ void mpFXY::Plot( wxDC& dc, mpWindow& w )
             }
         }
 
-        if( pointList.size() > 1 )
-        {
-            // Second pass optimization is to merge horizontal segments.  This improves the look
-            // of dotted lines, keeps the point count down, and it's easy.
-            //
-            // This pass also includes a final protection to keep MSW from hanging by chunking to
-            // a size it can handle.
-            std::vector<wxPoint> drawPoints;
-            drawPoints.reserve( ( endPx - startPx ) * 2 );
-
-#ifdef __WXMSW__
-            int chunkSize = 10000;
-#else
-            int chunkSize = 100000;
-#endif
-            wxPenStyle penStyle = dc.GetPen().GetStyle();
-            bool isSolidPen = ( penStyle == wxPENSTYLE_SOLID
-                                || penStyle == wxPENSTYLE_TRANSPARENT );
-
-            if( !isSolidPen )
-                chunkSize /= 500;
-
-            drawPoints.push_back( pointList[0] );   // push the first point in list
-
-            for( size_t ii = 1; ii < pointList.size()-1; ii++ )
-            {
-                // Skip intermediate points between the first point and the last point of the
-                // segment candidate. This optimization merges horizontal line segments, which
-                // breaks non-solid pen styles by altering segment lengths.
-                if( isSolidPen
-                    && drawPoints.back().y == pointList[ii].y
-                    && drawPoints.back().y == pointList[ii+1].y )
-                {
-                    continue;
-                }
-                else
-                {
-                    drawPoints.push_back( pointList[ii] );
-
-                    if( (int) drawPoints.size() > chunkSize )
-                    {
-                        dc.DrawLines( (int) drawPoints.size(), &drawPoints[0] );
-                        drawPoints.clear();
-
-                        // Restart the line with the current point
-                        drawPoints.push_back( pointList[ii] );
-                    }
-                }
-            }
-
-            // push the last point to draw in list
-            if( drawPoints.back() != pointList.back() )
-                drawPoints.push_back( pointList.back() );
-
-            dc.DrawLines( (int) drawPoints.size(), &drawPoints[0] );
-        }
+        flushPolyline();
     }
 
     if( !m_name.IsEmpty() && m_showName )
     {
-        dc.SetFont( m_font );
+        dc.SetFont( GetPlotFont() );
 
         wxCoord tx, ty;
         dc.GetTextExtent( m_name, &tx, &ty );
@@ -897,8 +966,22 @@ void mpScaleY::recalculateTicks( wxDC& dc, mpWindow& w )
     {
         minVvis = m_axisMin;
         maxVvis = m_axisMax;
-        m_offset = -m_axisMin;
-        m_scale = 1.0 / ( m_axisMax - m_axisMin );
+
+        double plotTop = w.p2y( w.GetMarginTop() );
+        double plotBottom = w.p2y( w.GetScrY() - w.GetMarginBottom() );
+        double plotSpan = plotTop - plotBottom;
+        double axisSpan = m_axisMax - m_axisMin;
+
+        if( axisSpan > 0.0 && plotSpan > 0.0 )
+        {
+            m_scale = plotSpan / axisSpan;
+            m_offset = plotBottom / m_scale - m_axisMin;
+        }
+        else
+        {
+            m_offset = -m_axisMin;
+            m_scale = 1.0 / axisSpan;
+        }
     }
     else if( m_masterScale )
     {
@@ -1048,7 +1131,6 @@ IMPLEMENT_DYNAMIC_CLASS( mpScaleXLog, mpScaleXBase )
 mpScaleXBase::mpScaleXBase( const wxString& name, int flags, bool ticks, unsigned int type )
 {
     SetName( name );
-    SetFont( (wxFont&) *wxSMALL_FONT );
     SetPen( (wxPen&) *wxGREY_PEN );
     m_flags = flags;
     m_ticks = ticks;
@@ -1075,12 +1157,15 @@ void mpScaleXBase::Plot( wxDC& dc, mpWindow& w )
     m_offset    = -m_minV;
     m_scale     = 1.0 / ( m_maxV - m_minV );
 
+    // Ticks are measured against whatever font the DC currently has set, so set ours first;
+    // otherwise recalculateTicks() sizes m_maxLabelHeight from a leftover font, throwing off
+    // where the axis name is placed relative to the bottom margin.
+    dc.SetFont( GetPlotFont() );
     recalculateTicks( dc, w );
 
     if( m_visible )
     {
         dc.SetPen( m_pen );
-        dc.SetFont( m_font );
         int orgy = 0;
 
         const int extend = w.GetScrX();    ///2;
@@ -1224,7 +1309,6 @@ IMPLEMENT_DYNAMIC_CLASS( mpScaleY, mpLayer )
 mpScaleY::mpScaleY( const wxString& name, int flags, bool ticks )
 {
     SetName( name );
-    SetFont( (wxFont&) *wxSMALL_FONT );
     SetPen( (wxPen&) *wxGREY_PEN );
     m_flags = flags;
     m_ticks = ticks;
@@ -1236,15 +1320,24 @@ mpScaleY::mpScaleY( const wxString& name, int flags, bool ticks )
 
 void mpScaleY::Plot( wxDC& dc, mpWindow& w )
 {
-    m_offset    = -m_minV;
-    m_scale     = 1.0 / ( m_maxV - m_minV );
+    double minV = m_minV;
+    double maxV = m_maxV;
 
+    // An axis that was never ranged has m_minV == m_maxV
+    if( mpIsDegenerateRange( minV, maxV ) )
+        mpPadDegenerateRange( minV, maxV );
+
+    m_offset    = -minV;
+    m_scale     = 1.0 / ( maxV - minV );
+
+    // See mpScaleXBase::Plot(): set the font before measuring so label extents match what is
+    // actually drawn.
+    dc.SetFont( GetPlotFont() );
     recalculateTicks( dc, w );
 
     if( m_visible )
     {
         dc.SetPen( m_pen );
-        dc.SetFont( m_font );
 
         int orgx = 0;
 
@@ -1339,6 +1432,11 @@ void mpScaleY::Plot( wxDC& dc, mpWindow& w )
         // Draw axis name
         dc.GetTextExtent( m_name, &tx, &ty );
 
+        // Keep long names inside the window.
+        int nameX = orgx - ( tx / 2 );
+        nameX = std::min( nameX, w.GetScrX() - tx );
+        nameX = std::max( nameX, 0 );
+
         switch( m_nameFlags )
         {
         case mpALIGN_BORDER_LEFT:
@@ -1346,7 +1444,7 @@ void mpScaleY::Plot( wxDC& dc, mpWindow& w )
             break;
 
         case mpALIGN_LEFT:
-            dc.DrawText( m_name, orgx - ( tx / 2 ), minYpx - ty - 4 );
+            dc.DrawText( m_name, nameX, minYpx - ty - 4 );
             break;
 
         case mpALIGN_CENTER:
@@ -1355,7 +1453,7 @@ void mpScaleY::Plot( wxDC& dc, mpWindow& w )
 
         case mpALIGN_RIGHT:
         case mpALIGN_FAR_RIGHT:
-            dc.DrawText( m_name, orgx - ( tx / 2 ), minYpx - ty - 4 );
+            dc.DrawText( m_name, nameX, minYpx - ty - 4 );
             break;
 
         case mpALIGN_BORDER_RIGHT:
@@ -1619,6 +1717,14 @@ void mpWindow::onMouseLeftDown( wxMouseEvent& event )
     wxPoint pointClicked = event.GetPosition();
     m_movingInfoLayer = IsInsideInfoLayer( pointClicked );
 
+    // the grabbed overlay draws last, so it stays readable where overlays have to overlap
+    if( m_movingInfoLayer )
+    {
+        DelLayer( m_movingInfoLayer, false, false );
+        AddLayer( m_movingInfoLayer, false );
+        Refresh( false );
+    }
+
     event.Skip();
 }
 
@@ -1680,6 +1786,14 @@ void mpWindow::Fit( double xMin, double xMax, double yMin, double yMax, const wx
     double newDesiredXmax = xMax;
     double newDesiredYmin = yMin;
     double newDesiredYmax = yMax;
+
+    // Near-constant data gives a range too narrow to label.
+    if( mpIsDegenerateRange( yMin, yMax ) )
+    {
+        mpPadDegenerateRange( yMin, yMax );
+        newDesiredYmin = yMin;
+        newDesiredYmax = yMax;
+    }
 
     // Provide a gap between the extrema of the curve and the top/bottom edges of the
     // plot area. Not to be confused with the left/right/top/bottom margins outside the plot area.
@@ -1754,7 +1868,12 @@ void mpWindow::Fit( double xMin, double xMax, double yMin, double yMax, const wx
     // The caller wanting to print should perform another Fit() afterwards to restore this
     // object's state.
     if( !isPrinting )
+    {
         UpdateAll();
+
+        if( ( directions & wxHORIZONTAL ) != 0 )
+            OnXViewChanged();
+    }
 }
 
 
@@ -1815,6 +1934,8 @@ bool mpWindow::SetXView( double pos, double desiredMax, double desiredMin )
     m_desiredXmax   = desiredMax;
     m_desiredXmin   = desiredMin;
     AdjustLimitedView( wxHORIZONTAL );
+
+    OnXViewChanged();
 
     return true;
 }
@@ -1887,12 +2008,6 @@ void mpWindow::ZoomRect( wxPoint p0, wxPoint p1 )
     double  zoom_x_max = p0x>p1x ? p0x : p1x;
     double  zoom_y_min = p0y<p1y ? p0y : p1y;
     double  zoom_y_max = p0y>p1y ? p0y : p1y;
-
-    if( m_yLocked )
-    {
-        zoom_y_min = m_desiredYmin;
-        zoom_y_max = m_desiredYmax;
-    }
 
     Fit( zoom_x_min, zoom_x_max, zoom_y_min, zoom_y_max );
 
@@ -2089,13 +2204,24 @@ void mpWindow::OnPaint( wxPaintEvent& WXUNUSED( event ) )
     // J.L.Blanco @ Aug 2007: Added double buffer support
     if( m_enableDoubleBuffer )
     {
-        if( m_last_lx != m_scrX || m_last_ly != m_scrY )
+        // Allocate the backing bitmap in physical pixels and tag it with the window's DPI
+        // scale factor so fonts and primitives rendered through the memory DC keep their
+        // logical size once blitted to the DPI-aware paint DC. Without this, axis tick
+        // labels and legends shrink proportionally to the display scale on HiDPI displays.
+        const double scale = GetDPIScaleFactor();
+        const int    physX = static_cast<int>( std::round( m_scrX * scale ) );
+        const int    physY = static_cast<int>( std::round( m_scrY * scale ) );
+
+        if( !m_buff_bmp || m_last_lx != physX || m_last_ly != physY
+                || m_buff_bmp->GetScaleFactor() != scale )
         {
+            m_buff_dc.SelectObject( wxNullBitmap );
             delete m_buff_bmp;
-            m_buff_bmp = new wxBitmap( m_scrX, m_scrY );
+            m_buff_bmp = new wxBitmap( physX, physY );
+            m_buff_bmp->SetScaleFactor( scale );
             m_buff_dc.SelectObject( *m_buff_bmp );
-            m_last_lx   = m_scrX;
-            m_last_ly   = m_scrY;
+            m_last_lx = physX;
+            m_last_ly = physY;
         }
 
         targetDC = &m_buff_dc;
@@ -2117,9 +2243,21 @@ void mpWindow::OnPaint( wxPaintEvent& WXUNUSED( event ) )
     targetDC->SetTextForeground( m_fgColour );
     targetDC->DrawRectangle( 0, 0, m_scrX, m_scrY );
 
-    // Draw all the layers:
-    for( mpLayer* layer : m_layers )
-        layer->Plot( *targetDC, *this );
+    // Info layers (legend, cursors) paint over the traces.
+    for( int pass = 0; pass < 2; ++pass )
+    {
+        const bool infoPass = ( pass == 1 );
+
+        for( mpLayer* layer : m_layers )
+        {
+            if( layer->IsInfo() != infoPass )
+                continue;
+
+            // Undo any text colour the previous layer set.
+            targetDC->SetTextForeground( m_fgColour );
+            layer->Plot( *targetDC, *this );
+        }
+    }
 
     if( m_zooming )
     {
@@ -2132,19 +2270,13 @@ void mpWindow::OnPaint( wxPaintEvent& WXUNUSED( event ) )
     // If doublebuffer, draw now to the window:
     if( m_enableDoubleBuffer )
         paintDC.Blit( 0, 0, m_scrX, m_scrY, targetDC, 0, 0 );
+
+    onPaintFinished();
 }
 
 
 void mpWindow::DoZoom( const wxPoint& centerPoint, double zoomFactor, wxOrientation directions )
 {
-    if( m_yLocked )
-    {
-        if( directions == wxVERTICAL )
-            return;
-
-        directions = wxHORIZONTAL;
-    }
-
     const bool horizontally = ( directions & wxHORIZONTAL ) != 0;
     const bool vertically   = ( directions & wxVERTICAL )   != 0;
 
@@ -2216,6 +2348,9 @@ void mpWindow::DoZoom( const wxPoint& centerPoint, double zoomFactor, wxOrientat
     }
 
     UpdateAll();
+
+    if( horizontally )
+        OnXViewChanged();
 }
 
 
@@ -2293,13 +2428,8 @@ void mpWindow::PerformMouseWheelAction( wxMouseEvent& event, MouseWheelAction ac
         break;
 
     case MouseWheelAction::PAN_UP_DOWN:
-        if( !m_yLocked )
-        {
-            SetYView( m_posY + changeUnitsY, m_desiredYmax + changeUnitsY,
-                      m_desiredYmin + changeUnitsY );
-            UpdateAll();
-        }
-
+        SetYView( m_posY + changeUnitsY, m_desiredYmax + changeUnitsY, m_desiredYmin + changeUnitsY );
+        UpdateAll();
         break;
 
     case MouseWheelAction::ZOOM:
@@ -2552,7 +2682,6 @@ mpWindow::mpWindow( DelegatingContructorTag, Ts&&... windowArgs ) :
         m_scrY( 64 ),
         m_clickedX( 0 ),
         m_clickedY( 0 ),
-        m_yLocked( false ),
         m_desiredXmin( 0.0 ),
         m_desiredXmax( 1.0 ),
         m_desiredYmin( 0.0 ),
@@ -2698,39 +2827,15 @@ void mpFXYVector::SetData( const std::vector<double>& xs, const std::vector<doub
     m_xs    = xs;
     m_ys    = ys;
 
-    // Update internal variables for the bounding box.
-    if( xs.size() > 0 )
-    {
-        m_minX  = xs[0];
-        m_maxX  = xs[0];
-        m_minY  = ys[0];
-        m_maxY  = ys[0];
+    // An axis with nothing finite to show is left NaN so UpdateScales() knows this layer cannot
+    // constrain it
+    const double unbounded = std::numeric_limits<double>::quiet_NaN();
 
-        for( const double x : xs )
-        {
-            if( x < m_minX )
-                m_minX = x;
+    if( !mpFiniteRange( m_xs, m_minX, m_maxX ) )
+        m_minX = m_maxX = unbounded;
 
-            if( x > m_maxX )
-                m_maxX = x;
-        }
-
-        for( const double y : ys )
-        {
-            if( y < m_minY )
-                m_minY = y;
-
-            if( y > m_maxY )
-                m_maxY = y;
-        }
-    }
-    else
-    {
-        m_minX  = 0;
-        m_maxX  = 0;
-        m_minY  = 0;
-        m_maxY  = 0;
-    }
+    if( !mpFiniteRange( m_ys, m_minY, m_maxY ) )
+        m_minY = m_maxY = unbounded;
 }
 
 
@@ -2745,10 +2850,12 @@ void mpFXY::SetScale( mpScaleBase* scaleX, mpScaleBase* scaleY )
 
 void mpFXY::UpdateScales()
 {
-    if( m_scaleX )
+    // Bounds are NaN when the layer holds nothing plottable on that axis; extending the range
+    // with them would poison it for every other layer
+    if( m_scaleX && std::isfinite( GetMinX() ) && std::isfinite( GetMaxX() ) )
         m_scaleX->ExtendDataRange( GetMinX(), GetMaxX() );
 
-    if( m_scaleY )
+    if( m_scaleY && std::isfinite( GetMinY() ) && std::isfinite( GetMaxY() ) )
         m_scaleY->ExtendDataRange( GetMinY(), GetMaxY() );
 }
 

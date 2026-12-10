@@ -14,13 +14,15 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one at
- * http://www.gnu.org/licenses/
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "pin_layout_cache.h"
+#include <font/font.h>
+#include <gr_text.h>
 #include <geometry/direction45.h>
 #include <pgm_base.h>
+#include <schematic.h>
 #include <settings/settings_manager.h>
 #include <sch_symbol.h>
 #include <eeschema_settings.h>
@@ -31,26 +33,81 @@
 // Small margin in internal units between the pin text and the pin line
 static const int PIN_TEXT_MARGIN = 4;
 
-// Forward declaration for helper implemented in sch_pin.cpp
-wxString FormatStackedPinForDisplay( const wxString& aPinNumber, int aPinLength, int aTextSize,
-                                     KIFONT::FONT* aFont, const KIFONT::METRICS& aFontMetrics );
-
 std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> PIN_LAYOUT_CACHE::GetPinNumberInfo( int aShadowWidth )
 {
     recomputeCaches();
 
-    wxString number = m_pin.GetShownNumber();
+    std::optional<TEXT_INFO> info = getNumberLineInfo();
 
-    if( number.IsEmpty() || !m_pin.GetParentSymbol()->GetShowPinNumbers() )
+    if( !info || info->m_Text.IsEmpty() )
         return std::nullopt;
 
-    // Format stacked representation if necessary
-    EESCHEMA_SETTINGS*     cfg = GetAppSettings<EESCHEMA_SETTINGS>( "eeschema" );
-    KIFONT::FONT*          font = KIFONT::FONT::GetFont( cfg ? cfg->m_Appearance.default_font : wxString( "" ) );
-    const KIFONT::METRICS& metrics = m_pin.GetFontMetrics();
-    int                    length = m_pin.GetLength();
-    int                    num_size = m_pin.GetNumberTextSize();
-    wxString               formatted = FormatStackedPinForDisplay( number, length, num_size, font, metrics );
+    if( m_summary )
+        placeAlongNumber( *info, m_summaryLayout.m_HeadStart - shadowOffset( aShadowWidth ) );
+
+    return info;
+}
+
+
+std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> PIN_LAYOUT_CACHE::GetPinNumberTailInfo( int aShadowWidth )
+{
+    recomputeCaches();
+
+    if( !m_summary || m_summary->m_Tail.IsEmpty() )
+        return std::nullopt;
+
+    std::optional<TEXT_INFO> info = getNumberLineInfo();
+
+    if( !info )
+        return std::nullopt;
+
+    info->m_Text = m_summary->m_Tail;
+    info->m_TextSize = m_summaryLayout.m_TailSize;
+    info->m_Thickness = std::max( 1, KiROUND( static_cast<double>( m_numberThickness ) * m_summaryLayout.m_TailSize
+                                              / std::max( 1, m_pin.GetNumberTextSize() ) ) );
+    placeAlongNumber( *info, m_summaryLayout.m_TailStart - shadowOffset( aShadowWidth ) );
+
+    // Down the text is towards +X for vertical text
+    if( info->m_Angle == ANGLE_VERTICAL )
+        info->m_TextPosition.x += m_summaryLayout.m_TailDrop;
+    else
+        info->m_TextPosition.y += m_summaryLayout.m_TailDrop;
+
+    return info;
+}
+
+
+int PIN_LAYOUT_CACHE::shadowOffset( int aShadowWidth ) const
+{
+    // Left aligned shadow text starts a half shadow width early, as it does for names
+    return KiROUND( aShadowWidth * m_shadowOffsetAdjust ) / 2;
+}
+
+
+void PIN_LAYOUT_CACHE::placeAlongNumber( TEXT_INFO& aInfo, int aAlong )
+{
+    // Vertical text reads bottom to top
+    if( aInfo.m_Angle == ANGLE_VERTICAL )
+        aInfo.m_TextPosition.y -= aAlong;
+    else
+        aInfo.m_TextPosition.x += aAlong;
+
+    aInfo.m_HAlign = GR_TEXT_H_ALIGN_LEFT;
+}
+
+
+std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> PIN_LAYOUT_CACHE::getNumberLineInfo()
+{
+    if( !m_pin.GetParentSymbol()->GetShowPinNumbers() )
+        return std::nullopt;
+
+    // Draw the string recomputeCaches() measured, so the box always matches the text.
+    const wxString& formatted = m_displayNumber;
+
+    if( formatted.IsEmpty() && !m_summary )
+        return std::nullopt;
+
+    const int num_size = m_pin.GetNumberTextSize();
 
     std::optional<TEXT_INFO> info = TEXT_INFO();
     info->m_Text = formatted;
@@ -61,108 +118,26 @@ std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> PIN_LAYOUT_CACHE::GetPinNumberInfo( i
 
     PIN_ORIENTATION orient = m_pin.PinDrawOrient( DefaultTransform );
 
-    auto estimateQABox = [&]( const wxString& txt, int size, bool isVertical ) -> VECTOR2I
-    {
-        int h = size;
-        int w = (int) ( txt.Length() * size * 0.6 );
-
-        if( txt.Contains( '\n' ) )
-        {
-            wxArrayString lines;
-            wxStringSplit( txt, lines, '\n' );
-
-            if( isVertical )
-            {
-                int lineSpacing = KiROUND( size * 1.3 );
-                w = (int) lines.size() * lineSpacing;
-                size_t maxLen = 0;
-                for( const wxString& l : lines )
-                    maxLen = std::max( maxLen, l.Length() );
-                h = (int) ( maxLen * size * 0.6 );
-            }
-            else
-            {
-                int lineSpacing = KiROUND( size * 1.3 );
-                h = (int) lines.size() * lineSpacing;
-                size_t maxLen = 0;
-                for( const wxString& l : lines )
-                    maxLen = std::max( maxLen, l.Length() );
-                w = (int) ( maxLen * size * 0.6 );
-            }
-        }
-
-        return VECTOR2I( w, h );
-    };
-
-    // Pass 1: determine maximum perpendicular half span among all pin numbers to ensure
-    // a single distance from the pin center that avoids overlap for every pin.
     const SYMBOL* parentSym = m_pin.GetParentSymbol();
-    int           maxHalfHeight = 0; // vertical half span across all numbers (for horizontal pins)
-    int           maxHalfWidth = 0;  // horizontal half span across all numbers (for vertical pins when rotated)
-    int           maxFullHeight = 0; // full height (for dynamic clearance)
 
-    if( parentSym )
-    {
-        for( const SCH_PIN* p : parentSym->GetPins() )
-        {
-            wxString raw = p->GetShownNumber();
-
-            if( raw.IsEmpty() )
-                continue;
-
-            wxString fmt = FormatStackedPinForDisplay( raw, p->GetLength(), p->GetNumberTextSize(), font,
-                                                       p->GetFontMetrics() );
-            // For horizontal pins: compute vertical extent (height when text is horizontal)
-            VECTOR2I boxHoriz = estimateQABox( fmt, p->GetNumberTextSize(), false );
-            maxHalfHeight = std::max( maxHalfHeight, boxHoriz.y / 2 );
-            maxFullHeight = std::max( maxFullHeight, boxHoriz.y );
-
-            // For vertical pins: compute horizontal extent when text is rotated vertical
-            // When text is vertical, the perpendicular span is the original height
-            VECTOR2I boxVert = estimateQABox( fmt, p->GetNumberTextSize(), true );
-            maxHalfWidth = std::max( maxHalfWidth, boxVert.x / 2 );
-        }
-    }
-
-    int       clearance = getPinTextOffset() + schIUScale.MilsToIU( PIN_TEXT_MARGIN );
     VECTOR2I  pinPos = m_pin.GetPosition();
-    const int halfLength = m_pin.GetLength() / 2;
+    // A line wider than the pin moves towards the pin's free end rather than into the symbol body
+    const int halfLength = m_pin.GetLength() / 2 - ( m_summary ? m_summaryLayout.m_OutwardShift : 0 );
     bool      verticalOrient = ( orient == PIN_ORIENTATION::PIN_UP || orient == PIN_ORIENTATION::PIN_DOWN );
 
-    // Calculate the current pin's text dimensions for positioning.
-    VECTOR2I currentBox = estimateQABox( formatted, info->m_TextSize, verticalOrient );
-    int currentHalfHeight = currentBox.y / 2;
-    int currentHalfWidth = currentBox.x / 2;
+    const int perpendicularOffset = getNumberBlockOffset();
 
-    // Detect if this is a stacked pin number (contains notation like [1-5] or comma-separated values)
-    bool hasStackingNotation = number.Contains( '[' ) || number.Contains( ',' );
+    // Keep a multi-line stacked block on the authored side of a mirrored symbol (issue 24894)
+    const bool flipStacked = formatted.Contains( '\n' )
+                             && ( m_pin.GetFlipStackedTextSide() != m_pin.StackedTextSideFlipped( DefaultTransform ) );
 
     if( verticalOrient )
     {
         // Vertical pins: text is rotated vertical so that it reads bottom->top.
 
         // Check if both name and number are displayed
-        bool showBothNameAndNumber = !m_pin.GetShownName().IsEmpty()
-                                     && parentSym
-                                     && parentSym->GetShowPinNames()
+        bool showBothNameAndNumber = isNameShown()
                                      && parentSym->GetPinNameOffset() == 0; // name is outside
-
-        // Calculate perpendicular offset based on text structure
-        int perpendicularOffset;
-
-        if( hasStackingNotation || formatted.Contains( '\n' ) )
-        {
-            // Stacked/multi-line text: use width-based offset for proper spacing
-            // of stacked pin numbers. Use currentHalfWidth to match original behavior.
-            perpendicularOffset = clearance + currentHalfWidth + m_numberThickness;
-        }
-        else
-        {
-            // True single-line text (no stacking): use text height for consistent
-            // spacing across rotations. This fixes issue 21980 where single-line pin
-            // names/numbers would have different perpendicular offsets at different rotations.
-            perpendicularOffset = clearance + info->m_TextSize / 2 + m_numberThickness;
-        }
 
         int centerX;
 
@@ -173,8 +148,8 @@ std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> PIN_LAYOUT_CACHE::GetPinNumberInfo( i
         }
         else
         {
-            // When only number is shown: place it to the left of the pin
-            centerX = pinPos.x - perpendicularOffset;
+            // When only number is shown: place it to the left of the pin (right when mirrored)
+            centerX = flipStacked ? pinPos.x + perpendicularOffset : pinPos.x - perpendicularOffset;
         }
 
         info->m_TextPosition.x = centerX;
@@ -191,23 +166,20 @@ std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> PIN_LAYOUT_CACHE::GetPinNumberInfo( i
         // Horizontal pins: "above" means negative Y direction.
 
         // Check if both name and number are displayed
-        bool showBothNameAndNumber = !m_pin.GetShownName().IsEmpty()
-                                     && parentSym
-                                     && parentSym->GetShowPinNames()
+        bool showBothNameAndNumber = isNameShown()
                                      && parentSym->GetPinNameOffset() == 0; // name is outside
 
         int centerY;
+
         if( showBothNameAndNumber )
         {
             // When both are shown: name goes above, number goes below (top-aligned)
-            // Position the number below the pin with top edge at: pinPos.y + clearance
-            // Center at: pinPos.y + clearance + currentHalfHeight
-            centerY = pinPos.y + clearance + currentHalfHeight + m_numberThickness;
+            centerY = pinPos.y + perpendicularOffset;
         }
         else
         {
-            // When only number is shown: place it above the pin
-            centerY = pinPos.y - ( currentHalfHeight + clearance + m_numberThickness );
+            // When only number is shown: place it above the pin (below when mirrored)
+            centerY = flipStacked ? pinPos.y + perpendicularOffset : pinPos.y - perpendicularOffset;
         }
 
         if( orient == PIN_ORIENTATION::PIN_LEFT )
@@ -287,14 +259,17 @@ void PIN_LAYOUT_CACHE::recomputeExtentsCache( bool aDefinitelyDirty, KIFONT::FON
                                               const KIFONT::METRICS& aFontMetrics,
                                               TEXT_EXTENTS_CACHE&    aCache )
 {
-    // Even if not definitely dirty, verify no font changes
-    if( !aDefinitelyDirty && aCache.m_Font == aFont && aCache.m_FontSize == aSize )
+    // Even if not definitely dirty, verify no font changes.  The text is part of the key because
+    // the stacked-pin layout also depends on the pin length, which has no dirty flag of its own.
+    if( !aDefinitelyDirty && aCache.m_Font == aFont && aCache.m_FontSize == aSize
+        && aCache.m_Text == aText )
     {
         return;
     }
 
     aCache.m_Font = aFont;
     aCache.m_FontSize = aSize;
+    aCache.m_Text = aText;
 
     VECTOR2D fontSize( aSize, aSize );
     int      penWidth = GetPenSizeForNormal( aSize );
@@ -324,9 +299,10 @@ void PIN_LAYOUT_CACHE::recomputeExtentsCache( bool aDefinitelyDirty, KIFONT::FON
             // Calculate total dimensions - width is max line width, height accounts for all lines
             int totalHeight = aSize + ( lines.size() - 1 ) * lineSpacing;
 
-            // Add space for braces
+            // Add space for braces.  drawBracesAroundText() anchors each brace a braceWidth
+            // clear of the text and drawBrace() curls a further braceWidth outwards.
             int braceWidth = aSize / 3;
-            maxWidth += braceWidth * 2;  // Space for braces on both sides
+            maxWidth += braceWidth * 4;
             totalHeight += aSize / 3;    // Extra height for brace extensions
 
             aCache.m_Extents = VECTOR2I( maxWidth, totalHeight );
@@ -356,9 +332,36 @@ void PIN_LAYOUT_CACHE::recomputeCaches()
         m_shadowOffsetAdjust = 1.0f;
 
     {
-        const bool     dirty = isDirty( DIRTY_FLAGS::NUMBER );
-        const wxString number = m_pin.GetShownNumber();
-        recomputeExtentsCache( dirty, font, m_pin.GetNumberTextSize(), number, metrics, m_numExtentsCache );
+        const int                numSize = m_pin.GetNumberTextSize();
+        const int                length = m_pin.GetLength();
+        const wxString&          number = m_pin.GetShownNumber();
+        const PIN_NUMBER_DISPLAY display = m_pin.GetNumberDisplay();
+
+        // Formatting a stacked number measures it, so only redo it when one of its inputs moves.
+        // The pin length is one of them and has no dirty flag of its own.
+        const int iconSize = StackedPinIconSize( m_pin );
+
+        if( isDirty( DIRTY_FLAGS::NUMBER ) || m_numSource != number || m_numSourceLength != length
+            || m_numSourceDisplay != display || m_numSourceIconSize != iconSize || m_numExtentsCache.m_Font != font
+            || m_numExtentsCache.m_FontSize != numSize )
+        {
+            m_numSource = number;
+            m_numSourceLength = length;
+            m_numSourceDisplay = display;
+            m_numSourceIconSize = iconSize;
+
+            m_displayNumber = FormatStackedPinForDisplay( number, length, numSize, font, metrics, display );
+            m_summary = SummarizeStackedPinForDisplay( number, display );
+
+            recomputeExtentsCache( true, font, numSize, m_displayNumber, metrics, m_numExtentsCache );
+
+            // The line spans the icon and both texts, so the box has to as well
+            if( m_summary )
+            {
+                m_summaryLayout = LayoutStackedPinSummary( *m_summary, numSize, iconSize, length, font, metrics );
+                m_numExtentsCache.m_Extents = m_summaryLayout.m_Extents;
+            }
+        }
     }
 
     {
@@ -529,6 +532,11 @@ BOX2I PIN_LAYOUT_CACHE::GetPinBoundingBox( bool aIncludeLabelsOnInvisiblePins,
         {
             bbox.Merge( *altIconBox );
         }
+
+        if( OPT_BOX2I stackIconBox = getUntransformedStackNameIconBox() )
+        {
+            bbox.Merge( *stackIconBox );
+        }
     }
 
     if( includeNumber )
@@ -537,6 +545,7 @@ BOX2I PIN_LAYOUT_CACHE::GetPinBoundingBox( bool aIncludeLabelsOnInvisiblePins,
         {
             bbox.Merge( *numBox );
         }
+
     }
 
     if( includeType )
@@ -574,6 +583,34 @@ CIRCLE PIN_LAYOUT_CACHE::GetDanglingIndicator() const
         m_pin.GetPosition(),
         TARGET_PIN_RADIUS,
     };
+}
+
+
+int PIN_LAYOUT_CACHE::getNumberBlockOffset() const
+{
+    const int numSize = m_pin.GetNumberTextSize();
+    int       perpHeight = numSize;
+
+    if( m_summary )
+        perpHeight = std::max( perpHeight, m_summaryLayout.m_Extents.y );
+
+    if( m_numExtentsCache.m_Text.Contains( '\n' ) )
+    {
+        wxArrayString lines;
+        wxStringSplit( m_numExtentsCache.m_Text, lines, '\n' );
+        perpHeight = (int) lines.size() * KiROUND( numSize * 1.3 );
+    }
+
+    return perpHeight / 2 + getPinTextOffset() + schIUScale.MilsToIU( PIN_TEXT_MARGIN ) + m_numberThickness;
+}
+
+
+bool PIN_LAYOUT_CACHE::isNameShown() const
+{
+    const SYMBOL* parentSym = m_pin.GetParentSymbol();
+
+    return parentSym && parentSym->GetShowPinNames() && m_pin.GetNameTextSize() > 0
+           && !m_pin.GetShownName().IsEmpty();
 }
 
 
@@ -638,24 +675,30 @@ OPT_BOX2I PIN_LAYOUT_CACHE::getUntransformedPinNumberBox() const
     const int pinLength = m_pin.GetLength();
 
     // The pin number is always over the pin (centered along its length)
-    OPT_BOX2I box = BOX2I::ByCenter( { pinLength / 2, 0 }, m_numExtentsCache.m_Extents );
+    OPT_BOX2I box = BOX2I::ByCenter( { pinLength / 2 - ( m_summary ? m_summaryLayout.m_OutwardShift : 0 ), 0 },
+                                     m_numExtentsCache.m_Extents );
 
     // Check if both name and number are displayed (name outside the pin)
-    bool showBothNameAndNumber = ( pinNameOffset == 0
-                                   && !m_pin.GetShownName().empty()
-                                   && m_pin.GetParentSymbol()->GetShowPinNames() );
+    bool showBothNameAndNumber = pinNameOffset == 0 && isNameShown();
+
+    // Same side decision as GetPinNumberInfo(), so the box follows a mirrored block (issue 24894)
+    const bool flipStacked = m_numExtentsCache.m_Text.Contains( '\n' )
+                             && ( m_pin.GetFlipStackedTextSide() != m_pin.StackedTextSideFlipped( DefaultTransform ) );
+
+    const int offset = m_numExtentsCache.m_Extents.y / 2 + getPinTextOffset();
 
     int textPos;
+
     if( showBothNameAndNumber )
     {
         // When both are shown: name goes above, number goes below (top-aligned to bottom)
         // Position the number below the pin, with its top edge at the clearance distance
-        textPos = m_numExtentsCache.m_Extents.y / 2 + getPinTextOffset();
+        textPos = offset;
     }
     else
     {
-        // When only number is shown: place it above the pin
-        textPos = -m_numExtentsCache.m_Extents.y / 2 - getPinTextOffset();
+        // When only number is shown: place it above the pin (below when mirrored)
+        textPos = flipStacked ? offset : -offset;
     }
 
     // Bump it up (or down)
@@ -703,6 +746,30 @@ OPT_BOX2I PIN_LAYOUT_CACHE::getUntransformedAltIconBox() const
     }
 
     return BOX2I::ByCenter( c, { iconSize, iconSize } );
+}
+
+
+OPT_BOX2I PIN_LAYOUT_CACHE::getUntransformedStackNameIconBox() const
+{
+    const OPT_BOX2I nameBox = getUntransformedPinNameBox();
+
+    if( !nameBox || !isNameShown() || !m_pin.ShowsStackIconOnName() )
+        return std::nullopt;
+
+    const int iconSize = std::min( m_pin.GetNameTextSize(), schIUScale.mmToIU( 1.5 ) );
+
+    // An alternate icon takes the first slot beside the name, so the stack icon goes one beyond it
+    const bool altShown = !m_pin.GetAlternates().empty() && m_showAltIcons;
+    const int  reach = altShown ? iconSize * 7 / 4 : iconSize * 3 / 4;
+
+    VECTOR2I c{ 0, ( nameBox->GetTop() + nameBox->GetBottom() ) / 2 };
+
+    if( m_pin.GetParentSymbol()->GetPinNameOffset() > 0 )
+        c.x = nameBox->GetRight() + reach;
+    else
+        c.x = nameBox->GetLeft() - reach;
+
+    return BOX2I::ByCenter( c, StackedPinIconExtents( iconSize ) );
 }
 
 
@@ -813,6 +880,43 @@ OPT_BOX2I PIN_LAYOUT_CACHE::GetAltIconBBox()
 }
 
 
+OPT_BOX2I PIN_LAYOUT_CACHE::GetStackIconBBox()
+{
+    if( !m_pin.ShowsStackIconInline() )
+        return std::nullopt;
+
+    recomputeCaches();
+
+    const std::optional<TEXT_INFO> line = getNumberLineInfo();
+
+    if( !line || !m_summary )
+        return std::nullopt;
+
+    const bool     vertical = ( line->m_Angle == ANGLE_VERTICAL );
+    const VECTOR2I extents = StackedPinIconExtents( StackedPinIconSize( m_pin ) );
+
+    // Vertical text reads bottom to top
+    const VECTOR2I centre = line->m_TextPosition
+                            + ( vertical ? VECTOR2I( 0, -m_summaryLayout.m_IconCentre )
+                                         : VECTOR2I( m_summaryLayout.m_IconCentre, 0 ) );
+
+    return BOX2I::ByCenter( centre, vertical ? VECTOR2I( extents.y, extents.x ) : extents );
+}
+
+
+OPT_BOX2I PIN_LAYOUT_CACHE::GetStackNameIconBBox()
+{
+    recomputeCaches();
+
+    OPT_BOX2I box = getUntransformedStackNameIconBox();
+
+    if( box )
+        transformBoxForPin( *box );
+
+    return box;
+}
+
+
 std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> PIN_LAYOUT_CACHE::GetPinNameInfo( int aShadowWidth )
 {
     recomputeCaches();
@@ -826,7 +930,7 @@ std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> PIN_LAYOUT_CACHE::GetPinNameInfo( int
     // Because pins are very likely to share a lot of characteristics, a global
     // cache might make more sense than a per-pin cache.
 
-    if( name.IsEmpty() || !m_pin.GetParentSymbol()->GetShowPinNames() )
+    if( !isNameShown() )
         return std::nullopt;
 
     std::optional<TEXT_INFO> info = TEXT_INFO();
@@ -861,10 +965,12 @@ std::optional<PIN_LAYOUT_CACHE::TEXT_INFO> PIN_LAYOUT_CACHE::GetPinNameInfo( int
         // specified as inside.  When names are inside, they should not overlap with the
         // number position.
         const SYMBOL* parentSym = m_pin.GetParentSymbol();
+
         if( parentSym )
         {
             int maxHalfHeight = 0;
-            for( const SCH_PIN* p : parentSym->GetPins() )
+
+            for( const SCH_PIN* p : parentSym->GetGraphicalPins( ALL_UNITS, ALL_BODY_STYLES ) )
             {
                 wxString n = p->GetShownName();
 

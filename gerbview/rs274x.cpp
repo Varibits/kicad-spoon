@@ -15,13 +15,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+
+#include <cmath>
+#include <limits>
 
 #include <base_units.h>
 #include <math/util.h>      // for KiROUND
@@ -108,6 +107,8 @@ enum RS274X_PARAMETERS {
 
     LOAD_POLARITY  = CODE( 'L', 'P' ),          //LPC or LPD. Default: Dark (LPD)
     LOAD_NAME      = CODE( 'L', 'N' ),          // Deprecated: equivalent to G04
+    TO_SKIP        = CODE( 'I', 'C' )           // sometimes in oldfiles %ICAS*% is found and
+                                                // is illegal. Just skip it
 };
 
 
@@ -541,9 +542,12 @@ bool GERBER_FILE_IMAGE::ExecuteRS274XCommand( int aCommand, char* aBuff,
         break;
 
     case STEP_AND_REPEAT:   // command SR, like %SRX3Y2I5.0J2*%
+        // Close any previously active SR block before starting a new one
+        FinishStepAndRepeatBlock();
+
         m_Iterpolation = GERB_INTERPOL_LINEAR_1X;       // Start a new Gerber layer
         GetLayerParams().m_StepForRepeat.x = 0.0;
-        GetLayerParams().m_StepForRepeat.x = 0.0;       // offset for Step and Repeat command
+        GetLayerParams().m_StepForRepeat.y = 0.0;       // offset for Step and Repeat command
         GetLayerParams().m_XRepeatCount = 1;
         GetLayerParams().m_YRepeatCount = 1;            // The repeat count
         GetLayerParams().m_StepForRepeatMetric = m_GerbMetric;  // the step units
@@ -576,6 +580,14 @@ bool GERBER_FILE_IMAGE::ExecuteRS274XCommand( int aCommand, char* aBuff,
                 aText++;
                 break;
             }
+        }
+
+        // If repeat count > 1 on either axis, begin collecting items for
+        // block-level replication per Gerber spec section 4.12
+        if( GetLayerParams().m_XRepeatCount > 1 || GetLayerParams().m_YRepeatCount > 1 )
+        {
+            m_SRBlockCollecting = true;
+            m_SRBlockStartIdx = static_cast<int>( m_drawings.size() );
         }
 
         break;
@@ -670,6 +682,22 @@ bool GERBER_FILE_IMAGE::ExecuteRS274XCommand( int aCommand, char* aBuff,
 
         break;
 
+    case TO_SKIP:
+        // %ICAS*% is sometimes found in old files. It is illegal and has no meaning. Just skip it
+        if( strncasecmp( aText, "AS*", 3 ) == 0 )        // "IC" is aleady read
+        {
+            #if 0       // I am not sure this warning must be shown
+            AddMessageToList( _( "ICAS Gerber command found but is illegal. Skip it" ) );
+            #endif
+
+            while( *aText && *aText != '*' )
+                aText++;    // Skip text
+        }
+        else
+            ok = false;
+
+        break;
+
     case IMAGE_POLARITY:
         // Note: these commands IPPOS and IPNEG are deprecated since 2012.
         if( strncasecmp( aText, "NEG", 3 ) == 0 )
@@ -700,7 +728,9 @@ bool GERBER_FILE_IMAGE::ExecuteRS274XCommand( int aCommand, char* aBuff,
     case AP_MACRO:  // lines like %AMMYMACRO*
                     // 5,1,8,0,0,1.08239X$1,22.5*
                     // %
-        /*ok = */ReadApertureMacro( aBuff, aBuffSize, aText, m_Current_File );
+        // A malformed macro is reported and skipped. Only a macro cut off at the end of the file
+        // stops the command, through GetEndOfBlock below.
+        ReadApertureMacro( aBuff, aBuffSize, aText, m_Current_File );
         break;
 
     case AP_DEFINITION:
@@ -931,6 +961,11 @@ bool GERBER_FILE_IMAGE::ExecuteRS274XCommand( int aCommand, char* aBuff,
 
 bool GERBER_FILE_IMAGE::GetEndOfBlock( char* aBuff, unsigned int aBuffSize, char*& aText, FILE* gerber_file )
 {
+    // aText is null at end of file, even if syntactically invalid.
+    // For example, in the aperture-macro reader when the macro is truncated.
+    if( aText == nullptr )
+        return false;
+
     for( ; ; )
     {
         while( (aText < aBuff + aBuffSize) && *aText )
@@ -1110,17 +1145,18 @@ bool GERBER_FILE_IMAGE::ReadApertureMacro( char *aBuff, unsigned int aBuffSize, 
         prim.m_Primitive_id = (AM_PRIMITIVE_ID) primitive_type;
         int ii;
 
-        for( ii = 0; ii < paramCount && *aText && *aText != '*'; ++ii )
+        for( ii = 0; ii < paramCount; ++ii )
         {
-            prim.m_Params.push_back( AM_PARAM() );
-
-            AM_PARAM& param = prim.m_Params.back();
-
             aText = GetNextLine( aBuff, aBuffSize, aText, gerber_file );
 
             if( aText == nullptr)   // End of File
                 return false;
 
+            if( *aText == '*' || *aText == '%' )
+                break;
+
+            prim.m_Params.push_back( AM_PARAM() );
+            AM_PARAM& param = prim.m_Params.back();
             param.ReadParamFromAmDef( aText );
         }
 
@@ -1131,6 +1167,7 @@ bool GERBER_FILE_IMAGE::ReadApertureMacro( char *aBuff, unsigned int aBuffSize, 
                              "parameters\n" ),
                         prim.m_Primitive_id, ii );
             AddMessageToList( msg );
+            return false;
         }
 
         // there are more parameters to read if this is an AMP_OUTLINE
@@ -1141,22 +1178,44 @@ bool GERBER_FILE_IMAGE::ReadApertureMacro( char *aBuff, unsigned int aBuffSize, 
 
             // m_Params[1] is a count of polygon points, so it must be given
             // in advance, i.e. be immediate.
-            wxASSERT( prim.m_Params[1].IsImmediate() );
-
-            paramCount = (int) prim.m_Params[1].GetValueFromMacro( nullptr ) * 2 + 1;
-
-            for( int jj = 0; jj < paramCount && *aText != '*'; ++jj )
+            if( !prim.m_Params[1].IsImmediate() )
             {
-                prim.m_Params.push_back( AM_PARAM() );
+                AddMessageToList( wxT( "RS274X: aperture macro outline count must be immediate" ) );
+                return false;
+            }
 
-                AM_PARAM& param = prim.m_Params.back();
+            double pointCount = prim.m_Params[1].GetValueFromMacro( nullptr );
 
+            if( !std::isfinite( pointCount ) || pointCount < 1
+                || pointCount > ( std::numeric_limits<int>::max() - 5 ) / 2
+                || std::floor( pointCount ) != pointCount )
+            {
+                AddMessageToList( wxT( "RS274X: invalid aperture macro outline count" ) );
+                return false;
+            }
+
+            paramCount = static_cast<int>( pointCount ) * 2 + 1;
+            int jj;
+
+            for( jj = 0; jj < paramCount; ++jj )
+            {
                 aText = GetNextLine( aBuff, aBuffSize, aText, gerber_file );
 
                 if( aText == nullptr )  // End of File
                     return false;
 
+                if( *aText == '*' || *aText == '%' )
+                    break;
+
+                prim.m_Params.push_back( AM_PARAM() );
+                AM_PARAM& param = prim.m_Params.back();
                 param.ReadParamFromAmDef( aText );
+            }
+
+            if( jj < paramCount )
+            {
+                AddMessageToList( wxT( "RS274X: insufficient aperture macro outline parameters" ) );
+                return false;
             }
         }
 

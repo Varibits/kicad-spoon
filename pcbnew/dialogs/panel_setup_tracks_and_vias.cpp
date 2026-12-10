@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
@@ -53,13 +49,13 @@ enum DIFF_VAR_GRID_COLUMNS
 };
 
 
-PANEL_SETUP_TRACKS_AND_VIAS::PANEL_SETUP_TRACKS_AND_VIAS( wxWindow* aParentWindow,
-                                                          PCB_EDIT_FRAME* aFrame ) :
+PANEL_SETUP_TRACKS_AND_VIAS::PANEL_SETUP_TRACKS_AND_VIAS( wxWindow* aParentWindow, PCB_EDIT_FRAME* aFrame,
+                                                          BOARD_DESIGN_SETTINGS& aSettings ) :
         PANEL_SETUP_TRACKS_AND_VIAS_BASE( aParentWindow )
 {
     m_Frame = aFrame;
     m_Pcb = m_Frame->GetBoard();
-    m_BrdSettings = &m_Pcb->GetDesignSettings();
+    m_BrdSettings = &aSettings;
 
     m_trackWidthsAddButton->SetBitmap( KiBitmapBundle( BITMAPS::small_plus ) );
     m_trackWidthsSortButton->SetBitmap( KiBitmapBundle( BITMAPS::small_sort_desc ) );
@@ -357,6 +353,14 @@ bool PANEL_SETUP_TRACKS_AND_VIAS::TransferDataFromWindow()
     m_BrdSettings->m_DiffPairDimensionsList = diffPairs;
 
     return true;
+}
+
+
+void PANEL_SETUP_TRACKS_AND_VIAS::CopySettings( const BOARD_DESIGN_SETTINGS& aFrom, BOARD_DESIGN_SETTINGS& aTo )
+{
+    aTo.m_TrackWidthList = aFrom.m_TrackWidthList;
+    aTo.m_ViasDimensionsList = aFrom.m_ViasDimensionsList;
+    aTo.m_DiffPairDimensionsList = aFrom.m_DiffPairDimensionsList;
 }
 
 

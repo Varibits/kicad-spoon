@@ -13,13 +13,14 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <api/footprint_context.h>
 
 #include <footprint_edit_frame.h>
+#include <widgets/mdw_member_index.h>
 
 
 class FOOTPRINT_EDIT_FRAME_CONTEXT : public FOOTPRINT_CONTEXT
@@ -62,11 +63,13 @@ public:
 
     bool SaveFootprint( FOOTPRINT* aFootprint ) override
     {
+        MDW_SILENT_SAVE silent;
         return m_frame->SaveFootprint( aFootprint );
     }
 
     bool SaveFootprintInLibrary( FOOTPRINT* aFootprint, const wxString& aLibraryName ) override
     {
+        MDW_SILENT_SAVE silent;
         return m_frame->SaveFootprintInLibrary( aFootprint, aLibraryName );
     }
 

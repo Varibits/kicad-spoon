@@ -16,22 +16,24 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * https://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "symbol_tree_synchronizing_adapter.h"
 
+#include <wx/log.h>
 #include <wx/settings.h>
 
 #include <core/throttle.h>
+#include <kiplatform/ui.h>
+#include <mdw/client/mdw_library.h>
 #include <pgm_base.h>
+#include <settings/common_settings.h>
+#include <symbol_edit_frame.h>
 #include <project/project_file.h>
 #include <lib_symbol_library_manager.h>
 #include <tools/symbol_editor_control.h>
+#include <tool/tool_manager.h>
 #include <project_sch.h>
 #include <string_utils.h>
 #include <symbol_preview_widget.h>
@@ -76,10 +78,22 @@ void SYMBOL_TREE_SYNCHRONIZING_ADAPTER::Sync( const wxString& aForceRefresh,
 {
     THROTTLE progressThrottle( std::chrono::milliseconds( 120 ) );
 
+    wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "SymbolSyncAdapter::Sync enter (forceRefresh='%s')" ),
+                aForceRefresh );
+
+    // Cancel any pending GtkTreeView scroll so it cannot touch rows freed by the rebuild below.
+    KIPLATFORM::UI::CancelPendingScroll( m_widget );
+
+    // Detach the GtkTreeView from the model before freeing any node so no deferred tick can
+    // validate stale rows.
+    ResetTreeView resetGuard( *this );
+
     m_lastSyncHash = m_libMgr->GetHash();
     int i = 0, max = GetLibrariesCount();
 
     SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( &m_frame->Prj() );
+
+    wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "SymbolSyncAdapter::Sync freeing/updating nodes" ) );
 
     // Process already stored libraries
     for( auto it = m_tree.m_Children.begin(); it != m_tree.m_Children.end(); )
@@ -136,19 +150,26 @@ void SYMBOL_TREE_SYNCHRONIZING_ADAPTER::Sync( const wxString& aForceRefresh,
             if( progressThrottle.Ready() )
                 aProgressCallback( i++, max, libName );
 
-            auto optRow = adapter->GetRow( libName );
+            std::optional<LIBRARY_TABLE_ROW*> optRow = adapter->GetRow( libName );
             wxCHECK2( optRow.has_value(), continue );
+
+            if( optRow.value()->Hidden() )
+                continue;
 
             bool pinned = alg::contains( cfg->m_Session.pinned_symbol_libs, libName )
                             || alg::contains( project.m_PinnedSymbolLibs, libName );
 
-            LIB_TREE_NODE_LIBRARY& lib_node = DoAddLibraryNode( libName, ( *optRow )->Description(), pinned );
+            wxString description = optRow.value()->Description();
+
+            LIB_TREE_NODE_LIBRARY& lib_node = DoAddLibraryNode( libName, description, pinned );
 
             updateLibrary( lib_node );
         }
     }
 
     m_tree.AssignIntrinsicRanks( m_shownColumns );
+
+    wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "SymbolSyncAdapter::Sync exit" ) );
 }
 
 
@@ -168,7 +189,9 @@ int SYMBOL_TREE_SYNCHRONIZING_ADAPTER::GetLibrariesCount() const
 
 void SYMBOL_TREE_SYNCHRONIZING_ADAPTER::updateLibrary( LIB_TREE_NODE_LIBRARY& aLibNode )
 {
-    auto hashIt = m_libHashes.find( aLibNode.m_Name );
+    // Walks a folder library's files, so it is read once per sync
+    const int hash = m_libMgr->GetLibraryHash( aLibNode.m_Name );
+    auto      hashIt = m_libHashes.find( aLibNode.m_Name );
 
     if( hashIt == m_libHashes.end() )
     {
@@ -176,7 +199,7 @@ void SYMBOL_TREE_SYNCHRONIZING_ADAPTER::updateLibrary( LIB_TREE_NODE_LIBRARY& aL
         for( LIB_SYMBOL* symbol : m_libMgr->EnumerateSymbols( aLibNode.m_Name ) )
             aLibNode.AddItem( symbol );
     }
-    else if( hashIt->second != m_libMgr->GetLibraryHash( aLibNode.m_Name ) )
+    else if( hashIt->second != hash )
     {
         // update an existing library
         std::list<LIB_SYMBOL*> symbols = m_libMgr->EnumerateSymbols( aLibNode.m_Name );
@@ -215,16 +238,26 @@ void SYMBOL_TREE_SYNCHRONIZING_ADAPTER::updateLibrary( LIB_TREE_NODE_LIBRARY& aL
     for( const wxString& column : adapter->GetAvailableExtraFields( aLibNode.m_Name ) )
         addColumnIfNecessary( column );
 
+    RefreshLifecycle( aLibNode );
     aLibNode.AssignIntrinsicRanks( m_shownColumns );
-    m_libHashes[aLibNode.m_Name] = m_libMgr->GetLibraryHash( aLibNode.m_Name );
+    m_libHashes[aLibNode.m_Name] = hash;
 }
 
 
-LIB_TREE_NODE::PTR_VECTOR::iterator
-SYMBOL_TREE_SYNCHRONIZING_ADAPTER::deleteLibrary( LIB_TREE_NODE::PTR_VECTOR::iterator& aLibNodeIt )
+bool SYMBOL_TREE_SYNCHRONIZING_ADAPTER::isModified( const LIB_TREE_NODE& aNode ) const
+{
+    return aNode.m_Type == LIB_TREE_NODE::TYPE::ITEM && aNode.m_Parent
+           && m_libMgr->IsSymbolModified( aNode.m_Name, aNode.m_Parent->m_Name );
+}
+
+
+std::vector<std::unique_ptr<LIB_TREE_NODE>>::iterator
+SYMBOL_TREE_SYNCHRONIZING_ADAPTER::deleteLibrary( std::vector<std::unique_ptr<LIB_TREE_NODE>>::iterator& aLibNodeIt )
 {
     LIB_TREE_NODE* node = aLibNodeIt->get();
     m_libHashes.erase( node->m_Name );
+    m_lifecycleLibs.erase( node->m_Name );
+    m_teamLibs.erase( node->m_Name );
     return m_tree.m_Children.erase( aLibNodeIt );
 }
 
@@ -248,7 +281,12 @@ void SYMBOL_TREE_SYNCHRONIZING_ADAPTER::GetValue( wxVariant& aVariant, wxDataVie
     }
 
     LIB_TREE_NODE* node = ToNode( aItem );
-    wxASSERT( node );
+
+    if( !node )
+    {
+        aVariant = wxEmptyString;
+        return;
+    }
 
     switch( aCol )
     {
@@ -295,18 +333,14 @@ void SYMBOL_TREE_SYNCHRONIZING_ADAPTER::GetValue( wxVariant& aVariant, wxDataVie
             const wxString& key = m_colIdxMap.at( aCol );
 
             if( m_frame->GetCurSymbol() && m_frame->GetCurSymbol()->GetLibId() == node->m_LibId )
-            {
-                node->m_Desc = m_frame->GetCurSymbol()->GetShownDescription();
-            }
+                node->m_Desc = m_frame->GetCurSymbol()->GetShownDescription( FOR_GUI );
 
             wxString valueStr;
 
             if( key == wxT( "Description" ) )
                 valueStr = node->m_Desc;
-            else if( node->m_Fields.count( key ) )
-                valueStr = node->m_Fields.at( key );
             else
-                valueStr = wxEmptyString;
+                valueStr = fieldText( *node, key );
 
             valueStr.Replace( wxS( "\n" ), wxS( " " ) ); // Clear line breaks
 

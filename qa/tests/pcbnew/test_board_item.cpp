@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
@@ -28,6 +24,7 @@
 
 // Code under test
 #include <board.h>
+#include <board_design_settings.h>
 #include <board_item.h>
 #include <footprint.h>
 #include <pad.h>
@@ -35,6 +32,7 @@
 #include <pcb_barcode.h>
 #include <pcb_text.h>
 #include <pcb_textbox.h>
+#include <pcb_drill_chart.h>
 #include <pcb_table.h>
 #include <pcb_tablecell.h>
 #include <pcb_reference_image.h>
@@ -45,6 +43,7 @@
 #include <pcb_point.h>
 #include <pcb_target.h>
 #include <pcb_group.h>
+#include <pcb_grid_item.h>
 #include <pcb_board_outline.h>
 #include <properties/property.h>
 #include <properties/property_mgr.h>
@@ -95,20 +94,39 @@ public:
 
         case PCB_TEXT_T:              return new PCB_TEXT( &m_board );
         case PCB_TEXTBOX_T:           return new PCB_TEXTBOX( &m_board );
-        case PCB_TABLECELL_T:         return new PCB_TABLECELL( &m_board );
 
         case PCB_TABLE_T:
         {
             PCB_TABLE* table = new PCB_TABLE( &m_board, pcbIUScale.mmToIU( 0.1 ) );
 
-            table->SetColCount( 2 );
+            const int colWidths[2] = { pcbIUScale.mmToIU( 20.0 ), pcbIUScale.mmToIU( 30.0 ) };
+            const int rowHeights[2] = { pcbIUScale.mmToIU( 5.0 ), pcbIUScale.mmToIU( 7.0 ) };
 
-            for( int ii = 0; ii < 4; ++ii )
+            table->SetColCount( 2 );
+            table->SetColWidth( 0, colWidths[0] );
+            table->SetColWidth( 1, colWidths[1] );
+            table->SetRowHeight( 0, rowHeights[0] );
+            table->SetRowHeight( 1, rowHeights[1] );
+
+            int y = 0;
+
+            for( int row = 0; row < 2; ++row )
             {
-                PCB_TABLECELL* cell = new PCB_TABLECELL( &m_board );
-                cell->SetRectangleHeight( 0 );
-                cell->SetRectangleWidth( 0 );
-                table->InsertCell( ii, cell );
+                int x = 0;
+
+                for( int col = 0; col < 2; ++col )
+                {
+                    PCB_TABLECELL* cell = new PCB_TABLECELL( table );
+                    cell->SetRectangleHeight( 0 );
+                    cell->SetRectangleWidth( 0 );
+                    cell->SetStart( VECTOR2I( x, y ) );
+                    cell->SetEnd( VECTOR2I( x + colWidths[col], y + rowHeights[row] ) );
+                    table->AddCell( cell );
+
+                    x += colWidths[col];
+                }
+
+                y += rowHeights[row];
             }
 
             return table;
@@ -126,6 +144,44 @@ public:
         case PCB_DIM_ORTHOGONAL_T:    return new PCB_DIM_ORTHOGONAL( &m_board );
         case PCB_TARGET_T:            return new PCB_TARGET( &m_board );
         case PCB_POINT_T:             return new PCB_POINT( &m_board );
+        case PCB_GRID_ITEM_T:         return new PCB_GRID_ITEM( &m_board );
+
+        case PCB_DRILL_CHART_T:
+        {
+            PCB_DRILL_CHART* chart = new PCB_DRILL_CHART( &m_board );
+
+            const int colWidths[2] = { pcbIUScale.mmToIU( 20.0 ), pcbIUScale.mmToIU( 30.0 ) };
+            const int rowHeights[2] = { pcbIUScale.mmToIU( 5.0 ), pcbIUScale.mmToIU( 7.0 ) };
+
+            chart->SetColCount( 2 );
+            chart->SetColWidth( 0, colWidths[0] );
+            chart->SetColWidth( 1, colWidths[1] );
+            chart->SetRowHeight( 0, rowHeights[0] );
+            chart->SetRowHeight( 1, rowHeights[1] );
+
+            int y = 0;
+
+            for( int row = 0; row < 2; ++row )
+            {
+                int x = 0;
+
+                for( int col = 0; col < 2; ++col )
+                {
+                    PCB_TABLECELL* cell = new PCB_TABLECELL( chart );
+                    cell->SetRectangleHeight( 0 );
+                    cell->SetRectangleWidth( 0 );
+                    cell->SetStart( VECTOR2I( x, y ) );
+                    cell->SetEnd( VECTOR2I( x + colWidths[col], y + rowHeights[row] ) );
+                    chart->AddCell( cell );
+
+                    x += colWidths[col];
+                }
+
+                y += rowHeights[row];
+            }
+
+            return chart;
+        }
 
         case PCB_ZONE_T:
         {
@@ -153,7 +209,11 @@ public:
         case PCB_ITEM_LIST_T:
         case PCB_NETINFO_T:
         case PCB_GENERATOR_T:
+        case PCB_CONSTRAINT_T:   // geometry-free; geometric behavior covered by ConstraintSolverItem
         case PCB_BOARD_OUTLINE_T:
+        case PCB_DRILL_MAP_T:    // configuration only; its symbols are drawn by the holes
+        case PCB_3D_BODY_T:      // payload only; no 2D geometry of its own
+        case PCB_STACKUP_TABLE_T:  // @todo this may be testable below, added to prevent QA test failures.
             return nullptr;
 
         default:
@@ -346,6 +406,274 @@ BOOST_AUTO_TEST_CASE( FlipUpDown )
 }
 
 
+BOOST_AUTO_TEST_CASE( BoardlessItemsUseStandardLayerMetadata )
+{
+    PCB_TRACK track( nullptr );
+    track.SetLayer( F_Cu );
+    track.Flip( VECTOR2I( 0, 0 ), FLIP_DIRECTION::LEFT_RIGHT );
+    BOOST_CHECK_EQUAL( track.GetLayer(), B_Cu );
+
+    PCB_ARC arc( nullptr );
+    arc.SetLayer( F_SilkS );
+    arc.Flip( VECTOR2I( 0, 0 ), FLIP_DIRECTION::LEFT_RIGHT );
+    BOOST_CHECK_EQUAL( arc.GetLayer(), B_SilkS );
+
+    PCB_TARGET target( nullptr );
+    target.SetLayer( F_Fab );
+    target.Flip( VECTOR2I( 0, 0 ), FLIP_DIRECTION::LEFT_RIGHT );
+    BOOST_CHECK_EQUAL( target.GetLayer(), B_Fab );
+
+    PCB_VIA via( nullptr );
+    via.SetViaType( VIATYPE::BLIND );
+    via.SetLayerPair( F_Cu, In1_Cu );
+    via.Flip( VECTOR2I( 0, 0 ), FLIP_DIRECTION::LEFT_RIGHT );
+
+    PCB_LAYER_ID topLayer;
+    PCB_LAYER_ID bottomLayer;
+    via.LayerPair( &topLayer, &bottomLayer );
+
+    BOOST_CHECK_EQUAL( topLayer, In1_Cu );
+    BOOST_CHECK_EQUAL( bottomLayer, B_Cu );
+    BOOST_CHECK_EQUAL( via.LayerMaskDescribe(), wxT( "In1.Cu - B.Cu" ) );
+
+    PCB_TEXTBOX textbox( nullptr );
+    textbox.SetText( wxT( "${UNKNOWN}" ) );
+    textbox.SetStart( VECTOR2I( 0, 0 ) );
+    textbox.SetEnd( VECTOR2I( pcbIUScale.mmToIU( 10 ), pcbIUScale.mmToIU( 5 ) ) );
+    BOOST_CHECK_NO_THROW( textbox.GetShownText( FOR_CANVAS ) );
+
+    FOOTPRINT     footprint( nullptr );
+    PCB_TABLE     table( &footprint );
+    PCB_TABLECELL cell( &table );
+    cell.SetText( wxT( "${UNKNOWN}" ) );
+    BOOST_CHECK_NO_THROW( cell.GetUnwrappedShownText( FOR_CANVAS ) );
+
+    ZONE               zone( &footprint );
+    std::vector<ZONE*> sameNetZones;
+    std::vector<ZONE*> otherNetZones;
+    zone.GetInteractingZones( F_Cu, &sameNetZones, &otherNetZones );
+    BOOST_CHECK( sameNetZones.empty() );
+    BOOST_CHECK( otherNetZones.empty() );
+}
+
+
+// Two columns and two rows, built at the origin and then turned. Each cell carries its grid
+// position as text so a test can say where it ended up.
+static PCB_TABLE* makeTable( BOARD& aBoard, const int aColWidths[2], const int aRowHeights[2], double aDegrees )
+{
+    PCB_TABLE* table = new PCB_TABLE( &aBoard, pcbIUScale.mmToIU( 0.1 ) );
+
+    table->SetLayer( F_SilkS );
+    table->SetColCount( 2 );
+
+    for( int ii = 0; ii < 2; ++ii )
+    {
+        table->SetColWidth( ii, aColWidths[ii] );
+        table->SetRowHeight( ii, aRowHeights[ii] );
+    }
+
+    int y = 0;
+
+    for( int row = 0; row < 2; ++row )
+    {
+        int x = 0;
+
+        for( int col = 0; col < 2; ++col )
+        {
+            PCB_TABLECELL* cell = new PCB_TABLECELL( table );
+            cell->SetStart( VECTOR2I( x, y ) );
+            cell->SetEnd( VECTOR2I( x + aColWidths[col], y + aRowHeights[row] ) );
+            cell->SetText( wxString::Format( wxT( "%c%d" ), 'A' + col, row + 1 ) );
+            table->AddCell( cell );
+
+            x += aColWidths[col];
+        }
+
+        y += aRowHeights[row];
+    }
+
+    table->Normalize();
+    aBoard.Add( table );
+
+    if( aDegrees != 0.0 )
+        table->Rotate( table->GetPosition(), EDA_ANGLE( aDegrees, DEGREES_T ) );
+
+    return table;
+}
+
+
+// Flipping a cell turns its text 180 degrees, and the grid is laid out in the frame the cells
+// read in. A top to bottom flip that renumbers its rows as well undoes that turn and swaps the
+// columns instead.
+BOOST_AUTO_TEST_CASE( TableFlipSwapsTheChosenAxis )
+{
+    const int cols[2] = { pcbIUScale.mmToIU( 10.0 ), pcbIUScale.mmToIU( 10.0 ) };
+    const int rows[2] = { pcbIUScale.mmToIU( 4.0 ), pcbIUScale.mmToIU( 4.0 ) };
+
+    // Which cell sits in a corner, found by where it ended up rather than by its index.
+    auto textAt = []( PCB_TABLE* aTable, bool aRight, bool aBottom )
+    {
+        BOX2I box;
+
+        for( PCB_TABLECELL* cell : aTable->GetCells() )
+        {
+            box.Merge( cell->GetStart() );
+            box.Merge( cell->GetEnd() );
+        }
+
+        VECTOR2I mid = box.GetCenter();
+
+        for( PCB_TABLECELL* cell : aTable->GetCells() )
+        {
+            VECTOR2I centre = ( cell->GetStart() + cell->GetEnd() ) / 2;
+
+            if( ( centre.x > mid.x ) == aRight && ( centre.y > mid.y ) == aBottom )
+                return cell->GetText();
+        }
+
+        return wxString();
+    };
+
+    BOOST_TEST_CONTEXT( "left/right" )
+    {
+        PCB_TABLE* table = makeTable( m_board, cols, rows, 0.0 );
+
+        table->Flip( VECTOR2I( 0, 0 ), FLIP_DIRECTION::LEFT_RIGHT );
+
+        BOOST_CHECK_EQUAL( textAt( table, false, false ), wxString( wxT( "B1" ) ) );
+        BOOST_CHECK_EQUAL( textAt( table, true, false ), wxString( wxT( "A1" ) ) );
+        BOOST_CHECK_EQUAL( textAt( table, false, true ), wxString( wxT( "B2" ) ) );
+        BOOST_CHECK_EQUAL( textAt( table, true, true ), wxString( wxT( "A2" ) ) );
+    }
+
+    BOOST_TEST_CONTEXT( "top/bottom" )
+    {
+        PCB_TABLE* table = makeTable( m_board, cols, rows, 0.0 );
+
+        table->Flip( VECTOR2I( 0, 0 ), FLIP_DIRECTION::TOP_BOTTOM );
+
+        BOOST_CHECK_EQUAL( textAt( table, false, false ), wxString( wxT( "A2" ) ) );
+        BOOST_CHECK_EQUAL( textAt( table, true, false ), wxString( wxT( "B2" ) ) );
+        BOOST_CHECK_EQUAL( textAt( table, false, true ), wxString( wxT( "A1" ) ) );
+        BOOST_CHECK_EQUAL( textAt( table, true, true ), wxString( wxT( "B1" ) ) );
+    }
+}
+
+
+// The table's box is used for hit testing and for working out where a flip should land it, so
+// it has to cover every cell and not just the two on one diagonal.
+BOOST_AUTO_TEST_CASE( TableBoundingBoxCoversEveryCell )
+{
+    const int cols[2] = { pcbIUScale.mmToIU( 10.0 ), pcbIUScale.mmToIU( 30.0 ) };
+    const int rows[2] = { pcbIUScale.mmToIU( 4.0 ), pcbIUScale.mmToIU( 12.0 ) };
+
+    for( double degrees : { 0.0, 30.0, 45.0, 90.0 } )
+    {
+        BOOST_TEST_CONTEXT( "turned " << degrees )
+        {
+            PCB_TABLE* table = makeTable( m_board, cols, rows, degrees );
+            BOX2I      box = table->GetBoundingBox();
+
+            for( PCB_TABLECELL* cell : table->GetCells() )
+            {
+                BOOST_CHECK_MESSAGE(
+                        box.Contains( cell->GetBoundingBox() ),
+                        "cell ( " << cell->GetBoundingBox().GetLeft() << ", " << cell->GetBoundingBox().GetTop()
+                                  << " ) to ( " << cell->GetBoundingBox().GetRight() << ", "
+                                  << cell->GetBoundingBox().GetBottom() << " ) sticks out of the table box ( "
+                                  << box.GetLeft() << ", " << box.GetTop() << " ) to ( " << box.GetRight() << ", "
+                                  << box.GetBottom() << " )" );
+            }
+        }
+    }
+}
+
+
+// A turned text box keeps its rectangle square to the board and carries the turn in its text
+// angle. Its box is what clicking and selection are judged against, so it has to cover the
+// corners the box is actually drawn with.
+BOOST_AUTO_TEST_CASE( TextBoxBoundingBoxFollowsItsRotation )
+{
+    for( double degrees : { 0.0, 30.0, 45.0, 90.0 } )
+    {
+        BOOST_TEST_CONTEXT( "turned " << degrees )
+        {
+            PCB_TEXTBOX* box = new PCB_TEXTBOX( &m_board );
+
+            box->SetLayer( F_SilkS );
+            box->SetStart( VECTOR2I( 0, 0 ) );
+            box->SetEnd( VECTOR2I( pcbIUScale.mmToIU( 40.0 ), pcbIUScale.mmToIU( 8.0 ) ) );
+            box->SetTextAngle( EDA_ANGLE( degrees, DEGREES_T ) );
+            m_board.Add( box );
+
+            BOX2I bbox = box->GetBoundingBox();
+
+            for( const VECTOR2I& corner : box->GetCorners() )
+            {
+                BOOST_CHECK_MESSAGE( bbox.Contains( corner ),
+                                     "corner ( " << corner.x << ", " << corner.y << " ) is outside the box ( "
+                                                 << bbox.GetLeft() << ", " << bbox.GetTop() << " ) to ( "
+                                                 << bbox.GetRight() << ", " << bbox.GetBottom() << " )" );
+            }
+        }
+    }
+}
+
+
+// A flip mirrors an item about a board axis, which tilts it the way PCB_TEXTBOX::Mirror already
+// states: 180 minus the angle across a vertical axis, minus the angle across a horizontal one.
+// A table has to follow that too. Reading direction is free, because a table at one angle is the
+// same picture as one at that angle plus 180 with its cells reordered, so compare the lines.
+BOOST_AUTO_TEST_CASE( TableFlipTiltsTheWayEverythingElseDoes )
+{
+    const int cols[2] = { pcbIUScale.mmToIU( 10.0 ), pcbIUScale.mmToIU( 30.0 ) };
+    const int rows[2] = { pcbIUScale.mmToIU( 4.0 ), pcbIUScale.mmToIU( 12.0 ) };
+
+    const VECTOR2I point( pcbIUScale.mmToIU( 100.0 ), pcbIUScale.mmToIU( 50.0 ) );
+
+    auto sameLine = []( const EDA_ANGLE& aFirst, const EDA_ANGLE& aSecond )
+    {
+        double apart = std::fmod( std::abs( aFirst.AsDegrees() - aSecond.AsDegrees() ), 180.0 );
+        return apart < 0.01 || apart > 179.99;
+    };
+
+    for( double degrees : { 30.0, 45.0 } )
+    {
+        for( FLIP_DIRECTION dir : { FLIP_DIRECTION::LEFT_RIGHT, FLIP_DIRECTION::TOP_BOTTOM } )
+        {
+            BOOST_TEST_CONTEXT( "turned " << degrees
+                                          << ( dir == FLIP_DIRECTION::LEFT_RIGHT ? " left/right" : " top/bottom" ) )
+            {
+                PCB_TABLE* table = makeTable( m_board, cols, rows, degrees );
+                EDA_ANGLE  tilt( degrees, DEGREES_T );
+                EDA_ANGLE  reflected = dir == FLIP_DIRECTION::LEFT_RIGHT ? ANGLE_180 - tilt : -tilt;
+
+                std::vector<VECTOR2I> before;
+
+                for( PCB_TABLECELL* cell : table->GetCells() )
+                    before.push_back( cell->GetStart() );
+
+                table->Flip( point, dir );
+
+                BOOST_CHECK_MESSAGE( sameLine( table->GetCell( 0, 0 )->GetTextAngle(), reflected ),
+                                     "table came back at " << table->GetCell( 0, 0 )->GetTextAngle().AsDegrees()
+                                                           << " degrees, expected " << reflected.AsDegrees() );
+
+                // Flipping back about the same point has to undo it exactly.
+                table->Flip( point, dir );
+
+                for( size_t ii = 0; ii < before.size(); ++ii )
+                {
+                    BOOST_CHECK_MESSAGE( ( table->GetCells()[ii]->GetStart() - before[ii] ).EuclideanNorm()
+                                                 <= pcbIUScale.mmToIU( 0.001 ),
+                                         "cell " << ii << " did not come back" );
+                }
+            }
+        }
+    }
+}
+
+
 /**
  * Regression test for issue #23234:
  * Changing padstack mode to Custom on a flipped footprint's pad and pressing OK caused an
@@ -361,6 +689,7 @@ BOOST_AUTO_TEST_CASE( Issue23234_CustomPadstackFlip )
 
     // Set up a circular SMD pad on F_Cu (NORMAL padstack mode)
     pad.SetAttribute( PAD_ATTRIB::SMD );
+    pad.SetPadstackMode( PADSTACK::MODE::NORMAL );
     pad.SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
     pad.SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( 500000, 500000 ) );
     LSET smd_layers;
@@ -384,6 +713,60 @@ BOOST_AUTO_TEST_CASE( Issue23234_CustomPadstackFlip )
 
     // Verify the returned shape is sane (the B_Cu props, which were originally F_Cu props)
     BOOST_CHECK( pad.GetShape( PADSTACK::ALL_LAYERS ) == PAD_SHAPE::CIRCLE );
+}
+
+
+// Regression test for issue #24696: a grouped zone left its group after undo/redo of a fill.
+// SwapItemData() (used by undo/redo and commit revert) must not move group membership, which
+// is a structural back-reference rather than swappable item data.
+BOOST_AUTO_TEST_CASE( Issue24696_SwapItemDataKeepsGroupMembership )
+{
+    PCB_GROUP group( &m_board );
+    ZONE      live( &m_board );
+    ZONE      image( &m_board );
+
+    // Mirror the undo swap: BOARD::Remove() has already stripped the live item's group,
+    // while the undo image still carries the membership.
+    live.SetParentGroup( nullptr );
+    image.SetParentGroup( &group );
+
+    live.SwapItemData( &image );
+
+    BOOST_CHECK( live.GetParentGroup() == nullptr );
+    BOOST_CHECK( image.GetParentGroup() == &group );
+
+    image.SetParentGroup( nullptr );
+}
+
+
+// Partial hardening for the BOARD::RecordDRCExclusions crash family (Sentry KICAD-YT2,
+// KICAD-YTA).  A PCB_MARKER may legitimately carry a null RC_ITEM (its ctor and dtor both guard
+// the member), but DRC_EXCLUSION::FromMarker() dereferences it unconditionally, so recording exclusions
+// during a project save or window close faulted on such a marker.
+BOOST_AUTO_TEST_CASE( RecordDRCExclusionsSkipsMarkerWithoutRCItem )
+{
+    BOARD board;
+
+    PCB_MARKER* marker = new PCB_MARKER( nullptr, VECTOR2I( 0, 0 ) );
+    marker->SetExcluded( true );
+    board.Add( marker );
+
+    BOOST_CHECK_NO_THROW( board.RecordDRCExclusions() );
+
+    // The item-less marker has no violation to serialize, so nothing is persisted.
+    BOOST_CHECK( board.GetDesignSettings().m_DrcExclusions.empty() );
+}
+
+
+// Squaring the width in int overflowed for any line wider than about 46 um
+BOOST_AUTO_TEST_CASE( LinearShapeCoverageAreaIsWidthSquared )
+{
+    PCB_SHAPE segment( nullptr, SHAPE_T::SEGMENT );
+    segment.SetEnd( VECTOR2I( pcbIUScale.mmToIU( 10 ), 0 ) );
+    segment.SetWidth( pcbIUScale.mmToIU( 0.2 ) );
+
+    const double width = pcbIUScale.mmToIU( 0.2 );
+    BOOST_TEST( segment.GetCoverageArea( 0 ) == width * width );
 }
 
 

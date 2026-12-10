@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -32,6 +28,9 @@
  */
 
 #include "test_diptrace_benchmarks_fixture.h"
+#include "wx_log_utils.h"
+
+#include <wx_log_utils.h>
 
 
 namespace
@@ -1776,7 +1775,7 @@ BOOST_AUTO_TEST_CASE( ViewerExamplesOptional )
 
             pcb2Net7PthPads++;
 
-            if( ( NormalizeDeg( pad->GetThermalSpokeAngle().AsDegrees() ) % 180 ) == 90 )
+            if( ( NormalizeDeg( pad->GetThermalSpokeAngle( PADSTACK::ALL_LAYERS ).AsDegrees() ) % 180 ) == 90 )
                 pcb2Net7At90++;
         }
     }
@@ -2000,7 +1999,7 @@ BOOST_AUTO_TEST_CASE( ViewerExamplesOptional )
 
             pcb6PowerNetPthPads++;
 
-            if( ( NormalizeDeg( pad->GetThermalSpokeAngle().AsDegrees() ) % 180 ) == 45 )
+            if( ( NormalizeDeg( pad->GetThermalSpokeAngle( PADSTACK::ALL_LAYERS ).AsDegrees() ) % 180 ) == 45 )
                 pcb6PowerNetPadsAt45++;
         }
     }
@@ -2704,14 +2703,9 @@ BOOST_AUTO_TEST_CASE( ExternalCorpusImportOptional )
         }
 
         std::unique_ptr<BOARD> board;
-        auto*                  capture = new DIPTRACE_WARNING_CAPTURE();
-        wxLog*                 oldLog = wxLog::SetActiveTarget( capture );
 
-        struct LOG_GUARD
-        {
-            wxLog* old;
-            ~LOG_GUARD() { wxLog::SetActiveTarget( old ); }
-        } logGuard{ oldLog };
+        DIPTRACE_WARNING_CAPTURE capture;
+        SCOPED_WXLOG_TARGET      logOverride( &capture );
 
         try
         {
@@ -2731,7 +2725,7 @@ BOOST_AUTO_TEST_CASE( ExternalCorpusImportOptional )
         BOOST_REQUIRE_MESSAGE( board, "Failed to load: " + path.string() );
         loaded++;
 
-        for( const wxString& warning : capture->m_warnings )
+        for( const wxString& warning : capture.m_warnings )
         {
             BOOST_CHECK_MESSAGE( !IsHeuristicParserWarning( warning ),
                                  path.string() + ": unexpected heuristic parser warning: "
@@ -2747,7 +2741,6 @@ BOOST_AUTO_TEST_CASE( ExternalCorpusImportOptional )
                                                                    + std::to_string( outlineDisconnected ) + "/"
                                                                    + std::to_string( outlineEndpoints ) );
         }
-
     }
 
     BOOST_CHECK_MESSAGE( loaded > 0, "External corpus sweep loaded zero boards" );

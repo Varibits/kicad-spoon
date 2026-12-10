@@ -17,11 +17,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef WX_PROGRESS_REPORTERS_H
@@ -31,6 +27,7 @@
 #include <wx/gauge.h>
 #include <wx/appprogress.h>
 
+#include <core/throttle.h>
 #include <widgets/progress_reporter_base.h>
 
 #define PR_NO_ABORT 0
@@ -66,7 +63,8 @@ public:
      *   of a virtual zone fills 0 to 1/n progress bar full size of the nth virtual zone index
      * @param aCanAbort indicates if the Cancel button should be shown
      * @param aReserveSpaceForMessage will ensure that the dialog is laid out for status messages,
-     *        preventing layout issues on Windows when reporting a message after the initial layout
+     *        preventing layout issues on Windows when reporting a message after the initial layout.
+     *        Will also cause the messages to be ellipsized.
      */
     WX_PROGRESS_REPORTER( wxWindow* aParent, const wxString& aTitle, int aNumPhases, int aCanAbort,
                           bool aReserveSpaceForMessage = true );
@@ -80,12 +78,49 @@ public:
         WX_PROGRESS_REPORTER_BASE::SetTitle( aTitle );
     }
 
-private:
+    void SetIndeterminate( bool aIndeterminate ) override { m_indeterminate.store( aIndeterminate ); }
+
+    /**
+     * Show each new phase at once, past the throttle, so a short phase's message is never skipped. Off by
+     * default, as a caller that advances a phase per item would refresh on every one.
+     */
+    void SetRefreshOnPhaseChange( bool aRefresh ) { m_refreshOnPhaseChange = aRefresh; }
+
+    /**
+     * Show @p aMessage and ignore the text of Report() until UnpinMessage(), so a caller can name a step better than
+     * the code it calls. Progress values still flow.
+     */
+    void PinMessage( const wxString& aMessage );
+    void UnpinMessage();
+
+    void Report( const wxString& aMessage ) override;
+
+    ///< Gate expensive dialog work while always allowing the final tick.
+    static bool shouldRefresh( int aProgress, int aMaxProgress, int aPhase, int aNumPhases, int aShownPhase,
+                               bool aRefreshOnPhaseChange, THROTTLE& aThrottle )
+    {
+        bool finalTick = aMaxProgress > 0 && aProgress >= aMaxProgress && aPhase + 1 >= aNumPhases;
+
+        return finalTick || ( aRefreshOnPhaseChange && aPhase != aShownPhase ) || aThrottle.Ready();
+    }
+
+protected:
     bool updateUI() override;
+
+    ///< Event categories served after each refresh.
+    virtual long drainCategories() const { return wxEVT_CATEGORY_TIMER; }
 
 private:
     wxAppProgressIndicator m_appProgressIndicator;
-    int                    m_messageWidth;
+    bool                   m_reservedSize;
+
+    // Rate-limit expensive dialog repaint and event draining.
+    THROTTLE               m_updateThrottle;
+    std::atomic_bool       m_lastUpdateResult;
+    std::atomic_bool       m_indeterminate;
+    std::atomic_int        m_shownPhase;
+    bool                   m_refreshOnPhaseChange = false;
+    bool                   m_messagePinned = false; ///< Guarded by m_mutex
 };
 
 

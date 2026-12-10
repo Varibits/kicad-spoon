@@ -15,14 +15,16 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef PANEL_SETUP_BUSES_H
 #define PANEL_SETUP_BUSES_H
 
 #include <map>
+#include <vector>
+
 #include <dialogs/panel_setup_buses_base.h>
 #include <bus_alias.h>
 
@@ -40,6 +42,8 @@ public:
     bool TransferDataToWindow() override;
 
     void ImportSettingsFrom( const std::map<wxString, std::vector<wxString>>& aAliases );
+
+    void AppendSearchTerms( std::vector<wxString>& aTerms ) const;
 
 protected:
     void OnAddAlias( wxCommandEvent& aEvent ) override;
@@ -67,6 +71,8 @@ protected:
     void updateAliasMembers( int aAliasIndex );
 
 private:
+    void showMembersPage( int aPage );
+
     SCH_EDIT_FRAME* m_frame;
     wxString        m_membersLabelTemplate;
 

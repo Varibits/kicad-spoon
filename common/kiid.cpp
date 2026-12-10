@@ -16,17 +16,14 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <kiid.h>
 
 #include <boost/random/mersenne_twister.hpp>
 #include <boost/uuid/uuid_generators.hpp>
+#include <boost/uuid/name_generator_sha1.hpp>
 #include <boost/uuid/uuid_io.hpp>
 
 #if BOOST_VERSION >= 106700
@@ -36,11 +33,13 @@
 #include <json_common.h>
 
 #include <cctype>
+#include <cstdint>
 #include <mutex>
 #include <utility>
 #include <stdlib.h>
 
 #include <wx/log.h>
+#include <wx/string.h>
 
 // Use thread_local because boost:mt19937 is not thread-safe
 // Static rng and generators are used because the overhead of constant seeding is expensive
@@ -235,6 +234,27 @@ size_t KIID::Hash() const
 }
 
 
+KIID KIID::FromName( const std::string& aName )
+{
+    // Arbitrary but fixed namespace, the same name must map to the same KIID forever
+    static const boost::uuids::uuid nsUuid = stringGenerator( "8b8b58e2-3d21-4a24-9dcf-42e0f14001a2" );
+
+    boost::uuids::name_generator_sha1 nameGenerator( nsUuid );
+
+    KIID id( 0 );
+    id.m_uuid = nameGenerator( aName );
+    return id;
+}
+
+
+KIID KIID::FromBytes( const std::array<uint8_t, 16>& aBytes )
+{
+    KIID id( 0 );
+    std::copy( aBytes.begin(), aBytes.end(), id.m_uuid.begin() );
+    return id;
+}
+
+
 void KIID::Clone( const KIID& aUUID )
 {
     m_uuid = aUUID.m_uuid;
@@ -250,6 +270,14 @@ wxString KIID::AsString() const
 std::string KIID::AsStdString() const
 {
     return boost::uuids::to_string( m_uuid );
+}
+
+
+std::array<uint8_t, 16> KIID::AsBytes() const
+{
+    std::array<uint8_t, 16> result;
+    std::copy( m_uuid.begin(), m_uuid.end(), result.begin() );
+    return result;
 }
 
 
@@ -294,6 +322,36 @@ KIID KIID::Combine( const KIID& aFirst, const KIID& aSecond )
 }
 
 
+KIID KIID::FromDeterministicString( const wxString& aName )
+{
+    // Dual FNV-1a accumulators fold the name into two 64-bit values, which are
+    // then laid out as a v4-shaped UUID string and parsed back into a KIID so
+    // boost's string_generator produces identical bytes on every call. Do not
+    // alter the constants or bit layout: this output is embedded in persisted
+    // diff/merge artifacts and must stay byte-identical.
+    std::uint64_t h1 = 0xcbf29ce484222325ULL;
+    std::uint64_t h2 = 0x84222325cbf29ce4ULL;
+
+    for( wxChar c : aName )
+    {
+        h1 ^= static_cast<std::uint64_t>( c );
+        h1 *= 0x100000001b3ULL;
+        h2 ^= static_cast<std::uint64_t>( c ) * 0x9E3779B97F4A7C15ULL;
+        h2  = ( h2 << 13 ) | ( h2 >> 51 );
+    }
+
+    const wxString uuid = wxString::Format(
+            wxS( "%08x-%04x-%04x-%04x-%012llx" ),
+            static_cast<unsigned>( h1 >> 32 ),
+            static_cast<unsigned>( ( h1 >> 16 ) & 0xffff ),
+            static_cast<unsigned>( h1 & 0xffff ),
+            static_cast<unsigned>( h2 & 0xffff ),
+            static_cast<unsigned long long>( h2 >> 16 ) & 0xffffffffffffULL );
+
+    return KIID( uuid );
+}
+
+
 void KIID::CreateNilUuids( bool aNil )
 {
     g_createNilUuids = aNil;
@@ -319,24 +377,10 @@ KIID_PATH::KIID_PATH( const wxString& aString )
 
 bool KIID_PATH::MakeRelativeTo( const KIID_PATH& aPath )
 {
-    KIID_PATH copy = *this;
-    clear();
+    if( !IsContainedWithin( aPath ) )
+        return false;
 
-    if( aPath.size() > copy.size() )
-        return false; // this path is not contained within aPath
-
-    for( size_t i = 0; i < aPath.size(); ++i )
-    {
-        if( copy.at( i ) != aPath.at( i ) )
-        {
-            *this = copy;
-            return false; // this path is not contained within aPath
-        }
-    }
-
-    for( size_t i = aPath.size(); i < copy.size(); ++i )
-        push_back( copy.at( i ) );
-
+    erase( begin(), begin() + aPath.size() );
     return true;
 }
 

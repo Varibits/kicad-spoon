@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <build_version.h>
@@ -22,6 +22,7 @@
 #include <settings/environment.h>
 #include <core/kicad_algo.h>
 
+#include <algorithm>
 #include <map>
 
 #include <wx/regex.h>
@@ -41,7 +42,9 @@ static const std::vector<wxString> predefinedEnvVars = {
     ENV_VAR::GetVersionedEnvVarName( wxS( "FOOTPRINT_DIR" ) ),
     ENV_VAR::GetVersionedEnvVarName( wxS( "TEMPLATE_DIR" ) ),
     wxS( "KICAD_USER_TEMPLATE_DIR" ),
+    wxS( "KICAD_TEAM_LIBRARIES" ),
     wxS( "KICAD_PTEMPLATES" ),
+    wxS( "KICAD_LTSPICE_LIB" ),
     ENV_VAR::GetVersionedEnvVarName( wxS( "3RD_PARTY" ) ),
 };
 
@@ -83,6 +86,22 @@ wxString ENV_VAR::GetVersionedEnvVarName( const wxString& aBaseName )
 }
 
 
+bool ENV_VAR::IsVersionedEnvVar( const wxString& aName, const wxString& aBaseName )
+{
+    static const wxString prefix = wxS( "KICAD" );
+    const wxString        suffix = wxS( "_" ) + aBaseName;
+
+    if( !aName.StartsWith( prefix ) || !aName.EndsWith( suffix ) )
+        return false;
+
+    wxString version = aName.Mid( prefix.length(), aName.length() - prefix.length() - suffix.length() );
+
+    return !version.IsEmpty()
+           && std::all_of( version.begin(), version.end(),
+                           []( wxUniChar c ) { return wxIsdigit( c ); } );
+}
+
+
 std::optional<wxString> ENV_VAR::GetVersionedEnvVarValue( const ENV_VAR_MAP& aMap,
                                                           const wxString& aBaseName )
 {
@@ -91,11 +110,9 @@ std::optional<wxString> ENV_VAR::GetVersionedEnvVarValue( const ENV_VAR_MAP& aMa
     if( aMap.count( exactMatch ) )
         return aMap.at( exactMatch ).GetValue();
 
-    wxString partialMatch = wxString::Format( "KICAD*_%s", aBaseName );
-
     for( const auto& [k, v] : aMap )
     {
-        if( k.Matches( partialMatch ) )
+        if( ENV_VAR::IsVersionedEnvVar( k, aBaseName ) )
             return v.GetValue();
     }
 
@@ -121,6 +138,14 @@ static void initialiseEnvVarHelp( std::map<wxString, wxString>& aMap )
 
     aMap[wxS( "KICAD_USER_TEMPLATE_DIR" )] =
         _( "Optional. Can be defined if you want to create your own project templates folder." );
+
+    aMap[wxS( "KICAD_LTSPICE_LIB" )] =
+        _( "Optional. The LTspice library folder, which holds the sub and sym folders, used when importing "
+           "LTspice schematics." );
+
+    aMap[wxS( "KICAD_TEAM_LIBRARIES" )] =
+            _( "The folder holding the local copies of team libraries, so a project's library tables can name "
+               "them the same way on every computer." );
 
     aMap[ENV_VAR::GetVersionedEnvVarName( wxS( "3RD_PARTY" ) )] =
         _( "A directory containing 3rd party plugins, libraries and other downloadable content." );

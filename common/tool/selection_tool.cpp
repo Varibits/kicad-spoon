@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <bitmaps.h>
@@ -37,7 +33,7 @@ SELECTION_TOOL::SELECTION_TOOL( const std::string& aName ) :
     m_additive( false ),
     m_subtractive( false ),
     m_exclusive_or( false ),
-    m_multiple( false ),
+    m_inSelectMultiple( false ),
     m_skip_heuristics( false ),
     m_highlight_modifier( false ),
     m_drag_additive( false ),
@@ -151,7 +147,11 @@ void SELECTION_TOOL::AddItemsToSel( EDA_ITEMS* aList, bool aQuietMode )
     if( aList )
     {
         for( EDA_ITEM* item : *aList )
-            select( item );
+        {
+            // select() dereferences before the item reaches the selection, so nulls die here
+            if( item )
+                select( item );
+        }
 
         // Inform other potentially interested tools
         if( !aQuietMode )
@@ -241,6 +241,9 @@ void SELECTION_TOOL::onDisambiguationExpire( wxTimerEvent& aEvent )
         return;
 
     m_toolMgr->ProcessEvent( EVENTS::DisambiguatePoint );
+
+    // Timer events bypass EDA_DRAW_PANEL_GAL::OnEvent, which is what normally repaints the selection
+    getEditFrame<EDA_DRAW_FRAME>()->GetCanvas()->Refresh();
 }
 
 
@@ -265,6 +268,20 @@ bool SELECTION_TOOL::doSelectionMenu( COLLECTOR* aCollector )
 
     highlightGroup.SetLayer( LAYER_SELECT_OVERLAY );
     getView()->Add( &highlightGroup );
+
+    auto clearHighlight =
+            [&]()
+            {
+                if( selectAll )
+                {
+                    for( int i = 0; i < aCollector->GetCount(); ++i )
+                        unhighlight( ( *aCollector )[i], BRIGHTENED, &highlightGroup );
+                }
+                else if( current )
+                {
+                    unhighlight( current, BRIGHTENED, &highlightGroup );
+                }
+            };
 
     do
     {
@@ -350,19 +367,13 @@ bool SELECTION_TOOL::doSelectionMenu( COLLECTOR* aCollector )
 
         SetContextMenu( &menu, CMENU_NOW );
 
-        while( TOOL_EVENT* evt = Wait() )
+        TOOL_EVENT* evt = nullptr;
+
+        while( ( evt = Wait() ) )
         {
             if( evt->Action() == TA_CHOICE_MENU_UPDATE )
             {
-                if( selectAll )
-                {
-                    for( int i = 0; i < aCollector->GetCount(); ++i )
-                        unhighlight( ( *aCollector )[i], BRIGHTENED, &highlightGroup );
-                }
-                else if( current )
-                {
-                    unhighlight( current, BRIGHTENED, &highlightGroup );
-                }
+                clearHighlight();
 
                 int id = *evt->GetCommandId();
 
@@ -392,15 +403,7 @@ bool SELECTION_TOOL::doSelectionMenu( COLLECTOR* aCollector )
             }
             else if( evt->Action() == TA_CHOICE_MENU_CHOICE )
             {
-                if( selectAll )
-                {
-                    for( int i = 0; i < aCollector->GetCount(); ++i )
-                        unhighlight( ( *aCollector )[i], BRIGHTENED, &highlightGroup );
-                }
-                else if( current )
-                {
-                    unhighlight( current, BRIGHTENED, &highlightGroup );
-                }
+                clearHighlight();
 
                 std::optional<int> id = evt->GetCommandId();
 
@@ -437,6 +440,15 @@ bool SELECTION_TOOL::doSelectionMenu( COLLECTOR* aCollector )
 
             getView()->UpdateItems();
             getEditFrame<EDA_DRAW_FRAME>()->GetCanvas()->Refresh();
+        }
+
+        // A shutdown is not a choice, even with an item highlighted
+        if( !evt )
+        {
+            clearHighlight();
+            selectAll = false;
+            current = nullptr;
+            showMoreChoices = false;
         }
     }
     while( showMoreChoices );

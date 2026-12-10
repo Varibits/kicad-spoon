@@ -15,8 +15,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <wx/dc.h>
@@ -40,8 +40,8 @@
 class wxAnyToSTD_OPTIONAL_INT_VARIANTRegistrationImpl : public wxAnyToVariantRegistration
 {
 public:
-    wxAnyToSTD_OPTIONAL_INT_VARIANTRegistrationImpl( wxVariantDataFactory factory )
-        : wxAnyToVariantRegistration( factory )
+    wxAnyToSTD_OPTIONAL_INT_VARIANTRegistrationImpl( wxVariantDataFactory factory ) :
+            wxAnyToVariantRegistration( factory )
     {
     }
 
@@ -60,6 +60,7 @@ public:
     {
         return wxAnyToSTD_OPTIONAL_INT_VARIANTRegistrationImpl::GetInstance();
     }
+
 private:
     static bool AreSameClasses(const wxAnyValueType& a, const wxAnyValueType& b)
     {
@@ -70,20 +71,19 @@ private:
 };
 
 
-wxAnyValueTypeScopedPtr wxAnyToSTD_OPTIONAL_INT_VARIANTRegistrationImpl::s_instance(
-        new wxAnyValueTypeImpl<std::optional<int>>() );
+wxAnyValueTypeScopedPtr
+wxAnyToSTD_OPTIONAL_INT_VARIANTRegistrationImpl::s_instance( new wxAnyValueTypeImpl<std::optional<int>>() );
 
 
 static wxAnyToSTD_OPTIONAL_INT_VARIANTRegistrationImpl
-        s_wxAnyToSTD_OPTIONAL_INT_VARIANTRegistration(
-                &STD_OPTIONAL_INT_VARIANT_DATA::VariantDataFactory );
+        s_wxAnyToSTD_OPTIONAL_INT_VARIANTRegistration( &STD_OPTIONAL_INT_VARIANT_DATA::VariantDataFactory );
 
 
 class wxAnyToSTD_OPTIONAL_DOUBLE_VARIANTRegistrationImpl : public wxAnyToVariantRegistration
 {
 public:
-    wxAnyToSTD_OPTIONAL_DOUBLE_VARIANTRegistrationImpl( wxVariantDataFactory factory )
-        : wxAnyToVariantRegistration( factory )
+    wxAnyToSTD_OPTIONAL_DOUBLE_VARIANTRegistrationImpl( wxVariantDataFactory factory ) :
+            wxAnyToVariantRegistration( factory )
     {
     }
 
@@ -102,6 +102,7 @@ public:
     {
         return wxAnyToSTD_OPTIONAL_DOUBLE_VARIANTRegistrationImpl::GetInstance();
     }
+
 private:
     static bool AreSameClasses(const wxAnyValueType& a, const wxAnyValueType& b)
     {
@@ -112,20 +113,19 @@ private:
 };
 
 
-wxAnyValueTypeScopedPtr wxAnyToSTD_OPTIONAL_DOUBLE_VARIANTRegistrationImpl::s_instance(
-        new wxAnyValueTypeImpl<std::optional<double>>() );
+wxAnyValueTypeScopedPtr
+wxAnyToSTD_OPTIONAL_DOUBLE_VARIANTRegistrationImpl::s_instance( new wxAnyValueTypeImpl<std::optional<double>>() );
 
 
 static wxAnyToSTD_OPTIONAL_DOUBLE_VARIANTRegistrationImpl
-        s_wxAnyToSTD_OPTIONAL_DOUBLE_VARIANTRegistration(
-                &STD_OPTIONAL_DOUBLE_VARIANT_DATA::VariantDataFactory );
+        s_wxAnyToSTD_OPTIONAL_DOUBLE_VARIANTRegistration( &STD_OPTIONAL_DOUBLE_VARIANT_DATA::VariantDataFactory );
 
 
 class wxAnyToEDA_ANGLE_VARIANTRegistrationImpl : public wxAnyToVariantRegistration
 {
 public:
-    wxAnyToEDA_ANGLE_VARIANTRegistrationImpl( wxVariantDataFactory factory )
-        : wxAnyToVariantRegistration( factory )
+    wxAnyToEDA_ANGLE_VARIANTRegistrationImpl( wxVariantDataFactory factory ) :
+            wxAnyToVariantRegistration( factory )
     {
     }
 
@@ -144,6 +144,7 @@ public:
     {
         return wxAnyToEDA_ANGLE_VARIANTRegistrationImpl::GetInstance();
     }
+
 private:
     static bool AreSameClasses(const wxAnyValueType& a, const wxAnyValueType& b)
     {
@@ -154,8 +155,7 @@ private:
 };
 
 
-wxAnyValueTypeScopedPtr
-        wxAnyToEDA_ANGLE_VARIANTRegistrationImpl::s_instance( new wxAnyValueTypeImpl<EDA_ANGLE>() );
+wxAnyValueTypeScopedPtr wxAnyToEDA_ANGLE_VARIANTRegistrationImpl::s_instance( new wxAnyValueTypeImpl<EDA_ANGLE>() );
 
 
 static wxAnyToEDA_ANGLE_VARIANTRegistrationImpl
@@ -165,8 +165,8 @@ static wxAnyToEDA_ANGLE_VARIANTRegistrationImpl
 class wxAnyToCOLOR4D_VARIANTRegistrationImpl : public wxAnyToVariantRegistration
 {
 public:
-    wxAnyToCOLOR4D_VARIANTRegistrationImpl( wxVariantDataFactory factory )
-            : wxAnyToVariantRegistration( factory )
+    wxAnyToCOLOR4D_VARIANTRegistrationImpl( wxVariantDataFactory factory ) :
+            wxAnyToVariantRegistration( factory )
     {
     }
 
@@ -185,6 +185,7 @@ public:
     {
         return wxAnyToCOLOR4D_VARIANTRegistrationImpl::GetInstance();
     }
+
 private:
     static bool AreSameClasses(const wxAnyValueType& a, const wxAnyValueType& b)
     {
@@ -195,8 +196,7 @@ private:
 };
 
 
-wxAnyValueTypeScopedPtr wxAnyToCOLOR4D_VARIANTRegistrationImpl::s_instance(
-        new wxAnyValueTypeImpl<KIGFX::COLOR4D>() );
+wxAnyValueTypeScopedPtr wxAnyToCOLOR4D_VARIANTRegistrationImpl::s_instance( new wxAnyValueTypeImpl<KIGFX::COLOR4D>() );
 
 
 static wxAnyToCOLOR4D_VARIANTRegistrationImpl
@@ -307,9 +307,11 @@ wxPGProperty* PGPropertyFactory( const PROPERTY_BASE* aProperty, EDA_DRAW_FRAME*
 
     if( ret )
     {
+        const wxString& help = aProperty->HelpString();
+
         ret->SetLabel( wxGetTranslation( aProperty->Name() ) );
         ret->SetName( aProperty->Name() );
-        ret->SetHelpString( wxGetTranslation( aProperty->Name() ) );
+        ret->SetHelpString( wxGetTranslation( help.IsEmpty() ? aProperty->Name() : help ) );
         ret->SetClientData( const_cast<PROPERTY_BASE*>( aProperty ) );
     }
 
@@ -363,14 +365,18 @@ wxString PGPROPERTY_DISTANCE::DistanceToString( wxVariant& aVariant, int aFlags 
     {
         auto* variantData = static_cast<STD_OPTIONAL_INT_VARIANT_DATA*>( aVariant.GetData() );
 
-        if( !variantData->Value().has_value() )
+        if( !variantData->OptValue().has_value() )
             return wxEmptyString;
 
-        distanceIU = variantData->Value().value();
+        distanceIU = variantData->OptValue().value();
     }
     else if( aVariant.GetType() == wxPG_VARIANT_TYPE_LONG )
     {
         distanceIU = aVariant.GetLong();
+    }
+    else if( aVariant.GetType() == wxPG_VARIANT_TYPE_LONGLONG )
+    {
+        distanceIU = static_cast<long>( aVariant.GetLongLong().GetValue() );
     }
     else if( aVariant.GetType() == wxPG_VARIANT_TYPE_ULONGLONG )
     {
@@ -426,8 +432,7 @@ wxString PGPROPERTY_AREA::ValueToString( wxVariant& aVariant, int aArgFlags ) co
     }
     else
     {
-        wxFAIL_MSG( wxString::Format( wxS( "Unexpected variant type in PGPROPERTY_AREA: %s" ),
-                                      aVariant.GetType() ) );
+        wxFAIL_MSG( wxString::Format( wxS( "Unexpected variant type in PGPROPERTY_AREA: %s" ), aVariant.GetType() ) );
         return wxEmptyString;
     }
 
@@ -454,10 +459,10 @@ bool PGPROPERTY_SIZE::ValidateValue( wxVariant& aValue, wxPGValidationInfo& aVal
     {
         auto* data = static_cast<STD_OPTIONAL_INT_VARIANT_DATA*>( aValue.GetData() );
 
-        if( !data->Value().has_value() )
+        if( !data->OptValue().has_value() )
             return wxEmptyString;
 
-        wxVariant value( data->Value().value() );
+        wxVariant value( data->OptValue().value() );
         return wxUIntProperty::ValidateValue( value, aValidationInfo );
     }
 
@@ -522,10 +527,10 @@ wxString PGPROPERTY_RATIO::ValueToString( wxVariant& aVariant, int aArgFlags ) c
     {
         auto* variantData = static_cast<STD_OPTIONAL_DOUBLE_VARIANT_DATA*>( aVariant.GetData() );
 
-        if( !variantData->Value().has_value() )
+        if( !variantData->OptValue().has_value() )
             return wxEmptyString;
 
-        value = variantData->Value().value();
+        value = variantData->OptValue().value();
     }
     else if( aVariant.GetType() == wxPG_VARIANT_TYPE_DOUBLE )
     {
@@ -547,10 +552,10 @@ bool PGPROPERTY_RATIO::ValidateValue( wxVariant& aValue, wxPGValidationInfo& aVa
     {
         auto* data = static_cast<STD_OPTIONAL_DOUBLE_VARIANT_DATA*>( aValue.GetData() );
 
-        if( !data->Value().has_value() )
+        if( !data->OptValue().has_value() )
             return wxEmptyString;
 
-        wxVariant value( data->Value().value() );
+        wxVariant value( data->OptValue().value() );
         return wxFloatProperty::ValidateValue( value, aValidationInfo );
     }
 
@@ -601,8 +606,8 @@ wxString PGPROPERTY_ANGLE::ValueToString( wxVariant& aVariant, int aArgFlags ) c
     {
         auto* variantData = static_cast<STD_OPTIONAL_DOUBLE_VARIANT_DATA*>( aVariant.GetData() );
 
-        if( variantData->Value().has_value() )
-            return wxString::Format( wxS( "%g\u00B0" ), variantData->Value().value() / m_scale );
+        if( variantData->OptValue().has_value() )
+            return wxString::Format( wxS( "%g\u00B0" ), variantData->OptValue().value() / m_scale );
         else
             return wxEmptyString;
     }
@@ -644,8 +649,7 @@ wxSize PGPROPERTY_COLORENUM::OnMeasureImage( int aItem ) const
 }
 
 
-void PGPROPERTY_COLORENUM::OnCustomPaint( wxDC& aDC, const wxRect& aRect,
-                                          wxPGPaintData& aPaintData )
+void PGPROPERTY_COLORENUM::OnCustomPaint( wxDC& aDC, const wxRect& aRect, wxPGPaintData& aPaintData )
 {
     int index = aPaintData.m_choiceItem;
 
@@ -784,10 +788,10 @@ wxString PGPROPERTY_TIME::ValueToString( wxVariant& aVariant, int aArgFlags ) co
     {
         auto* variantData = static_cast<STD_OPTIONAL_INT_VARIANT_DATA*>( aVariant.GetData() );
 
-        if( !variantData->Value().has_value() )
+        if( !variantData->OptValue().has_value() )
             return wxEmptyString;
 
-        value = variantData->Value().value();
+        value = variantData->OptValue().value();
     }
     else if( aVariant.GetType() == wxPG_VARIANT_TYPE_LONG )
     {

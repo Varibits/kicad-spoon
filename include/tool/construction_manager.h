@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #pragma once
 
@@ -30,6 +26,7 @@
 #include <vector>
 
 #include <preview_items/construction_geom.h>
+#include <snap/snap_resolver.h>
 
 template <typename T>
 class ACTIVATION_HELPER;
@@ -186,6 +183,11 @@ public:
         };
 
         std::vector<DRAWABLE_ENTRY> Constructions;
+
+        /// Snap identity of #Item, captured while it is alive.  A cached batch can outlive
+        /// #Item, so only an owner that purges its batches when items are removed may
+        /// dereference #Item; for any other owner it is only an identity key.
+        SNAP_TARGET_ID Target{};
     };
 
     // A single batch of construction items. Once batch contains all the items (and associated
@@ -224,6 +226,11 @@ public:
      * Get the list of additional geometry items that should be considered.
      */
     void GetConstructionItems( std::vector<CONSTRUCTION_ITEM_BATCH>& aToExtend ) const;
+
+    /**
+     * Get the construction proposal awaiting activation.
+     */
+    void GetPendingConstructionItems( std::vector<CONSTRUCTION_ITEM_BATCH>& aToExtend ) const;
 
     bool HasActiveConstruction() const;
 
@@ -309,6 +316,7 @@ public:
 
     void SetSnapGuideColors( const KIGFX::COLOR4D& aBase, const KIGFX::COLOR4D& aHighlight );
     void UpdateSnapGuides();
+    void SetDimensionBrackets( std::vector<SEG> aBrackets );
 
     void Clear();
 

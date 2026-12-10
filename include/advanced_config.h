@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
@@ -42,7 +38,7 @@ class PARAM_CFG;
  * * The parameter they are setting is of general interest and should be in the
  *   main application config, with UI provided.
  *
- * Options in this class are, in general, preferable to #defines, as they
+ * Options in this class are, in general, preferable to \#defines, as they
  * allow more flexible configuration by developers, and don't hide code from
  * the compiler on other configurations, which can result in broken builds.
  *
@@ -149,12 +145,22 @@ public:
     bool m_EnableCreepageSlot;
 
     /**
+     * Use the realtime (V2) creepage engine. Gates the live drag overlay and selects the V2
+     * engine in batch DRC. V2 is designed to produce results identical to the legacy solver.
+     *
+     * Setting name: "RealtimeCreepage"
+     * Valid values: 0 or 1
+     * Default value: false
+     */
+    bool m_RealtimeCreepage;
+
+    /**
      * Epsilon for DRC tests.
      *
-     * @note Fo zone tests this is essentially additive with #m_ExtraClearance.  Units are mm.
+     * @note For zone tests this is essentially additive with #m_ExtraClearance.  Units are mm.
      *
      * Setting name: "DRCEpsilon"
-     * Valid values: 0 to 1
+     * Valid values: 1e-6 to 0.01
      * Default value: 0.0005
      */
     double m_DRCEpsilon;
@@ -176,7 +182,7 @@ public:
      * Units are mm.
      *
      * Setting name: "DRCSliverMinimumLength"
-     * Valid values: 1e-9 to 10
+     * Valid values: 1e-6 to 10
      * Default value: 0.0008
      */
     double m_SliverMinimumLength;
@@ -289,7 +295,7 @@ public:
     /**
      * Enable drawing the triangulation outlines with a visible color.
      *
-     * @note This only affects the OpenGL GAL.
+     * @note This only affects screen rendering, not Cairo printing or plotting.
      *
      * Setting name: "StrokeTriangulation"
      * Valid values: 0 or 1
@@ -386,11 +392,12 @@ public:
     double m_PDFStrokeFontKerningFactor;
 
     /**
-     * Use legacy wxWidgets-based printing.
+     * Print by plotting to PDF and handing the PDF to the platform print system.
+     * Set to 0 to use the legacy wxWidgets printing.
      *
      * Setting name: "UsePdfPrint"
      * Valid values: 0 or 1
-     * Default value: 0
+     * Default value: 1
      */
     bool m_UsePdfPrint;
 
@@ -541,6 +548,17 @@ public:
     bool m_IncrementalConnectivity;
 
     /**
+     * Use the schematic connectivity engine instead of CONNECTION_GRAPH.
+     *
+     * See @ref schematic_connectivity.
+     *
+     * Setting name: "ConnectivityEngine"
+     * Valid values: 0 or 1
+     * Default value: 1
+     */
+    bool m_ConnectivityEngine;
+
+    /**
      * The number of milliseconds to wait in a click before showing a disambiguation menu.
      *
      * Setting name: "DisambiguationTime"
@@ -676,6 +694,27 @@ public:
      * Default value: 1
      */
     bool m_EnableCacheFriendlyFracture;
+
+    /**
+     * Index fracture edges by y stripe instead of rescanning every earlier edge for each hole.
+     * Disable to fall back on the linear scan when bisecting a suspected fracture fault.
+     *
+     * Setting name: "EnableFractureEdgeIndex"
+     * Valid values: 0 or 1
+     * Default value: 1
+     */
+    bool m_EnableFractureEdgeIndex;
+
+    /**
+     * Refine each triangulation toward the constrained Delaunay triangulation with a
+     * boundary-preserving edge-flip post-pass, trading a little triangulation time for far fewer
+     * sliver triangles.
+     *
+     * Setting name: "TriangulateDelaunayRefine"
+     * Valid values: 0 or 1
+     * Default value: 1
+     */
+    bool m_TriangulateDelaunayRefine;
 
     /**
      * Log IPC API requests and responses
@@ -1004,10 +1043,10 @@ public:
 
     /**
      * Router test case directory.
-     * 
+     *
      * Directory where the router stores the test cases (the '0' key dump)
      * Used to make creating test cases easier (a simple dialog instead of manually copying files)
-     * 
+     *
      * Setting name: "RouterTestCaseDirectory"
      * Valid values: directory name
      * Default value: ""
@@ -1060,6 +1099,47 @@ public:
      * Default value: 5e4
      */
     double m_DiffSkewTargetDiffSegmentSize;
+
+    /**
+     * Default CanAutoplace value for fields imported from EAGLE files.
+     *
+     * Before this became configurable, all fields imported from EAGLE files had CanAutoplace
+     * set to true. This can be undesireable, e.g., if all fields were carefully arranged in
+     * the EAGLE library and are not intended to be arranged automatically.
+     *
+     * Setting name: "EagleImportFieldsCanAutoplace"
+     * Valid values: true or false
+     * Default value: true
+     */
+    bool m_EagleImportFieldsCanAutoplace;
+
+    /**
+     * Create OpenGL contexts that report GPU resets so the canvases can rebuild themselves
+     * instead of freezing.
+     *
+     * Setting name: "EnableGLResetRecovery"
+     * Valid values: true or false
+     * Default value: true
+     */
+    bool m_EnableGLResetRecovery;
+
+    /**
+     * Enable Vulkan validation layers for debugging.
+     *
+     * Setting name: "EnableVulkanValidation"
+     * Valid values: true or false
+     * Default value: false
+     */
+    bool m_EnableVulkanValidation;
+
+    /**
+     * Thread priority for the RHI render thread.
+     *
+     * Setting name: "RenderThreadPriority"
+     * Valid values: "low", "normal", "high"
+     * Default value: "normal"
+     */
+    wxString m_RenderThreadPriority;
 
     wxString m_traceMasks; ///< Trace masks for wxLogTrace, loaded from the config file.
     ///@}

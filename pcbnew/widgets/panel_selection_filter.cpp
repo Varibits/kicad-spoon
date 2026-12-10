@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <pcb_base_edit_frame.h>
@@ -45,6 +45,7 @@ PANEL_SELECTION_FILTER::PANEL_SELECTION_FILTER( wxWindow* aParent ) :
     m_cbKeepouts->SetFont( font );
     m_cbDimensions->SetFont( font );
     m_cbPoints->SetFont( font );
+    m_cbGridItems->SetFont( font );
     m_cbOtherItems->SetFont( font );
     m_cbAllItems->SetFont( font );
 
@@ -67,6 +68,7 @@ PANEL_SELECTION_FILTER::PANEL_SELECTION_FILTER( wxWindow* aParent ) :
     m_cbKeepouts->Bind( wxEVT_RIGHT_DOWN, &PANEL_SELECTION_FILTER::onRightClick, this );
     m_cbDimensions->Bind( wxEVT_RIGHT_DOWN, &PANEL_SELECTION_FILTER::onRightClick, this );
     m_cbPoints->Bind( wxEVT_RIGHT_DOWN, &PANEL_SELECTION_FILTER::onRightClick, this );
+    m_cbGridItems->Bind( wxEVT_RIGHT_DOWN, &PANEL_SELECTION_FILTER::onRightClick, this );
     m_cbOtherItems->Bind( wxEVT_RIGHT_DOWN, &PANEL_SELECTION_FILTER::onRightClick, this );
 
     m_frame->Bind( EDA_LANG_CHANGED, &PANEL_SELECTION_FILTER::OnLanguageChanged, this );
@@ -74,7 +76,6 @@ PANEL_SELECTION_FILTER::PANEL_SELECTION_FILTER( wxWindow* aParent ) :
     SetMinSize( GetBestSize() );
 
     m_flashSteps = 10;
-    m_defaultBg = GetBackgroundColour();
     m_flashTimer.SetOwner( this );
     Bind( wxEVT_TIMER, &PANEL_SELECTION_FILTER::onFlashTimer, this );
     aParent->Bind( EVT_PCB_SELECTION_FILTER_FLASH, &PANEL_SELECTION_FILTER::OnFlashEvent, this );
@@ -85,10 +86,14 @@ PANEL_SELECTION_FILTER::~PANEL_SELECTION_FILTER()
 {
     // Stop any active flashing
     m_flashTimer.Stop();
+
+#ifndef __WXMSW__
     if( !m_flashCounters.empty() )
     {
         Unbind( wxEVT_PAINT, &PANEL_SELECTION_FILTER::onPanelPaint, this );
     }
+#endif
+
     m_flashCounters.clear();
 
     m_frame->Unbind( EDA_LANG_CHANGED, &PANEL_SELECTION_FILTER::OnLanguageChanged, this );
@@ -111,6 +116,7 @@ void PANEL_SELECTION_FILTER::SetCheckboxesFromFilter( PCB_SELECTION_FILTER_OPTIO
     m_cbKeepouts->SetValue( aOptions.keepouts );
     m_cbDimensions->SetValue( aOptions.dimensions );
     m_cbPoints->SetValue( aOptions.points );
+    m_cbGridItems->SetValue( aOptions.gridItems );
     m_cbOtherItems->SetValue( aOptions.otherItems );
 
     m_cbAllItems->SetValue( aOptions.All() );
@@ -135,6 +141,7 @@ void PANEL_SELECTION_FILTER::OnFilterChanged( wxCommandEvent& aEvent )
         m_cbKeepouts->SetValue( newState );
         m_cbDimensions->SetValue( newState );
         m_cbPoints->SetValue( newState );
+        m_cbGridItems->SetValue( newState );
         m_cbOtherItems->SetValue( newState );
     }
 
@@ -159,6 +166,7 @@ bool PANEL_SELECTION_FILTER::setFilterFromCheckboxes( PCB_SELECTION_FILTER_OPTIO
     aOptions.keepouts    = m_cbKeepouts->GetValue();
     aOptions.dimensions  = m_cbDimensions->GetValue();
     aOptions.points      = m_cbPoints->GetValue();
+    aOptions.gridItems = m_cbGridItems->GetValue();
     aOptions.otherItems  = m_cbOtherItems->GetValue();
 
     return aOptions.All();
@@ -203,6 +211,7 @@ void PANEL_SELECTION_FILTER::onPopupSelection( wxCommandEvent& aEvent )
     m_cbKeepouts->SetValue( false );
     m_cbDimensions->SetValue( false );
     m_cbPoints->SetValue( false );
+    m_cbGridItems->SetValue( false );
     m_cbOtherItems->SetValue( false );
 
     m_onlyCheckbox->SetValue( true );
@@ -228,6 +237,7 @@ void PANEL_SELECTION_FILTER::OnLanguageChanged( wxCommandEvent& aEvent )
     m_cbKeepouts->SetLabel( _( "Rule Areas" ) );
     m_cbDimensions->SetLabel( _( "Dimensions" ) );
     m_cbPoints->SetLabel( _( "Points" ) );
+    m_cbGridItems->SetLabel( _( "Grid Items" ) );
     m_cbOtherItems->SetLabel( _( "Other items" ) );
 
     m_cbAllItems->GetParent()->Layout();
@@ -241,23 +251,33 @@ void PANEL_SELECTION_FILTER::flashCheckbox( wxCheckBox* aBox )
     if( !aBox )
         return;
 
-    // If already flashing, just reset the counter
-    if( m_flashCounters.find( aBox ) != m_flashCounters.end() )
-    {
-        m_flashCounters[aBox] = m_flashSteps;
-        return;
-    }
-
+#ifdef __WXMSW__
+    // Native MSW checkboxes paint over the panel, so tint the box itself
     m_flashCounters[aBox] = m_flashSteps;
-    m_defaultBg = aBox->GetBackgroundColour();
-
+    aBox->SetBackgroundColour( flashColour( m_flashSteps ) );
+    aBox->Refresh();
+#else
     // Bind paint event to this panel if not already bound
-    if( m_flashCounters.size() == 1 )
+    if( m_flashCounters.empty() )
     {
         Bind( wxEVT_PAINT, &PANEL_SELECTION_FILTER::onPanelPaint, this );
     }
 
+    m_flashCounters[aBox] = m_flashSteps;
     Refresh();
+#endif
+}
+
+
+wxColour PANEL_SELECTION_FILTER::flashColour( int aStep ) const
+{
+    // Blend from the panel, never from a box that may still carry a flash colour
+    wxColour highlight = wxSystemSettings::GetColour( wxSYS_COLOUR_HIGHLIGHT );
+    wxColour bg = GetBackgroundColour();
+
+    return wxColour( ( highlight.Red() * aStep + bg.Red() * ( m_flashSteps - aStep ) ) / m_flashSteps,
+                     ( highlight.Green() * aStep + bg.Green() * ( m_flashSteps - aStep ) ) / m_flashSteps,
+                     ( highlight.Blue() * aStep + bg.Blue() * ( m_flashSteps - aStep ) ) / m_flashSteps );
 }
 
 
@@ -266,6 +286,12 @@ void PANEL_SELECTION_FILTER::onFlashTimer( wxTimerEvent& aEvent )
     for( auto it = m_flashCounters.begin(); it != m_flashCounters.end(); )
     {
         int step = --( it->second );
+
+#ifdef __WXMSW__
+        // wxNullColour drops the override so the box inherits the panel colour again
+        it->first->SetBackgroundColour( step > 0 ? flashColour( step ) : wxNullColour );
+        it->first->Refresh();
+#endif
 
         if( step <= 0 )
             it = m_flashCounters.erase( it );
@@ -276,11 +302,16 @@ void PANEL_SELECTION_FILTER::onFlashTimer( wxTimerEvent& aEvent )
     if( m_flashCounters.empty() )
     {
         m_flashTimer.Stop();
+
+#ifndef __WXMSW__
         // Unbind paint event when no more flashing
         Unbind( wxEVT_PAINT, &PANEL_SELECTION_FILTER::onPanelPaint, this );
+#endif
     }
 
+#ifndef __WXMSW__
     Refresh();
+#endif
 }
 
 
@@ -305,11 +336,7 @@ void PANEL_SELECTION_FILTER::onPanelPaint( wxPaintEvent& aEvent )
             wxRect checkboxRect( checkboxPos, checkboxSize );
 
             // Calculate blended color based on current flash step
-            wxColour highlight = wxSystemSettings::GetColour( wxSYS_COLOUR_HIGHLIGHT );
-            wxColour blend(
-                ( highlight.Red() * step + m_defaultBg.Red() * ( m_flashSteps - step ) ) / m_flashSteps,
-                ( highlight.Green() * step + m_defaultBg.Green() * ( m_flashSteps - step ) ) / m_flashSteps,
-                ( highlight.Blue() * step + m_defaultBg.Blue() * ( m_flashSteps - step ) ) / m_flashSteps );
+            wxColour blend = flashColour( step );
 
             // Draw semi-transparent overlay
             wxColour overlayColor( blend.Red(), blend.Green(), blend.Blue(), 128 );
@@ -358,9 +385,13 @@ void PANEL_SELECTION_FILTER::OnFlashEvent( PCB_SELECTION_FILTER_EVENT& aEvent )
     if( aOptions.points )
         flashCheckbox( m_cbPoints );
 
+    if( aOptions.gridItems )
+        flashCheckbox( m_cbGridItems );
+
     if( aOptions.otherItems )
         flashCheckbox( m_cbOtherItems );
 
-    if( !m_flashCounters.empty() )
+    // Restarting a running timer on every event would stall the fade
+    if( !m_flashCounters.empty() && !m_flashTimer.IsRunning() )
         m_flashTimer.Start( 50 );
 }

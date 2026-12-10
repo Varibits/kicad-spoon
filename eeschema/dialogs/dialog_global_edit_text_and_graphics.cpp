@@ -14,14 +14,11 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <dialog_global_edit_text_and_graphics_base.h>
+#include <connectivity/conn_facade.h>
 #include <string_utils.h>
 #include <sch_symbol.h>
 #include <sch_connection.h>
@@ -187,33 +184,23 @@ void DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::processItem( SCH_COMMIT* aCommit,
         if( m_hAlign->GetStringSelection() != INDETERMINATE_ACTION )
         {
             GR_TEXT_H_ALIGN_T hAlign = EDA_TEXT::MapHorizJustify( m_hAlign->GetSelection() - 1 );
-            SCH_SYMBOL*       parentSymbol = dynamic_cast<SCH_SYMBOL*>( aItem->GetParent() );
+            SCH_FIELD*        field = dynamic_cast<SCH_FIELD*>( aItem );
 
-            if( parentSymbol && parentSymbol->GetTransform().x1 < 0 )
-            {
-                if( hAlign == GR_TEXT_H_ALIGN_LEFT )
-                    hAlign = GR_TEXT_H_ALIGN_RIGHT;
-                else if( hAlign == GR_TEXT_H_ALIGN_RIGHT )
-                    hAlign = GR_TEXT_H_ALIGN_LEFT;
-            }
-
-            eda_text->SetHorizJustify( hAlign );
+            if( field )
+                field->SetEffectiveHorizJustify( hAlign );
+            else
+                eda_text->SetHorizJustify( hAlign );
         }
 
         if( m_vAlign->GetStringSelection() != INDETERMINATE_ACTION )
         {
             GR_TEXT_V_ALIGN_T vAlign = EDA_TEXT::MapVertJustify( m_vAlign->GetSelection() - 1 );
-            SCH_SYMBOL*       parentSymbol = dynamic_cast<SCH_SYMBOL*>( aItem->GetParent() );
+            SCH_FIELD*        field = dynamic_cast<SCH_FIELD*>( aItem );
 
-            if( parentSymbol && parentSymbol->GetTransform().y1 < 0 )
-            {
-                if( vAlign == GR_TEXT_V_ALIGN_TOP )
-                    vAlign = GR_TEXT_V_ALIGN_BOTTOM;
-                else if( vAlign == GR_TEXT_V_ALIGN_BOTTOM )
-                    vAlign = GR_TEXT_V_ALIGN_TOP;
-            }
-
-            eda_text->SetVertJustify( vAlign );
+            if( field )
+                field->SetEffectiveVertJustify( vAlign );
+            else
+                eda_text->SetVertJustify( vAlign );
         }
 
         if( m_italic->Get3StateValue() != wxCHK_UNDETERMINED )
@@ -301,12 +288,9 @@ void DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::visitItem( SCH_COMMIT* aCommit,
 {
     if( m_netFilterOpt->GetValue() && !m_netFilter->GetValue().IsEmpty() )
     {
-        SCH_CONNECTION* connection = aItem->Connection( &aSheetPath );
+        const std::optional<wxString> netName = aItem->GetConnectionName( &aSheetPath );
 
-        if( !connection )
-            return;
-
-        if( !WildCompareString( m_netFilter->GetValue(), connection->Name(), false ) )
+        if( !netName || !WildCompareString( m_netFilter->GetValue(), *netName, false ) )
             return;
     }
 
@@ -336,7 +320,7 @@ void DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::visitItem( SCH_COMMIT* aCommit,
     {
         if( aItem->Type() == SCH_SYMBOL_T )
         {
-            bool isPower = static_cast<SCH_SYMBOL*>( aItem )->GetLibSymbolRef()->IsPower();
+            bool isPower = static_cast<SCH_SYMBOL*>( aItem )->IsPower();
 
             if( isPower != ( m_typeFilter->GetSelection() == 1 ) )
                 return;
@@ -404,14 +388,24 @@ void DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::visitItem( SCH_COMMIT* aCommit,
 
         if( m_sheetBorders->GetValue() )
         {
-            if( !m_lineWidth.IsIndeterminate() )
-                sheet->SetBorderWidth( m_lineWidth.GetIntValue() );
+            if( !m_selectedFilterOpt->GetValue() || sheet->IsSelected() )
+            {
+                if( !m_lineWidth.IsIndeterminate()
+                    || m_setColor->GetValue()
+                    || m_setFillColor->GetValue() )
+                {
+                    aCommit->Modify( sheet, aSheetPath.LastScreen() );
 
-            if( m_setColor->GetValue() )
-                sheet->SetBorderColor( m_colorSwatch->GetSwatchColor() );
+                    if( !m_lineWidth.IsIndeterminate() )
+                        sheet->SetBorderWidth( m_lineWidth.GetIntValue() );
 
-            if( m_setFillColor->GetValue() )
-                sheet->SetBackgroundColor( m_fillColorSwatch->GetSwatchColor() );
+                    if( m_setColor->GetValue() )
+                        sheet->SetBorderColor( m_colorSwatch->GetSwatchColor() );
+
+                    if( m_setFillColor->GetValue() )
+                        sheet->SetBackgroundColor( m_fillColorSwatch->GetSwatchColor() );
+                }
+            }
         }
 
         if( m_sheetPins->GetValue() )
@@ -508,6 +502,9 @@ bool DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::TransferDataFromWindow()
     SCH_SHEET_PATH currentSheet = m_parent->GetCurrentSheet();
     SCH_COMMIT     commit( m_parent );
 
+    // Each staged edit hides published nets on its screen; filter the rest by pre-edit nets
+    std::optional<SCH_CONNECTIVITY::PUBLICATION_HOLD> hold( std::in_place, m_parent->Schematic().Connectivity() );
+
     // Go through sheets
     for( const SCH_SHEET_PATH& sheetPath : m_parent->Schematic().Hierarchy() )
     {
@@ -521,6 +518,8 @@ bool DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::TransferDataFromWindow()
                 visitItem( &commit, sheetPath, item );
         }
     }
+
+    hold.reset();
 
     if( !commit.Empty() )
     {

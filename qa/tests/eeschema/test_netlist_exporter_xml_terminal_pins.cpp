@@ -14,8 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one at
- * http://www.gnu.org/licenses/
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
@@ -76,16 +75,16 @@ BOOST_FIXTURE_TEST_CASE( NetlistExporterXML_NetChainTerminalPinsRoundTrip,
     }
 
     BOOST_REQUIRE_MESSAGE( candidate, "fixture must produce a 4-net potential chain" );
-    BOOST_REQUIRE_MESSAGE( !candidate->GetTerminalRef( 0 ).IsEmpty()
-                                   && !candidate->GetTerminalRef( 1 ).IsEmpty(),
+    BOOST_REQUIRE_MESSAGE( !candidate->GetTerminalRefDes( 0 ).IsEmpty()
+                                   && !candidate->GetTerminalRefDes( 1 ).IsEmpty(),
                            "potential chain must have terminal refs populated" );
 
     SCH_NETCHAIN* committed = graph->CreateNetChainFromPotential( candidate, wxT( "SIG_TEST" ) );
     BOOST_REQUIRE( committed );
 
-    const wxString expectRefA = committed->GetTerminalRef( 0 );
+    const wxString expectRefA = committed->GetTerminalRefDes( 0 );
     const wxString expectPinA = committed->GetTerminalPinNum( 0 );
-    const wxString expectRefB = committed->GetTerminalRef( 1 );
+    const wxString expectRefB = committed->GetTerminalRefDes( 1 );
     const wxString expectPinB = committed->GetTerminalPinNum( 1 );
 
     wxFileName netFile = m_schematic->Project().GetProjectFullName();
@@ -96,8 +95,8 @@ BOOST_FIXTURE_TEST_CASE( NetlistExporterXML_NetChainTerminalPinsRoundTrip,
         wxRemoveFile( netFile.GetFullPath() );
 
     WX_STRING_REPORTER                    reporter;
-    std::unique_ptr<NETLIST_EXPORTER_XML> exporter =
-            std::make_unique<NETLIST_EXPORTER_XML>( m_schematic.get() );
+    std::unique_ptr<NETLIST_EXPORTER_XML> exporter = std::make_unique<NETLIST_EXPORTER_XML>( m_schematic.get(),
+                                                                                             nullptr );
 
     // Net chains are gated behind the KiCad-internal flag, so the public XML format
     // does not leak them to schema-validating consumers.

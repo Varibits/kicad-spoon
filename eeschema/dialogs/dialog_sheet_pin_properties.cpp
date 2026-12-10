@@ -15,13 +15,10 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <bitmaps.h>
 #include <widgets/bitmap_button.h>
 #include <widgets/color_swatch.h>
 #include <widgets/font_choice.h>
@@ -31,6 +28,7 @@
 #include <sch_sheet_pin.h>
 #include <sch_validators.h>
 #include <sch_commit.h>
+#include <confirm.h>
 #include <dialog_sheet_pin_properties.h>
 #include <dialogs/html_message_box.h>
 #include <string_utils.h>
@@ -122,12 +120,23 @@ bool DIALOG_SHEET_PIN_PROPERTIES::TransferDataToWindow()
 
 bool DIALOG_SHEET_PIN_PROPERTIES::TransferDataFromWindow()
 {
+    wxString name = EscapeString( m_comboName->GetValue(), CTX_NETNAME );
+    wxString visibleName = name;
+
+    visibleName.Trim( false ).Trim( true );
+
+    if( visibleName.IsEmpty() )
+    {
+        DisplayError( this, _( "Sheet pin name can not be empty." ) );
+        return false;
+    }
+
     SCH_COMMIT commit( m_frame );
 
     if( !m_sheetPin->IsNew() )
         commit.Modify( m_sheetPin->GetParent(), m_frame->GetScreen() );
 
-    m_sheetPin->SetText( EscapeString( m_comboName->GetValue(), CTX_NETNAME ) );
+    m_sheetPin->SetText( name );
 
     if( m_fontCtrl->HaveFontSelection() )
     {

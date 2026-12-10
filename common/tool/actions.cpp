@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <bitmaps.h>
@@ -125,12 +121,73 @@ TOOL_ACTION ACTIONS::revert( TOOL_ACTION_ARGS()
         .Icon( BITMAPS::restore_from_file )
         );
 
+TOOL_ACTION ACTIONS::checkInTeamLibrary( TOOL_ACTION_ARGS()
+        .Name( "common.Control.checkInTeamLibrary" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Check In Team Library Changes..." ) )
+        .Tooltip( _( "Check in the selected local changes to this team library" ) ) );
+
+TOOL_ACTION ACTIONS::updateTeamLibrary( TOOL_ACTION_ARGS()
+        .Name( "common.Control.updateTeamLibrary" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Get Library Updates" ) )
+        .Tooltip( _( "Bring the team library's local copy up to date with its source" ) ) );
+
+TOOL_ACTION ACTIONS::teamPartCheckIn( TOOL_ACTION_ARGS()
+        .Name( "common.Control.teamPartCheckIn" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Check In..." ) )
+        .Tooltip( _( "Check in the local changes of the part's team library" ) ) );
+
+TOOL_ACTION ACTIONS::teamPartRevise( TOOL_ACTION_ARGS()
+        .Name( "common.Control.teamPartRevise" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Revise" ) )
+        .Tooltip( _( "Open the released part and claim it for edits" ) ) );
+
+TOOL_ACTION ACTIONS::teamPartCancelRevision( TOOL_ACTION_ARGS()
+        .Name( "common.Control.teamPartCancelRevision" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Cancel Revision" ) )
+        .Tooltip( _( "Give up the claim on a revised part, discarding any change since its release" ) ) );
+
+TOOL_ACTION ACTIONS::teamPartReleaseClaim( TOOL_ACTION_ARGS()
+        .Name( "common.Control.teamPartReleaseClaim" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Release Editing Claim..." ) )
+        .Tooltip( _( "Remove a teammate's editing claim on the part, telling them why" ) ) );
+
+TOOL_ACTION ACTIONS::teamPartRelease( TOOL_ACTION_ARGS()
+        .Name( "common.Control.teamPartRelease" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Release..." ) )
+        .Tooltip( _( "Save the selected parts and release each as its next revision" ) ) );
+
+TOOL_ACTION ACTIONS::teamPartTransition( TOOL_ACTION_ARGS()
+        .Name( "common.Control.teamPartTransition" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Change State..." ) )
+        .Tooltip( _( "Move the part's latest revision to another lifecycle state" ) )
+        .Parameter<wxString>( wxString() ) );
+
+TOOL_ACTION ACTIONS::teamPartHistory( TOOL_ACTION_ARGS()
+        .Name( "common.Control.teamPartHistory" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "History..." ) )
+        .Tooltip( _( "List the part's versions and compare two of them" ) ) );
+
 TOOL_ACTION ACTIONS::pageSettings( TOOL_ACTION_ARGS()
         .Name( "common.Control.pageSettings" )
         .Scope( AS_GLOBAL )
         .FriendlyName( _( "Page Settings..." ) )
         .Tooltip( _( "Settings for paper size and title block info" ) )
         .Icon( BITMAPS::sheetset ) );
+
+TOOL_ACTION ACTIONS::exportForOlderVersion( TOOL_ACTION_ARGS()
+                                                    .Name( "common.Control.exportForOlderVersion" )
+                                                    .Scope( AS_GLOBAL )
+                                                    .FriendlyName( _( "Export for Older KiCad Version..." ) )
+                                                    .Tooltip( _( "Export a copy that an older KiCad can open" ) ) );
 
 TOOL_ACTION ACTIONS::print( TOOL_ACTION_ARGS()
         .Name( "common.Control.print" )
@@ -399,11 +456,8 @@ TOOL_ACTION ACTIONS::duplicate( TOOL_ACTION_ARGS()
 TOOL_ACTION ACTIONS::doDelete( TOOL_ACTION_ARGS()
         .Name( "common.Interactive.delete" )
         .Scope( AS_GLOBAL )
-#if defined( __WXMAC__ )
-        .DefaultHotkey( WXK_BACK )
-#else
         .DefaultHotkey( WXK_DELETE )
-#endif
+        .DefaultHotkeyAlt( WXK_BACK )
         .LegacyHotkeyName( "Delete Item" )
         .FriendlyName( _( "Delete" ) )
         .Tooltip( _( "Delete selected item(s)" ) )  // differentiation from deleteTool, below
@@ -606,6 +660,29 @@ TOOL_ACTION ACTIONS::pointEditorArcKeepRadius( TOOL_ACTION_ARGS()
         .FriendlyName( _( "Keep Arc Radius and Center, adjust angle" ) )
         .Tooltip( _( "Switch arc editing mode to maintaining radius when endpoint are moved" ) )
         .Parameter( ARC_EDIT_MODE::KEEP_CENTER_ENDS_ADJUST_ANGLE ) );
+
+TOOL_ACTION ACTIONS::arcPosture( TOOL_ACTION_ARGS()
+        .Name( "common.InteractiveDrawing.arcPosture" )
+        .Scope( AS_GLOBAL )
+        .DefaultHotkey( '/' )
+        .LegacyHotkeyName( "Switch Track Posture" )
+        .FriendlyName( _( "Switch Arc Posture" ) )
+        .Tooltip( _( "Switch arc posture between clockwise and counter-clockwise" ) ) );
+
+TOOL_ACTION ACTIONS::cycleArcDrawMode( TOOL_ACTION_ARGS()
+        .Name( "common.InteractiveDrawing.cycleArcDrawMode" )
+        .Scope( AS_GLOBAL )
+        .DefaultHotkey( MD_ALT + '/' )
+        .FriendlyName( _( "Cycle Arc Drawing Mode" ) )
+        .Tooltip( _( "Switch to the next method of drawing arcs" ) ) );
+
+TOOL_ACTION ACTIONS::deleteLastPoint( TOOL_ACTION_ARGS()
+        .Name( "common.InteractiveDrawing.deleteLastPoint" )
+        .Scope( AS_GLOBAL )
+        .DefaultHotkey( WXK_BACK )
+        .FriendlyName( _( "Delete Last Point" ) )
+        .Tooltip( _( "Delete the last point added to the current item" ) )
+        .Icon( BITMAPS::undo ) );
 
 TOOL_ACTION ACTIONS::cycleArcEditMode( TOOL_ACTION_ARGS()
         .Name( "common.Interactive.cycleArcEditMode" )
@@ -1322,6 +1399,14 @@ TOOL_ACTION ACTIONS::showProperties( TOOL_ACTION_ARGS()
         .ToolbarState( TOOLBAR_STATE::TOGGLE )
         .Icon( BITMAPS::tools ) );
 
+TOOL_ACTION ACTIONS::showGitCommitPane( TOOL_ACTION_ARGS()
+                                                .Name( "common.Control.showGitCommitPane" )
+                                                .Scope( AS_GLOBAL )
+                                                .FriendlyName( _( "Version Control" ) )
+                                                .Tooltip( _( "Show/hide the version control panel" ) )
+                                                .ToolbarState( TOOLBAR_STATE::TOGGLE )
+                                                .Icon( BITMAPS::git_good_check ) );
+
 TOOL_ACTION ACTIONS::showDatasheet( TOOL_ACTION_ARGS()
         .Name( "common.Control.showDatasheet" )
         .Scope( AS_GLOBAL )
@@ -1447,6 +1532,18 @@ TOOL_ACTION ACTIONS::pluginsReload( TOOL_ACTION_ARGS()
         .Tooltip( _( "Reload all python plugins and refresh plugin menus" ) )
         .Icon( BITMAPS::reload ) );
 
+TOOL_ACTION ACTIONS::pluginsShowFolder( TOOL_ACTION_ARGS()
+        .Name( "common.API.pluginsShowFolder" )
+        .Scope( AS_GLOBAL )
+#ifdef __WXMAC__
+        .FriendlyName( _( "Reveal Plugin Folder in Finder" ) )
+        .Tooltip( _( "Reveals the plugins folder in a Finder window" ) )
+#else
+        .FriendlyName( _( "Open Plugin Directory" ) )
+        .Tooltip( _( "Opens the directory in the default system file manager" ) )
+#endif
+        .Icon( BITMAPS::directory_open ) );
+
 // Embedding Files
 
 TOOL_ACTION ACTIONS::embeddedFiles( TOOL_ACTION_ARGS()
@@ -1498,5 +1595,5 @@ const TOOL_EVENT
 
 // System-wide undo/redo Events
 
-const TOOL_EVENT EVENTS::UndoRedoPreEvent( TC_MESSAGE, TA_UNDO_REDO_POST, AS_GLOBAL );
+const TOOL_EVENT EVENTS::UndoRedoPreEvent( TC_MESSAGE, TA_UNDO_REDO_PRE, AS_GLOBAL );
 const TOOL_EVENT EVENTS::UndoRedoPostEvent( TC_MESSAGE, TA_UNDO_REDO_POST, AS_GLOBAL );

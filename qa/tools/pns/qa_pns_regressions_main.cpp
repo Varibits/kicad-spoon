@@ -14,15 +14,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #define BOOST_TEST_NO_MAIN
 
+#include <wx/app.h>
 #include <wx/cmdline.h>
 #include <wx/stdstream.h>
 #include <wx/wfstream.h>
@@ -34,6 +31,7 @@
 #include <pcbnew_utils/board_test_utils.h>
 #include <pcbnew_utils/board_file_utils.h>
 #include <wx/dir.h>
+#include <wx/utils.h>
 
 #include "pns_log_file.h"
 #include "pns_log_viewer_frame.h"
@@ -43,7 +41,7 @@
 using namespace boost::unit_test;
 
 std::map<wxString, wxString> g_testBoards;
-bool g_showDetailedLog = true;
+static bool g_updateGolden = false;
 
 struct PNS_TEST_CASE
 {
@@ -62,6 +60,7 @@ public:
     FIXTURE_LOGGER()
     {
         m_Log = new KI_TEST::CONSOLE_LOG;
+        m_Log->SetConsoleOutputEnabled( wxGetEnv( wxS( "KICAD_PNS_VERBOSE" ), nullptr ) );
         m_Reporter = new KI_TEST::CONSOLE_MSG_REPORTER( m_Log );
     }
 
@@ -81,47 +80,79 @@ class PNS_TEST_FIXTURE
 public:
     static bool RunTest( PNS_TEST_CASE* aTestData )
     {
-        BOOST_TEST_MESSAGE( "Running testcase " << aTestData->GetName() );
-
-        PNS_LOG_FILE   logFile;
-        PNS_LOG_PLAYER player;
-
-        auto hash = logFile.GetLogBoardHash( aTestData->GetDataPath() );
-
-        wxString boardFilename;
-
-        if( hash.has_value() )
+        BOOST_TEST_CONTEXT( aTestData->GetName() )
         {
-            auto it = g_testBoards.find( *hash );
-            if ( it != g_testBoards.end() )
+            PNS_LOG_FILE   logFile;
+            PNS_LOG_PLAYER player;
+
+            auto hash = logFile.GetLogBoardHash( aTestData->GetDataPath() );
+
+            wxString boardFilename;
+
+            if( hash.has_value() )
             {
-                boardFilename = it->second;
-                BOOST_TEST_MESSAGE( "found matching board: " << boardFilename );
+                if( auto it = g_testBoards.find( *hash ); it != g_testBoards.end() )
+                {
+                    boardFilename = it->second;
+                    BOOST_TEST_MESSAGE( "found matching board: " << boardFilename );
+                }
             }
+
+            if( !logFile.Load( wxString( aTestData->GetDataPath() ), m_logger.m_Reporter, boardFilename ) )
+            {
+                BOOST_TEST_ERROR( "Failed to load test " << aTestData->GetName() << " from "
+                                                         << aTestData->GetDataPath() << " (board hash "
+                                                         << hash.value_or( wxS( "none" ) ) << ")" );
+                return false;
+            }
+
+            if( logFile.Events().empty() )
+            {
+                BOOST_TEST_ERROR( "Test " << aTestData->GetName() << " has no events to replay" );
+                return false;
+            }
+
+            player.SetReporter( m_logger.m_Reporter );
+
+            if( g_updateGolden )
+            {
+                player.ReplayLog( &logFile, 0, 0, -1, true );
+
+                if( logFile.SaveLog( aTestData->GetDataPath(), m_logger.m_Reporter ) )
+                    BOOST_TEST_MESSAGE( "Updated golden file: " << aTestData->GetDataPath() );
+                else
+                    BOOST_TEST_ERROR( "Failed to save golden file: " << aTestData->GetDataPath() );
+
+                return true;
+            }
+
+            player.ReplayLog( &logFile, 0 );
+
+            auto cstate = player.GetRouterUpdatedItems();
+            auto expected = logFile.GetExpectedResult();
+
+            bool hasHeads = expected.m_heads.size() > 0;
+
+            if( !hasHeads )
+            {
+                BOOST_TEST_MESSAGE( "Test " << aTestData->m_name << " has no reference head geometry. Skipping head comparson" );
+            }
+
+            BOOST_TEST_MESSAGE( "Reference has " << expected.m_addedItems.size() << " added items, "
+                                                 << expected.m_removedIds.size() << " removed items and "
+                                                 << expected.m_heads.size() << " head items." );
+
+            BOOST_TEST_MESSAGE( "Test result has " << cstate.m_addedItems.size() << " added items, "
+                                                 << cstate.m_removedIds.size() << " removed items and "
+                                                 << cstate.m_heads.size() << " head items." );
+
+
+            bool pass = cstate.Compare( expected, !hasHeads );
+            BOOST_REQUIRE( pass );
+            return pass;
         }
 
-        if( !logFile.Load( wxString( aTestData->GetDataPath() ), m_logger.m_Reporter, boardFilename ) )
-        {
-            BOOST_TEST_ERROR( "Failed to load test " << aTestData->GetName() << " from " << aTestData->GetDataPath() );
-            return false;
-        }
-
-        player.SetReporter( m_logger.m_Reporter );
-        player.ReplayLog( &logFile, 0 );
-
-        auto cstate = player.GetRouterUpdatedItems();
-        auto expected = logFile.GetExpectedResult();
-
-        BOOST_TEST_MESSAGE( "- expected: " << expected.m_heads.size() << " heads, " << expected.m_removedIds.size()
-                                          << " removed items, " << expected.m_addedItems.size() << " added items" );
-        BOOST_TEST_MESSAGE( "- computed:   " << cstate.m_heads.size() << " heads, " << cstate.m_removedIds.size()
-                                          << " removed items, " << cstate.m_addedItems.size() << " added items" );
-
-        bool pass = cstate.Compare( expected );
-
-        BOOST_CHECK( pass );
-
-        return pass;
+        return false;
     }
 
     static FIXTURE_LOGGER m_logger;
@@ -171,10 +202,10 @@ void scanAndHashBoards( const wxString& aPath )
 std::vector<PNS_TEST_CASE*> createTestCases()
 {
     std::vector<PNS_TEST_CASE*> testCases;
-    
+
     wxFileName absPath( KI_TEST::GetPcbnewTestDataDir() );
     absPath.AppendDir (wxT("pns_regressions"));
-    
+
     wxFileName boardsPath( absPath );
     boardsPath.AppendDir(wxT("boards"));
 
@@ -184,7 +215,7 @@ std::vector<PNS_TEST_CASE*> createTestCases()
     {
         if( !subdir.CmpNoCase( wxT("boards") ) )
             continue;
-    
+
         wxFileName path( absPath );
         path.AppendDir( subdir );
 
@@ -223,6 +254,17 @@ bool init_pns_test_suite( )
 
 int main( int argc, char* argv[] )
 {
-    return unit_test_main( &init_pns_test_suite, argc, argv );
-}
+    wxApp::SetInstance( new wxAppConsole );
+    wxInitialize( argc, argv );
 
+    for( int i = 1; i < argc; i++ )
+    {
+        if( wxString( argv[i] ).Cmp( wxT( "--update-golden" ) ) == 0 )
+            g_updateGolden = true;
+    }
+
+    int ret = unit_test_main( &init_pns_test_suite, argc, argv );
+
+    wxUninitialize();
+    return ret;
+}

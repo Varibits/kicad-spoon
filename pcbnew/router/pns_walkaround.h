@@ -15,8 +15,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef __PNS_WALKAROUND_H
@@ -38,6 +38,8 @@ class WALKAROUND : public ALGO_BASE
     static constexpr int MaxWalkPolicies = 3;
 
 public:
+    static constexpr int HULL_ROUNDING_TOLERANCE_IU = 5;
+
     WALKAROUND( NODE* aWorld, ROUTER* aRouter ) :
         ALGO_BASE ( aRouter ),
         m_world( aWorld )
@@ -54,6 +56,9 @@ public:
         m_useShortestPath = false;
         m_lengthExpansionFactor = 10.0;
         m_iterationLimit = Settings().WalkaroundIterationLimit();
+        m_overrideClearance = nullptr;
+        m_useClustering = true;
+        m_anyCompletePolicyIsSuccess = false;
     }
 
     ~WALKAROUND() {};
@@ -120,6 +125,11 @@ public:
         m_useShortestPath = aEnabled;
     }
 
+    void SetUseClustering( bool aEnabled )
+    {
+        m_useClustering = aEnabled;
+    }
+
     void RestrictToCluster( bool aEnabled, const TOPOLOGY::CLUSTER& aCluster );
 
     STATUS Route( const LINE& aInitialPath, LINE& aWalkPath,
@@ -133,7 +143,9 @@ public:
         m_lengthExpansionFactor = aLengthExpansionFactor;
     }
 
-    void SetAllowedPolicies( std::vector<WALK_POLICY> aPolicies);
+    void SetAllowedPolicies( std::vector<WALK_POLICY> aPolicies, bool aAnyCompletePolicyIsSuccess = false );
+    void SetCollisionFilter( COLLISION_FILTER_FUNC aFilter );
+    void SetClearanceOverride( CLEARANCE_OVERRIDE_FUNC aFunc );
 
 private:
     void start( const LINE& aInitialPath );
@@ -159,8 +171,16 @@ private:
     NODE::OPT_OBSTACLE m_currentObstacle[ MaxWalkPolicies ];
     TOPOLOGY::CLUSTER m_currentCluster[ MaxWalkPolicies ];
     std::set<ITEM*> m_processedItems;
+
+    // Margin clusters that overflowed through branch items during this run.  Overflows of root
+    // items alone live in the router's session cache instead, since branches change between moves
+    ROUTER::CLUSTER_OVERFLOW_SET m_overflowObstacles;
+    COLLISION_FILTER_FUNC m_collisionFilter;
+    CLEARANCE_OVERRIDE_FUNC m_overrideClearance;
     RESULT m_currentResult;
     double m_initialLength;
+    bool m_useClustering;
+    bool m_anyCompletePolicyIsSuccess;
 };
 
 }

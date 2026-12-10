@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "tools/array_tool.h"
@@ -63,6 +59,18 @@ ARRAY_TOOL::~ARRAY_TOOL()
 
 void ARRAY_TOOL::Reset( RESET_REASON aReason )
 {
+    if( aReason == MODEL_RELOAD || aReason == SUPERMODEL_RELOAD || aReason == SHUTDOWN )
+    {
+        if( m_dialog )
+        {
+            m_dialog->Unbind( wxEVT_CLOSE_WINDOW, &ARRAY_TOOL::onDialogClosed, this );
+            m_dialog->Destroy();
+            m_dialog = nullptr;
+        }
+
+        m_array_opts.reset();
+        m_selection.reset();
+    }
 }
 
 
@@ -116,10 +124,14 @@ void ARRAY_TOOL::onDialogClosed( wxCloseEvent& aEvent )
 {
     // Now that the dialog has served it's purpose, we can get rid of it
     m_dialog->Destroy();
+    m_dialog = nullptr;
 
     // This means the dialog failed somehow
     if( m_array_opts == nullptr )
+    {
+        m_selection.reset();
         return;
+    }
 
     wxCHECK( m_selection, /* void */ );
 
@@ -292,6 +304,8 @@ void ARRAY_TOOL::onDialogClosed( wxCloseEvent& aEvent )
                     case PCB_TEXT_T:
                     case PCB_TEXTBOX_T:
                     case PCB_TABLE_T:
+                    case PCB_DRILL_CHART_T:
+                    case PCB_STACKUP_TABLE_T:
                     case PCB_TRACE_T:
                     case PCB_ARC_T:
                     case PCB_VIA_T:
@@ -307,10 +321,8 @@ void ARRAY_TOOL::onDialogClosed( wxCloseEvent& aEvent )
                         break;
 
                     case PCB_GENERATOR_T:
-                        this_item = static_cast<PCB_GENERATOR*>( item )->DeepClone();
-                        break;
-
                     case PCB_GROUP_T:
+                        // Not DeepClone(): array copies must get fresh UUIDs, not the originals'.
                         this_item = static_cast<PCB_GROUP*>( item )->DeepDuplicate( true, &commit );
                         break;
 

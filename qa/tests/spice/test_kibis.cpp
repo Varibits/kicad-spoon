@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
@@ -29,7 +25,6 @@
 #include <sim/sim_model_ibis.h>
 #include <sim/spice_generator.h>
 #include <sim/spice_simulator.h>
-#include <sim/simulator_reporter.h>
 #include <sch_pin.h>
 #include <wx/utils.h>
 
@@ -736,24 +731,6 @@ BOOST_AUTO_TEST_CASE( Load_v4_1_RSeries, *boost::unit_test::tolerance( 1e-15 ) )
 
 namespace
 {
-class CAPTURE_REPORTER : public SIMULATOR_REPORTER
-{
-public:
-    REPORTER& Report( const wxString& aText,
-                      SEVERITY aSeverity = RPT_SEVERITY_UNDEFINED ) override
-    {
-        m_messages << aText.ToStdString() << "\n";
-        return *this;
-    }
-
-    bool HasMessage() const override { return !m_messages.str().empty(); }
-
-    void OnSimStateChange( SIMULATOR* aObject, SIM_STATE aNewState ) override {}
-
-    std::stringstream m_messages;
-};
-
-
 // Wrap an emitted SUBCKT in a 1V .op rig.  Returns NaN if ngspice fails.
 double RunSeriesOP( const std::string& aSubckt, const std::string& aSubcktName,
                     const std::string& aExtraParams = "" )
@@ -766,7 +743,7 @@ double RunSeriesOP( const std::string& aSubckt, const std::string& aSubcktName,
         return std::nan( "" );
     }
 
-    CAPTURE_REPORTER reporter;
+    WX_STRING_REPORTER reporter;
     sim->SetReporter( &reporter );
 
     // ngspice is a singleton; clear prior plots/circuits.
@@ -806,7 +783,7 @@ double RunSeriesOP( const std::string& aSubckt, const std::string& aSubcktName,
     // bg callbacks may still fire briefly after IsRunning() flips.
     sim->SetReporter( nullptr );
 
-    BOOST_TEST_MESSAGE( "RunSeriesOP: ngspice log:\n" << reporter.m_messages.str() );
+    BOOST_TEST_MESSAGE( "RunSeriesOP: ngspice log:\n" << reporter.GetMessages() );
     BOOST_TEST_MESSAGE( "RunSeriesOP: current plot = " << sim->CurrentPlotName().ToStdString() );
 
     // Node voltages survive plot indirection that branch currents do not.
@@ -830,6 +807,7 @@ double RunSeriesOP( const std::string& aSubckt, const std::string& aSubcktName,
 
 // End-to-end ngspice .op against the emitted SUBCKT.  Disabled by default;
 // ngspice singleton state from prior suites can segfault subsequent runs.
+#if !defined( __MINGW32__ )   // on mingw use of * boost::unit_test::disabled() creates serious link issues
 BOOST_AUTO_TEST_CASE( Run_v4_1_RSeries_Ngspice, * boost::unit_test::disabled() )
 {
     WX_STRING_REPORTER reporter;
@@ -904,7 +882,7 @@ BOOST_AUTO_TEST_CASE( Run_v4_1_RSeries_Ngspice, * boost::unit_test::disabled() )
         }
     }
 }
-
+#endif
 
 namespace
 {
@@ -1016,6 +994,7 @@ BOOST_AUTO_TEST_CASE( Dialog_Series_Switch_Params_v4_1 )
 
 // Two-port SUBCKT round-trip through ngspice.  Disabled by default — see
 // Run_v4_1_RSeries_Ngspice.
+#if !defined( __MINGW32__ )   // on mingw use of * boost::unit_test::disabled() creates serious link issues
 BOOST_AUTO_TEST_CASE( Run_Series_Schematic_Ngspice, * boost::unit_test::disabled() )
 {
     WX_STRING_REPORTER reporter;
@@ -1072,6 +1051,70 @@ BOOST_AUTO_TEST_CASE( Run_Series_Schematic_Ngspice, * boost::unit_test::disabled
     BOOST_TEST_INFO( "Two-port Series .op current = " << iDevice );
     BOOST_TEST( iDevice > 0.0 );
     BOOST_TEST( iDevice < 2.0 );
+}
+#endif
+
+// Regression test for https://gitlab.com/kicad/code/kicad/-/issues/23583
+// A rectangular-wave driver on a model with exactly two waveform pairs (the
+// common case, e.g. the bundled IBIS demo) used to emit the spurious warning
+// "Model has more than 2 waveform pairs, using the first two."  The warning
+// fired because the default accuracy is LEVEL_2 and the emission condition
+// OR-ed in "accuracy <= LEVEL_2", so it triggered even when nothing was
+// discarded.  Any simulation warning pops a modal dialog on every run, so the
+// user saw an error message each time the simulation started.
+BOOST_AUTO_TEST_CASE( RectangularDriver_TwoWaveformPairs_NoSpuriousWarning )
+{
+    WX_STRING_REPORTER reporter;
+
+    std::string path = GetLibraryPath( "ibis_v5_1" );
+    KIBIS       top( path, &reporter );
+
+    BOOST_REQUIRE( top.m_valid );
+
+    KIBIS_COMPONENT* comp = top.GetComponent( "Virtual" );
+    BOOST_REQUIRE( comp != nullptr );
+
+    // Pin B1 maps to model AC40, an OUTPUT driver with two waveform pairs.
+    KIBIS_PIN*   pin = comp->GetPin( "B1" );
+    KIBIS_MODEL* model = top.GetModel( "AC40" );
+    BOOST_REQUIRE( pin != nullptr );
+    BOOST_REQUIRE( model != nullptr );
+
+    // The whole point of the bug is that exactly two pairs are present, so
+    // nothing is being discarded and no warning is warranted.
+    BOOST_TEST( model->waveformPairs().size() == 2 );
+
+    KIBIS_WAVEFORM_RECTANGULAR* waveform = new KIBIS_WAVEFORM_RECTANGULAR( top );
+    waveform->m_ton = 20e-9;
+    waveform->m_toff = 50e-9;
+    waveform->m_delay = 10e-9;
+    waveform->m_cycles = 1;
+
+    KIBIS_PARAMETER kparams;
+    kparams.m_waveform = waveform;
+
+    std::string result;
+
+    // writeSpiceDriver emits the waveform-pair warning before delegating to the
+    // two-waveform Ku/Kd extraction, which spins up ngspice.  ngspice has no
+    // settings object in the QA harness, so that step throws a wxASSERT.  The
+    // warning we are checking for is already in the reporter by then, so swallow
+    // only that assertion and inspect what was reported up to that point.  Any
+    // other exception is unexpected and must fail the test.
+    try
+    {
+        pin->writeSpiceDriver( result, "DRIVER", *model, kparams );
+    }
+    catch( const KI_TEST::WX_ASSERT_ERROR& )
+    {
+    }
+
+    BOOST_TEST_INFO( "Reported: " << reporter.GetMessages() );
+
+    // The discard warning must not appear when exactly two pairs are present.
+    BOOST_TEST( reporter.GetMessages().Find( wxS( "more than 2 waveform pairs" ) ) == wxNOT_FOUND );
+
+    delete waveform;
 }
 
 

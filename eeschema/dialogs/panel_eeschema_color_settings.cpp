@@ -14,12 +14,13 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <regex>
 
+#include <class_draw_panel_gal.h>
 #include <eeschema_settings.h>
 #include <gal/gal_display_options.h>
 #include <gal/graphics_abstraction_layer.h>
@@ -45,6 +46,7 @@
 #include <drawing_sheet/ds_proxy_view_item.h>
 #include <sch_base_frame.h>
 #include <widgets/color_swatch.h>
+#include <widgets/paged_dialog.h>
 #include <widgets/wx_panel.h>
 #include <wx/msgdlg.h>
 
@@ -95,7 +97,7 @@ PANEL_EESCHEMA_COLOR_SETTINGS::PANEL_EESCHEMA_COLOR_SETTINGS( wxWindow* aParent 
     m_galDisplayOptions.ReadConfig( *common_settings, app_settings->m_Window, this );
     m_galDisplayOptions.m_forceDisplayCursor = false;
 
-    m_galType = static_cast<EDA_DRAW_PANEL_GAL::GAL_TYPE>( common_settings->m_Graphics.canvas_type );
+    m_galType = EDA_DRAW_PANEL_GAL::ResolveStoredCanvasType( common_settings->m_Graphics.canvas_type );
 }
 
 
@@ -238,6 +240,7 @@ void PANEL_EESCHEMA_COLOR_SETTINGS::createSwatches()
 
 void PANEL_EESCHEMA_COLOR_SETTINGS::onNewThemeSelected()
 {
+    updateAllowedSwatches();
     updatePreview();
 }
 
@@ -536,14 +539,23 @@ void PANEL_EESCHEMA_COLOR_SETTINGS::updateAllowedSwatches()
 {
     // If the theme is not overriding individual item colors then don't show them so that
     // the user doesn't get seduced into thinking they'll have some effect.
-    m_labels[ LAYER_SHEET ]->Show( m_currentSettings->GetOverrideSchItemColors() );
-    m_swatches[ LAYER_SHEET ]->Show( m_currentSettings->GetOverrideSchItemColors() );
 
-    m_labels[ LAYER_SHEET_BACKGROUND ]->Show( m_currentSettings->GetOverrideSchItemColors() );
-    m_swatches[ LAYER_SHEET_BACKGROUND ]->Show( m_currentSettings->GetOverrideSchItemColors() );
+    if( m_labels.count( LAYER_SHEET ) )
+        m_labels[ LAYER_SHEET ]->Show( m_currentSettings->GetOverrideSchItemColors() );
+
+    if( m_swatches.count( LAYER_SHEET ) )
+        m_swatches[ LAYER_SHEET ]->Show( m_currentSettings->GetOverrideSchItemColors() );
+
+    if( m_labels.count( LAYER_SHEET_BACKGROUND ) )
+        m_labels[ LAYER_SHEET_BACKGROUND ]->Show( m_currentSettings->GetOverrideSchItemColors() );
+
+    if( m_swatches.count( LAYER_SHEET_BACKGROUND ) )
+        m_swatches[ LAYER_SHEET_BACKGROUND ]->Show( m_currentSettings->GetOverrideSchItemColors() );
 
     m_colorsGridSizer->Layout();
     m_colorsListWindow->Layout();
+
+    PAGED_DIALOG::InvalidateSearchIndex( this );
 }
 
 

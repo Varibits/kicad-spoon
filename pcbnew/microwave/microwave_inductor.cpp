@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <base_units.h>
@@ -402,15 +398,14 @@ FOOTPRINT* MICROWAVE_TOOL::createMicrowaveInductor( MICROWAVE_INDUCTOR_PATTERN& 
     }
 
     // Generate footprint. the value is also used as footprint name.
-    msg = wxT( "L" );
-    WX_TEXT_ENTRY_DIALOG cmpdlg( editFrame, _( "Component value:" ), _( "Create Microwave Footprint" ), msg );
-    cmpdlg.SetTextValidator( FOOTPRINT_NAME_VALIDATOR( &msg ) );
+    WX_TEXT_ENTRY_DIALOG cmpdlg( editFrame, _( "Component value:" ), _( "Create Microwave Footprint" ), wxT( "L" ) );
+    cmpdlg.SetTextValidator( LIB_ITEM_NAME_VALIDATOR() );
 
-    // TODO: why is this QuasiModal?
-    if( ( cmpdlg.ShowQuasiModal() != wxID_OK ) || msg.IsEmpty() )
+    if( ( cmpdlg.ShowModal() != wxID_OK ) || cmpdlg.GetValue().IsEmpty() )
         return nullptr;    //  Aborted by user
 
-    FOOTPRINT* footprint = editFrame->CreateNewFootprint( msg, wxEmptyString );
+    FOOTPRINT* footprint = editFrame->CreateNewFootprint( LIB_ID::FixIllegalLibItemChars( cmpdlg.GetValue() ),
+                                                          wxEmptyString );
 
     footprint->SetFPID( LIB_ID( wxEmptyString, wxT( "mw_inductor" ) ) );
     footprint->SetAttributes( FP_EXCLUDE_FROM_POS_FILES | FP_EXCLUDE_FROM_BOM );
@@ -435,6 +430,7 @@ FOOTPRINT* MICROWAVE_TOOL::createMicrowaveInductor( MICROWAVE_INDUCTOR_PATTERN& 
 
     pad->SetNumber( wxT( "1" ) );
     pad->SetPosition( aInductorPattern.m_End );
+    pad->SetPadstackMode( PADSTACK::MODE::NORMAL );
 
     pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( aInductorPattern.m_Width, aInductorPattern.m_Width ) );
 

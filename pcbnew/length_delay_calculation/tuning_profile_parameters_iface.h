@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef PCBNEW_TUNING_PROFILE_PARAMETERS_IFACE_H
@@ -120,6 +116,13 @@ public:
      */
     virtual int64_t GetTrackLengthForPropagationDelay( int64_t                                aDelay,
                                                        const TUNING_PROFILE_GEOMETRY_CONTEXT& aContext ) = 0;
+
+    /**
+     * Returns true if a track length can be derived from a propagation delay in the given geometry context.
+     *
+     * @param aContext the geometry context in which to query the propagation delay
+     */
+    virtual bool CanCalculateLengthForDelay( const TUNING_PROFILE_GEOMETRY_CONTEXT& aContext ) const = 0;
 
     /**
      * Gets the propagation delay for the given shape line chain

@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -50,20 +46,7 @@ bool DUMMY_BLOCK::Intersect( const RAY& aRay, HITINFO& aHitInfo ) const
         aHitInfo.m_tHit = t;
         aHitInfo.m_HitPoint = aRay.at( t );
 
-        // Determine which face was hit by checking which box face
-        // the hit point is closest to
-        const SFVEC3F hitPt = aHitInfo.m_HitPoint;
-        const float   eps = 0.0001f;
-
-        if( std::abs( hitPt.x - m_bbox.Min().x ) < eps )
-            aHitInfo.m_HitNormal = SFVEC3F( -1.0f, 0.0f, 0.0f );
-        else if( std::abs( hitPt.x - m_bbox.Max().x ) < eps )
-            aHitInfo.m_HitNormal = SFVEC3F( 1.0f, 0.0f, 0.0f );
-        else if( std::abs( hitPt.y - m_bbox.Min().y ) < eps )
-            aHitInfo.m_HitNormal = SFVEC3F( 0.0f, -1.0f, 0.0f );
-        else if( std::abs( hitPt.y - m_bbox.Max().y ) < eps )
-            aHitInfo.m_HitNormal = SFVEC3F( 0.0f, 1.0f, 0.0f );
-        else if( aRay.m_dirIsNeg[2] )
+        if( aRay.m_dirIsNeg[2] )
             aHitInfo.m_HitNormal = SFVEC3F( 0.0f, 0.0f, 1.0f );
         else
             aHitInfo.m_HitNormal = SFVEC3F( 0.0f, 0.0f, -1.0f );

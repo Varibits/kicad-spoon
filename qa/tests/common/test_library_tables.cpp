@@ -14,25 +14,45 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <shared_mutex>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <wx/ffile.h>
 
 #include <mock_pgm_base.h>
 #include <richio.h>
 #include <io/kicad/kicad_io_utils.h>
+#include <qa_utils/env_var_utils.h>
+#include <qa_utils/file_utils.h>
 #include <qa_utils/wx_utils/unit_test_utils.h>
 #include <settings/settings_manager.h>
+#include <thread_pool.h>
 #include <pegtl/contrib/analyze.hpp>
 
+#include <env_vars.h>
+#include <pgm_base.h>
+#include <settings/common_settings.h>
 #include <libraries/library_manager.h>
 #include <libraries/library_table.h>
 #include <libraries/library_table_parser.h>
 #include <libraries/library_table_grammar.h>
+#include <scoped_set_reset.h>
 #include <settings/kicad_settings.h>
+#include <startwizard/startwizard_provider_libraries.h>
 
 
 BOOST_AUTO_TEST_SUITE( LibraryTables )
@@ -155,6 +175,39 @@ BOOST_AUTO_TEST_CASE( Manager )
 
     BOOST_REQUIRE( manager.Rows( LIBRARY_TABLE_TYPE::SYMBOL ).size() == 3 );
     BOOST_REQUIRE( manager.Rows( LIBRARY_TABLE_TYPE::FOOTPRINT ).size() == 146 );
+}
+
+
+/*
+ * Regression test for PCM library auto-add scan.
+ *
+ * The PCM auto-add scan is triggered by the presence of PCM packages in the 3RD_PARTY directory.
+ * But when this happens, if there is no global design block table, this process shouldn't die.
+ *
+ * Sentry KICAD-17T5 was a startup crash when the design block table was missing.
+ */
+BOOST_AUTO_TEST_CASE( PcmScanWithoutDesignBlockTable )
+{
+    // Create a temporary directory with a PCM package containing a design block library
+    KI_TEST::SCOPED_TEMP_DIR tempDir( wxS( "pcm-scan" ) );
+
+    const bool dirsOk =
+            std::filesystem::create_directories( tempDir.Path() / "design_blocks" / "test" / "block.kicad_blocks" );
+    BOOST_REQUIRE( dirsOk );
+
+    // PCM auto-add must be on
+    bool& autoAddSetting = Pgm().GetSettingsManager().GetAppSettings<KICAD_SETTINGS>( "kicad" )->m_PcmLibAutoAdd;
+    SCOPED_SET_RESET<bool> autoAddSettingReset( autoAddSetting, true );
+
+    KI_TEST::SCOPED_PGM_ENV_VAR envVar( wxS( "KICAD10_3RD_PARTY" ), tempDir.PathStr() );
+
+    LIBRARY_MANAGER manager;
+
+    // Only the symbol table is loaded; the design block table is absent.
+    manager.LoadGlobalTables( { LIBRARY_TABLE_TYPE::SYMBOL } );
+
+    BOOST_REQUIRE( manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_SCOPE::GLOBAL ).has_value() );
+    BOOST_REQUIRE( !manager.Table( LIBRARY_TABLE_TYPE::DESIGN_BLOCK, LIBRARY_TABLE_SCOPE::GLOBAL ).has_value() );
 }
 
 
@@ -290,6 +343,207 @@ BOOST_AUTO_TEST_CASE( InsertRowPreservesExistingRowPointers )
 }
 
 
+BOOST_AUTO_TEST_CASE( RepeatedTableTypeLoadsOnce )
+{
+    wxFileName dir( KI_TEST::GetTestDataRootDir(), wxEmptyString );
+    dir.AppendDir( "libraries" );
+
+    LIBRARY_MANAGER manager;
+    manager.LoadProjectTables( dir.GetPath(), { LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_TYPE::SYMBOL } );
+
+    BOOST_CHECK_EQUAL( manager.Rows( LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_SCOPE::PROJECT, true ).size(), 224 );
+}
+
+
+BOOST_AUTO_TEST_CASE( ColdRowLookupsListRowsOnce )
+{
+    wxFileName dir( KI_TEST::GetTestDataRootDir(), wxEmptyString );
+    dir.AppendDir( "libraries" );
+
+    LIBRARY_MANAGER manager;
+    manager.LoadProjectTables( dir.GetPath(), { LIBRARY_TABLE_TYPE::SYMBOL } );
+
+    std::vector<wxString> nicknames;
+
+    for( LIBRARY_TABLE_ROW* row : manager.Rows( LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_SCOPE::PROJECT, true ) )
+    {
+        nicknames.push_back( row->Nickname() );
+        nicknames.push_back( row->Nickname() + wxS( "_absent" ) );
+    }
+
+    BOOST_REQUIRE_GT( nicknames.size(), 400 );
+
+    auto elapsedMs = []( const std::function<void()>& aWork )
+    {
+        auto start = std::chrono::steady_clock::now();
+        aWork();
+        return std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - start ).count();
+    };
+
+    auto listRows = [&]()
+    {
+        manager.Rows( LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_SCOPE::PROJECT, true );
+    };
+
+    auto lookUpAll = [&]()
+    {
+        for( const wxString& nickname : nicknames )
+            manager.GetRow( LIBRARY_TABLE_TYPE::SYMBOL, nickname, LIBRARY_TABLE_SCOPE::PROJECT );
+    };
+
+    // A tree refresh looks up every library right after a table load, so cold lookups are timed against one listing
+    double listingMs = std::numeric_limits<double>::max();
+    double lookupsMs = std::numeric_limits<double>::max();
+
+    for( int ii = 0; ii < 20; ++ii )
+    {
+        manager.LoadProjectTables( dir.GetPath(), { LIBRARY_TABLE_TYPE::SYMBOL } );
+        listingMs = std::min( listingMs, elapsedMs( listRows ) );
+        lookupsMs = std::min( lookupsMs, elapsedMs( lookUpAll ) );
+    }
+
+    BOOST_TEST_MESSAGE( nicknames.size() << " lookups " << lookupsMs << " ms, one listing " << listingMs << " ms" );
+    BOOST_CHECK_LT( lookupsMs / listingMs, 20.0 );
+}
+
+
+namespace
+{
+
+class FAKE_IO : public IO_BASE
+{
+public:
+    FAKE_IO() :
+            IO_BASE( wxS( "fake" ) )
+    {
+    }
+
+    const IO_FILE_DESC GetLibraryDesc() const override { return IO_FILE_DESC(); }
+};
+
+
+/// Each library takes 10 ms to load, like a slow plugin that only stops between libraries
+class SLOW_LIBRARY_ADAPTER : public LIBRARY_MANAGER_ADAPTER
+{
+public:
+    SLOW_LIBRARY_ADAPTER( LIBRARY_MANAGER& aManager, LIBRARY_TABLE_TYPE aType ) :
+            LIBRARY_MANAGER_ADAPTER( aManager ),
+            m_type( aType )
+    {
+    }
+
+    ~SLOW_LIBRARY_ADAPTER() override { AbortAsyncLoad(); }
+
+    LIBRARY_TABLE_TYPE Type() const override { return m_type; }
+
+    std::optional<LIB_STATUS> LoadOne( LIB_DATA* aLib ) override { return std::nullopt; }
+
+    int Loaded() const { return m_loaded.load(); }
+
+protected:
+    std::map<wxString, LIB_DATA>& globalLibs() override { return m_globalLibs; }
+    std::map<wxString, LIB_DATA>& globalLibs() const override { return m_globalLibs; }
+    std::shared_mutex&            globalLibsMutex() override { return m_globalLibsMutex; }
+    std::shared_mutex&            globalLibsMutex() const override { return m_globalLibsMutex; }
+
+    void enumerateLibrary( LIB_DATA* aLib, const wxString& aUri ) override
+    {
+        std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+        ++m_loaded;
+    }
+
+    LIBRARY_RESULT<IO_BASE*> createPlugin( const LIBRARY_TABLE_ROW* row ) override { return new FAKE_IO(); }
+
+    IO_BASE* plugin( const LIB_DATA* aRow ) override { return aRow->plugin.get(); }
+
+private:
+    LIBRARY_TABLE_TYPE                   m_type;
+    std::atomic<int>                     m_loaded{ 0 };
+    mutable std::map<wxString, LIB_DATA> m_globalLibs;
+    mutable std::shared_mutex            m_globalLibsMutex;
+};
+
+} // namespace
+
+
+BOOST_AUTO_TEST_CASE( AbortReachesAdapterQueuedBehindAnother )
+{
+    KI_TEST::SCOPED_TEMP_DIR dir( "kicad_qa_abort_queued_adapter" );
+
+    {
+        std::ofstream proFile( dir.Path() / "abort.kicad_pro" );
+        proFile << R"({ "meta": { "filename": "abort.kicad_pro", "version": 3 } })";
+    }
+
+    SETTINGS_MANAGER& settings = Pgm().GetSettingsManager();
+    BOOST_REQUIRE( settings.LoadProject( dir.ChildPathStr( wxS( "abort.kicad_pro" ) ) ) );
+
+    // Matches the worker cap in asyncLoadLocked(), and gives each busy worker 2 s of libraries
+    thread_pool& tp = GetKiCadThreadPool();
+    const size_t poolSize = tp.get_thread_count();
+    const size_t busyWorkers = poolSize > 2 ? poolSize - 2 : 1;
+    const int    busyLibraries = static_cast<int>( busyWorkers ) * 200;
+
+    {
+        LIBRARY_MANAGER manager;
+
+        for( auto [type, count] :
+             { std::pair( LIBRARY_TABLE_TYPE::SYMBOL, 4 ), std::pair( LIBRARY_TABLE_TYPE::FOOTPRINT, busyLibraries ) } )
+        {
+            LIBRARY_TABLE* table = manager.Table( type, LIBRARY_TABLE_SCOPE::PROJECT ).value();
+
+            for( int ii = 0; ii < count; ++ii )
+            {
+                LIBRARY_TABLE_ROW& row = table->InsertRow();
+                row.SetNickname( wxString::Format( wxS( "lib%d" ), ii ) );
+                row.SetType( wxS( "KiCad" ) );
+                row.SetURI( wxString::Format( wxS( "/nowhere/lib%d" ), ii ) );
+            }
+
+            manager.RegisterAdapter( type, std::make_unique<SLOW_LIBRARY_ADAPTER>( manager, type ) );
+        }
+
+        auto& queued = static_cast<SLOW_LIBRARY_ADAPTER&>( *manager.Adapter( LIBRARY_TABLE_TYPE::SYMBOL ).value() );
+        auto& busy = static_cast<SLOW_LIBRARY_ADAPTER&>( *manager.Adapter( LIBRARY_TABLE_TYPE::FOOTPRINT ).value() );
+
+        // Hold the threads the busy adapter leaves free, so the other adapter's workers can only queue, but no
+        // more, so threads freed by finished busy workers stay free and the abort cannot hang
+        std::atomic<size_t> started = 0;
+        std::atomic<bool>   release = false;
+
+        busy.AsyncLoad();
+
+        for( size_t ii = busyWorkers; ii < poolSize; ++ii )
+        {
+            tp.detach_task(
+                    [&started, &release]()
+                    {
+                        ++started;
+
+                        while( !release.load() )
+                            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+                    } );
+        }
+
+        while( started.load() < poolSize - busyWorkers
+               || ( tp.get_tasks_running() < poolSize && busy.Loaded() < busyLibraries ) )
+        {
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        }
+
+        queued.AsyncLoad();
+        manager.AbortAsyncLoads();
+        release.store( true );
+        tp.wait();
+
+        BOOST_TEST_MESSAGE( busy.Loaded() << " of " << busyLibraries << " libraries loaded before the abort" );
+        BOOST_CHECK_LT( busy.Loaded(), busyLibraries );
+    }
+
+    settings.UnloadProject( &settings.Prj(), false );
+}
+
+
 /**
  * Regression test for the PCM auto-remove identification predicate. Rows inserted by
  * the PCM traverser reference `${KICADn_3RD_PARTY}` directly, so matching on the URI
@@ -319,6 +573,8 @@ BOOST_AUTO_TEST_CASE( IsPcmManagedRow_URITemplateMatching )
           wxS( "Legacy versioned 3RD_PARTY template should still match the wildcard" ) },
         { wxS( "${KICAD10_3RD_PARTY}/footprints/bar/bar.pretty" ), true,
           wxS( "Footprint library using 3RD_PARTY template should match" ) },
+        { wxS( "${KICAD10_3RD_PARTY}/design_blocks/baz/baz.kicad_blocks" ), true,
+          wxS( "Design block library using 3RD_PARTY template should match" ) },
         { wxS( "${KICAD_USER_LIB}/symbols/test.kicad_sym" ), false,
           wxS( "Row using a different env var must not be flagged as PCM-managed" ) },
         { wxS( "${KIPRJMOD}/libs/local.kicad_sym" ), false,
@@ -329,6 +585,32 @@ BOOST_AUTO_TEST_CASE( IsPcmManagedRow_URITemplateMatching )
           wxS( "Malformed empty var name must not match" ) },
         { wxS( "${KICAD10_3RD_PARTY_EXTRA}/foo" ), false,
           wxS( "Similar-but-different var name must not match" ) },
+        // Issue #23476: a user who repurposes KICADn_3RD_PARTY to point at their own
+        // library collection adds libraries directly under that root (no PCM category
+        // folder). Such rows must not be treated as PCM-managed or auto-remove deletes
+        // them.
+        { wxS( "${KICAD10_3RD_PARTY}/mylib.kicad_sym" ), false,
+          wxS( "User library directly under repurposed 3RD_PARTY root must not match" ) },
+        { wxS( "${KICAD10_3RD_PARTY}/MyLibs/mylib.kicad_sym" ), false,
+          wxS( "User library under a non-PCM subfolder of 3RD_PARTY must not match" ) },
+        { wxS( "${KICAD10_3RD_PARTY}/eagle/imported.pretty" ), false,
+          wxS( "User footprint library under a non-PCM subfolder must not match" ) },
+        { wxS( "${KICAD10_3RD_PARTY}/symbols" ), false,
+          wxS( "3RD_PARTY/symbols with no nested package must not match" ) },
+        { wxS( "${KICAD10_3RD_PARTY}/symbols/mylib.kicad_sym" ), false,
+          wxS( "User symbol library directly in symbols folder (no package level) must not match" ) },
+        { wxS( "${KICAD10_3RD_PARTY}symbols/foo/foo.kicad_sym" ), false,
+          wxS( "Missing separator after env var must not match" ) },
+        { wxS( "${KICAD10_3RD_PARTY}/design_blocks/baz/baz.kicad_dbl" ), false,
+          wxS( "Wrong design-block library extension must not match" ) },
+        { wxS( "${KICAD10_3RD_PARTY}/symbols/foo/foo.txt" ), false,
+          wxS( "Non-library file in PCM symbols tree must not match" ) },
+        { wxS( "${KICAD10_3RD_PARTY}\\symbols\\foo\\foo.kicad_sym" ), false,
+          wxS( "Backslash-separated URI is never emitted by PCM and must not match" ) },
+        { wxS( "${KICAD10_3RD_PARTY}/symbols//foo.kicad_sym" ), false,
+          wxS( "Empty package-id component must not match" ) },
+        { wxS( "${KICAD10_3RD_PARTY}/symbols/foo/.kicad_sym" ), false,
+          wxS( "Extension-only leaf with empty library stem must not match" ) },
     };
 
     for( const CASE& c : cases )
@@ -354,7 +636,9 @@ BOOST_AUTO_TEST_CASE( ReadOnlyTable )
     fn.AppendDir( "libraries" );
     fn.SetName( "sym-lib-table" );
 
-    wxFileName tmpFn = wxFileName::CreateTempFileName( "kicad_test_ro_" );
+    KI_TEST::SCOPED_TEMP_DIR tempDir( "kicad_test_ro_table" );
+    wxFileName               tmpFn = tempDir.CreateChildFileStr( "sym-lib-table" );
+
     wxCopyFile( fn.GetFullPath(), tmpFn.GetFullPath() );
 
     // Verify a writable table is not read-only
@@ -390,6 +674,164 @@ BOOST_AUTO_TEST_CASE( ReadOnlyTable )
     // Clean up
     tmpFn.SetPermissions( wxS_IRUSR | wxS_IWUSR );
     wxRemoveFile( tmpFn.GetFullPath() );
+}
+
+
+/**
+ * Regression test for a new project-scope library not appearing in the symbol editor
+ * library tree until KiCad was restarted.
+ *
+ * A project with no sym-lib-table has no table on disk, so the manager builds one on demand
+ * for a path that does not exist. The table constructor treats a missing file as a parse
+ * failure and flags the table invalid, and Rows() drops every row of an invalid table. A
+ * library added to such a project was written to disk but stayed invisible to everything
+ * that enumerates rows, which is why it only turned up after a restart.
+ */
+BOOST_AUTO_TEST_CASE( RowsAddedToANewProjectTableAreEnumerated )
+{
+    std::error_code       ec;
+    std::filesystem::path dir =
+            std::filesystem::temp_directory_path( ec ) / std::filesystem::path( "kicad_qa_new_project_table" );
+
+    std::filesystem::remove_all( dir, ec );
+    std::filesystem::create_directories( dir, ec );
+
+    std::filesystem::path proPath = dir / "new_project.kicad_pro";
+
+    {
+        std::ofstream proFile( proPath );
+        proFile << R"({ "meta": { "filename": "new_project.kicad_pro", "version": 3 } })";
+    }
+
+    SETTINGS_MANAGER& settings = Pgm().GetSettingsManager();
+    BOOST_REQUIRE( settings.LoadProject( wxString( proPath.string() ) ) );
+
+    wxFileName tableFile( wxString( ( dir / "sym-lib-table" ).string() ) );
+    BOOST_REQUIRE( !tableFile.FileExists() );
+
+    LIBRARY_MANAGER manager;
+
+    std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_SCOPE::PROJECT );
+    BOOST_REQUIRE( optTable.has_value() );
+
+    LIBRARY_TABLE*     table = optTable.value();
+    LIBRARY_TABLE_ROW& row = table->InsertRow();
+
+    row.SetNickname( wxS( "NewLib" ) );
+    row.SetURI( wxS( "${KIPRJMOD}/NewLib.kicad_sym" ) );
+    row.SetType( wxS( "KiCad" ) );
+
+    auto projectRowCount = [&]() -> size_t
+    {
+        return manager.Rows( LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_SCOPE::PROJECT ).size();
+    };
+
+    BOOST_CHECK_MESSAGE( projectRowCount() == 1,
+                         "A library added to a project with no library table must be visible to "
+                         "Rows(), which is what fills the library tree" );
+
+    BOOST_REQUIRE( table->Save().has_value() );
+    BOOST_CHECK_EQUAL( projectRowCount(), 1 );
+
+    settings.UnloadProject( &settings.Prj(), false );
+    std::filesystem::remove_all( dir, ec );
+}
+
+
+BOOST_AUTO_TEST_CASE( TableFileCreatedAfterLoadIsNotOverwritten )
+{
+    std::error_code       ec;
+    std::filesystem::path dir =
+            std::filesystem::temp_directory_path( ec ) / std::filesystem::path( "kicad_qa_stale_project_table" );
+
+    std::filesystem::remove_all( dir, ec );
+    std::filesystem::create_directories( dir, ec );
+
+    std::filesystem::path proPath = dir / "stale_table.kicad_pro";
+
+    {
+        std::ofstream proFile( proPath );
+        proFile << R"({ "meta": { "filename": "stale_table.kicad_pro", "version": 3 } })";
+    }
+
+    SETTINGS_MANAGER& settings = Pgm().GetSettingsManager();
+    BOOST_REQUIRE( settings.LoadProject( wxString( proPath.string() ) ) );
+
+    LIBRARY_MANAGER manager;
+
+    std::optional<LIBRARY_TABLE*> model = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_SCOPE::PROJECT );
+    BOOST_REQUIRE( model.has_value() );
+    BOOST_REQUIRE( model.value()->Rows().empty() );
+
+    std::filesystem::path source =
+            std::filesystem::path( KI_TEST::GetTestDataRootDir() ) / "libraries" / "sym-lib-table";
+    std::filesystem::path tablePath = dir / "sym-lib-table";
+
+    std::filesystem::copy_file( source, tablePath, ec );
+    BOOST_REQUIRE( !ec );
+
+    size_t fileRows = LIBRARY_TABLE( wxFileName( wxString( tablePath.string() ) ), LIBRARY_TABLE_SCOPE::PROJECT,
+                                     LIBRARY_TABLE_TYPE::SYMBOL )
+                              .Rows()
+                              .size();
+    BOOST_REQUIRE( fileRows > 0 );
+
+    // A save from the stale table must not replace the file that appeared after it was loaded
+    BOOST_CHECK( !model.value()->Save().has_value() );
+    BOOST_CHECK_EQUAL( std::filesystem::file_size( tablePath ), std::filesystem::file_size( source ) );
+
+    manager.ReloadChangedTables( LIBRARY_TABLE_TYPE::SYMBOL );
+
+    model = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_SCOPE::PROJECT );
+    BOOST_REQUIRE( model.has_value() );
+    BOOST_CHECK_EQUAL( model.value()->Rows().size(), fileRows );
+
+    // The table's own writes must not look like outside changes
+    LIBRARY_TABLE_ROW& row = model.value()->InsertRow();
+    row.SetNickname( wxS( "Added" ) );
+    row.SetURI( wxS( "${KIPRJMOD}/Added.kicad_sym" ) );
+    row.SetType( wxS( "KiCad" ) );
+
+    BOOST_CHECK( model.value()->Save().has_value() );
+    BOOST_CHECK( model.value()->Save().has_value() );
+    BOOST_CHECK( !model.value()->DiskChanged() );
+
+    settings.UnloadProject( &settings.Prj(), false );
+    std::filesystem::remove_all( dir, ec );
+}
+
+
+BOOST_AUTO_TEST_CASE( GlobalTableFileVanishedAfterLoadLeavesAnEmptyTable )
+{
+    const wxString tablePath = LIBRARY_MANAGER::DefaultGlobalTablePath( LIBRARY_TABLE_TYPE::SYMBOL );
+
+    wxFFile  in( tablePath, wxT( "rb" ) );
+    wxString contents;
+
+    BOOST_REQUIRE( in.IsOpened() && in.ReadAll( &contents ) );
+    in.Close();
+
+    struct RESTORE
+    {
+        wxString path;
+        wxString contents;
+
+        ~RESTORE()
+        {
+            wxFFile out( path, wxT( "wb" ) );
+            out.Write( contents );
+        }
+    } restore{ tablePath, contents };
+
+    LIBRARY_MANAGER manager;
+    manager.LoadGlobalTables();
+    BOOST_REQUIRE( manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_SCOPE::GLOBAL ).has_value() );
+
+    BOOST_REQUIRE( wxRemoveFile( tablePath ) );
+    manager.ReloadChangedTables( LIBRARY_TABLE_TYPE::SYMBOL );
+
+    BOOST_CHECK_MESSAGE( manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_SCOPE::GLOBAL ).has_value(),
+                         "A global table whose file vanished must stay available, the dialogs need one to edit" );
 }
 
 
@@ -432,6 +874,247 @@ BOOST_AUTO_TEST_CASE( LibOverrideSettings )
     BOOST_REQUIRE( settings->m_LibOverrides.count( tablePath ) == 1 );
     manager.SetLibOverride( tablePath, nickname1, false, false );
     BOOST_REQUIRE( settings->m_LibOverrides.count( tablePath ) == 0 );
+}
+
+
+/**
+ * Regression test for https://gitlab.com/kicad/code/kicad/-/issues/24626.
+ *
+ * When KiCad ships no stock design-block-lib-table, CreateGlobalTable must produce a valid
+ * empty table rather than a table with a dangling row pointing at the missing file.
+ */
+BOOST_AUTO_TEST_CASE( CreateGlobalTableEmptyWhenNoStockTable )
+{
+    wxFileName stockPath( LIBRARY_MANAGER::StockTablePath( LIBRARY_TABLE_TYPE::DESIGN_BLOCK ) );
+
+    if( stockPath.IsFileReadable() )
+    {
+        BOOST_TEST_MESSAGE( "Skipping: stock design-block-lib-table exists; test only applies when "
+                            "no stock table is installed" );
+        return;
+    }
+
+    const wxString tablePath =
+            LIBRARY_MANAGER::DefaultGlobalTablePath( LIBRARY_TABLE_TYPE::DESIGN_BLOCK );
+
+    // RAII guard: restore the global table file to its original state after the test.
+    struct FILE_RESTORE
+    {
+        wxString path;
+        bool     existed = false;
+        wxString contents;
+
+        explicit FILE_RESTORE( const wxString& aPath ) : path( aPath )
+        {
+            existed = wxFileName::FileExists( path );
+
+            if( existed )
+            {
+                wxFFile in( path, wxT( "rb" ) );
+                in.ReadAll( &contents );
+            }
+        }
+
+        ~FILE_RESTORE()
+        {
+            if( existed )
+            {
+                wxFFile out( path, wxT( "wb" ) );
+                out.Write( contents );
+            }
+            else if( wxFileName::FileExists( path ) )
+            {
+                wxRemoveFile( path );
+            }
+        }
+    } restore( tablePath );
+
+    BOOST_REQUIRE( LIBRARY_MANAGER::CreateGlobalTable( LIBRARY_TABLE_TYPE::DESIGN_BLOCK, true ) );
+
+    LIBRARY_TABLE reloaded( wxFileName( tablePath ), LIBRARY_TABLE_SCOPE::GLOBAL );
+
+    BOOST_REQUIRE( reloaded.IsOk() );
+    BOOST_CHECK_MESSAGE( reloaded.Rows().empty(),
+                         "CreateGlobalTable must not write a dangling row when the stock table is absent" );
+}
+
+
+/**
+ * The stock-table reference URI written into a freshly created global table must only use the
+ * env-var token when the template-dir variable is defined externally (the relocatable-install
+ * case from https://gitlab.com/kicad/code/kicad/-/issues/23081). When the variable is at its
+ * built-in default the standard, resolved absolute path is preserved.
+ */
+BOOST_AUTO_TEST_CASE( StockTableReferenceURIHonorsExternalDefinition )
+{
+    const wxString templateVar = ENV_VAR::GetVersionedEnvVarName( wxS( "TEMPLATE_DIR" ) );
+
+    // Preserve and restore the original entry so neighbouring tests are unaffected.
+    KI_TEST::SCOPED_PGM_ENV_VAR envVarGuard( templateVar, wxEmptyString );
+
+    for( LIBRARY_TABLE_TYPE type : { LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_TYPE::FOOTPRINT,
+                                     LIBRARY_TABLE_TYPE::DESIGN_BLOCK } )
+    {
+        ENV_VAR_ITEM& entry = envVarGuard.GetItem();
+
+        entry.SetDefinedExternally( false );
+        BOOST_CHECK_EQUAL( LIBRARY_MANAGER::StockTableReferenceURI( type ),
+                           LIBRARY_MANAGER::StockTablePath( type ) );
+
+        entry.SetDefinedExternally( true );
+        BOOST_CHECK_EQUAL( LIBRARY_MANAGER::StockTableReferenceURI( type ),
+                           LIBRARY_MANAGER::StockTableTokenizedURI( type ) );
+    }
+}
+
+
+/// Builds an in-memory symbol library table seeded with the given user rows.
+static LIBRARY_TABLE makeImportedSymbolTable( const std::vector<std::pair<wxString, wxString>>& aUserRows )
+{
+    LIBRARY_TABLE table( true, wxEmptyString, LIBRARY_TABLE_SCOPE::GLOBAL );
+    table.SetType( LIBRARY_TABLE_TYPE::SYMBOL );
+
+    for( const auto& [nickname, uri] : aUserRows )
+    {
+        LIBRARY_TABLE_ROW& row = table.InsertRow();
+        row.SetNickname( nickname );
+        row.SetURI( uri );
+        row.SetType( wxS( "KiCad" ) );
+    }
+
+    return table;
+}
+
+
+static size_t countChainedKiCadRows( const LIBRARY_TABLE& aTable )
+{
+    return std::ranges::count_if( aTable.Rows(),
+            []( const LIBRARY_TABLE_ROW& aRow )
+            {
+                return aRow.Type() == LIBRARY_TABLE_ROW::TABLE_TYPE_NAME
+                       && aRow.Nickname() == wxS( "KiCad" );
+            } );
+}
+
+
+/**
+ * Regression test for issue 24594. A user who removed every built-in KiCad library in the
+ * previous version selected "Import tables" + "Migrate built-in libraries"; migration must not
+ * silently add the stock libraries back into their table.
+ */
+BOOST_AUTO_TEST_CASE( MigrateBuiltInLibraries_NoStockRefsAddsNothing )
+{
+    const wxString stockPath = wxS( "${KICAD10_SYMBOL_DIR}/sym-lib-table" );
+
+    LIBRARY_TABLE table = makeImportedSymbolTable( {
+        { wxS( "MyParts" ),   wxS( "${KIPRJMOD}/../libs/MyParts.kicad_sym" ) },
+        { wxS( "MyPassives" ), wxS( "/home/user/kicad/MyPassives.kicad_sym" ) },
+    } );
+
+    const size_t rowsBefore = table.Rows().size();
+
+    bool modified = STARTWIZARD_PROVIDER_LIBRARIES::MigrateBuiltInLibraries(
+            table, LIBRARY_TABLE_TYPE::SYMBOL, stockPath, true );
+
+    BOOST_CHECK_MESSAGE( !modified, "Table with no stock references should not be modified" );
+    BOOST_CHECK_EQUAL( table.Rows().size(), rowsBefore );
+    BOOST_CHECK_EQUAL( countChainedKiCadRows( table ), 0u );
+}
+
+
+/// Direct stock rows are removed and replaced by a single chained reference to the latest stock.
+BOOST_AUTO_TEST_CASE( MigrateBuiltInLibraries_DirectStockRowsBecomeChained )
+{
+    const wxString stockPath = wxS( "${KICAD10_SYMBOL_DIR}/sym-lib-table" );
+
+    LIBRARY_TABLE table = makeImportedSymbolTable( {
+        { wxS( "Device" ),  wxS( "${KICAD9_SYMBOL_DIR}/Device.kicad_sym" ) },
+        { wxS( "MyParts" ), wxS( "${KIPRJMOD}/../libs/MyParts.kicad_sym" ) },
+    } );
+
+    bool modified = STARTWIZARD_PROVIDER_LIBRARIES::MigrateBuiltInLibraries(
+            table, LIBRARY_TABLE_TYPE::SYMBOL, stockPath, true );
+
+    BOOST_CHECK( modified );
+    BOOST_CHECK_EQUAL( countChainedKiCadRows( table ), 1u );
+
+    // The user's own row must survive and the direct stock row must be gone.
+    BOOST_CHECK( table.Row( wxS( "MyParts" ) ).has_value() );
+    BOOST_CHECK( !table.Row( wxS( "Device" ) ).has_value() );
+}
+
+
+/// An existing chained reference is repointed at the latest stock without a second one being added.
+BOOST_AUTO_TEST_CASE( MigrateBuiltInLibraries_ChainedRowMigratedInPlace )
+{
+    const wxString stockPath = wxS( "${KICAD10_SYMBOL_DIR}/sym-lib-table" );
+
+    LIBRARY_TABLE table( true, wxEmptyString, LIBRARY_TABLE_SCOPE::GLOBAL );
+    table.SetType( LIBRARY_TABLE_TYPE::SYMBOL );
+
+    LIBRARY_TABLE_ROW& chained = table.InsertRow();
+    chained.SetType( LIBRARY_TABLE_ROW::TABLE_TYPE_NAME );
+    chained.SetNickname( wxS( "KiCad" ) );
+    chained.SetURI( wxS( "${KICAD9_SYMBOL_DIR}/sym-lib-table" ) );
+
+    LIBRARY_TABLE_ROW& mine = table.InsertRow();
+    mine.SetNickname( wxS( "MyParts" ) );
+    mine.SetURI( wxS( "${KIPRJMOD}/../libs/MyParts.kicad_sym" ) );
+    mine.SetType( wxS( "KiCad" ) );
+
+    bool modified = STARTWIZARD_PROVIDER_LIBRARIES::MigrateBuiltInLibraries(
+            table, LIBRARY_TABLE_TYPE::SYMBOL, stockPath, true );
+
+    BOOST_CHECK( modified );
+    BOOST_CHECK_EQUAL( countChainedKiCadRows( table ), 1u );
+
+    auto migrated = table.Row( wxS( "KiCad" ) );
+    BOOST_REQUIRE( migrated.has_value() );
+    BOOST_CHECK_EQUAL( ( *migrated )->URI(), stockPath );
+}
+
+
+/**
+ * Regression test: quoted table values must round-trip through the writer's escaping.
+ *
+ * LIBRARY_TABLE::Format emits descriptions through OUTPUTFORMATTER::Quotes, which
+ * escapes backslash, quote, newline and carriage return. The grammar used to terminate
+ * a quoted string at the first quote with no escape handling, and the parser action
+ * stripped the quotes without unescaping, so a description containing a quote (or a
+ * newline) was written correctly but could never be read back.
+ */
+BOOST_AUTO_TEST_CASE( QuotedTextRoundTripsEscapes )
+{
+    LIBRARY_TABLE_PARSER parser;
+
+    const std::string escaped =
+            "(sym_lib_table (lib (name \"x\") (descr \"say \\\"hi\\\"\\\\line1\\nline2\\r\")))";
+
+    tl::expected<LIBRARY_TABLE_IR, LIBRARY_PARSE_ERROR> result = parser.ParseBuffer( escaped );
+    BOOST_REQUIRE( result.has_value() );
+    BOOST_REQUIRE_EQUAL( result->rows.size(), 1 );
+    BOOST_CHECK_EQUAL( result->rows[0].description, "say \"hi\"\\line1\nline2\r" );
+
+    // Round-trip: format the parsed value back out and parse it again.
+    LIBRARY_TABLE table( true, wxEmptyString, LIBRARY_TABLE_SCOPE::GLOBAL );
+    table.SetType( LIBRARY_TABLE_TYPE::SYMBOL );
+
+    LIBRARY_TABLE_ROW& row = table.InsertRow();
+    row.SetNickname( wxS( "x" ) );
+    row.SetType( wxS( "KiCad" ) );
+    row.SetURI( wxS( "${KIPRJMOD}/x.kicad_sym" ) );
+    row.SetDescription( wxS( "say \"hi\"\\line1\nline2\r" ) );
+
+    STRING_FORMATTER formatter;
+    table.Format( &formatter );
+
+    tl::expected<LIBRARY_TABLE_IR, LIBRARY_PARSE_ERROR> reparsed =
+            parser.ParseBuffer( formatter.GetString() );
+    BOOST_REQUIRE_MESSAGE( reparsed.has_value(),
+                           "a formatted table containing escaped quotes/newlines must re-parse" );
+
+    if( reparsed.has_value() && !reparsed->rows.empty() )
+        BOOST_CHECK_EQUAL( reparsed->rows[0].description, row.Description() );
 }
 
 

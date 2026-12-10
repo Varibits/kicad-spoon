@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -30,13 +26,15 @@
  *        (locale handling)
  */
 
+#include <wx/app.h>
+#include <wx/dialog.h>
+#include <wx/eventfilter.h>
 #include <wx/html/htmlwin.h>
 #include <wx/fs_zip.h>
 #include <wx/dir.h>
 #include <wx/filename.h>
 #include <wx/msgdlg.h>
 #include <wx/propgrid/propgrid.h>
-#include <wx/snglinst.h>
 #include <wx/stdpaths.h>
 #include <wx/sysopt.h>
 #include <wx/filedlg.h>
@@ -44,15 +42,26 @@
 #include <wx/tooltip.h>
 
 #include <advanced_config.h>
+#include <api/api_plugin_manager.h>
+#include <api/api_server.h>
+#include <api/python_manager.h>
+#include <mdw/client/mdw_client.h>
+#include <mdw/client/mdw_library_sources.h>
+#include <mdw/client/mdw_op.h>
+#include <mdw/client/mdw_revision_copy.h>
+#include <mdw/mdw_framework.h>
 #include <app_monitor.h>
 #include <background_jobs_monitor.h>
+#include <bitmap_store.h>
 #include <bitmaps.h>
 #include <build_version.h>
 #include <common.h>
+#include <database/access_fast_exit.h>
 #include <confirm.h>
 #include <core/arraydim.h>
 #include <id.h>
 #include <kicad_curl/kicad_curl.h>
+#include <kiplatform/app.h>
 #include <kiplatform/policy.h>
 #include <libraries/library_manager.h>
 #include <macros.h>
@@ -61,6 +70,7 @@
 #include <pgm_base.h>
 #include <design_block_library_adapter.h>
 #include <policy_keys.h>
+#include <scoped_set_reset.h>
 #include <settings/common_settings.h>
 #include <settings/settings_manager.h>
 #include <string_utils.h>
@@ -69,13 +79,8 @@
 #include <trace_helpers.h>
 
 #include <widgets/kistatusbar.h>
+#include <widgets/mdw_member_index.h>
 #include <widgets/wx_splash.h>
-
-#ifdef KICAD_IPC_API
-#include <api/api_plugin_manager.h>
-#include <api/api_server.h>
-#include <api/python_manager.h>
-#endif
 
 #ifdef _MSC_VER
 #include <winrt/base.h>
@@ -114,6 +119,7 @@ LANGUAGE_DESCR LanguagesList[] =
     { wxLANGUAGE_CROATIAN,   ID_LANGUAGE_CROATIAN,   wxT( "Hrvatski" ), true },
     { wxLANGUAGE_KOREAN,     ID_LANGUAGE_KOREAN,     wxT( "한국어"),       true },
     { wxLANGUAGE_ITALIAN,    ID_LANGUAGE_ITALIAN,    wxT( "Italiano" ), true },
+    { wxLANGUAGE_LAOTHIAN,   ID_LANGUAGE_LAOTHIAN,   wxT( "ພາສາລາວ" ), true  },
     { wxLANGUAGE_LATVIAN,    ID_LANGUAGE_LATVIAN,    wxT( "Latviešu" ), true },
     { wxLANGUAGE_LITHUANIAN, ID_LANGUAGE_LITHUANIAN, wxT( "Lietuvių" ), true },
     { wxLANGUAGE_HUNGARIAN,  ID_LANGUAGE_HUNGARIAN,  wxT( "Magyar" ),   true },
@@ -159,6 +165,7 @@ PGM_BASE::PGM_BASE()
     m_locale = nullptr;
     m_Printing = false;
     m_Quitting = false;
+    m_sessionEnding = false;
     m_argcUtf8 = 0;
     m_argvUtf8 = nullptr;
     m_splash = nullptr;
@@ -189,15 +196,34 @@ PGM_BASE::~PGM_BASE()
 
 void PGM_BASE::Destroy()
 {
+    // The preload reads the design block libraries, so it has to stop before they go
+    if( m_libraryPreloadReturn.valid() )
+    {
+        if( m_libraryPreloadGate.IsRunning() )
+            m_libraryPreloadAbort.store( true );
+
+        m_libraryPreloadReturn.wait();
+    }
+
+    // Freeing thousands of cached libraries one item at a time would hold up the exit for seconds
+    if( m_library_manager )
+        m_library_manager->LeakCachesAtExit();
+
+    // Clean up library IO plugins before static destruction
+    m_library_manager.reset();
+
     KICAD_CURL::Cleanup();
 
     APP_MONITOR::SENTRY::Instance()->Cleanup();
 
-    m_pgm_checker.reset();
-
 #ifdef _MSC_VER
     winrt::uninit_apartment();
 #endif
+
+    // A project that failed to unload still holds its lock, and removing the lock file during
+    // static destruction would run after wxWidgets has torn down its filename conversion.
+    if( m_settings_manager )
+        m_settings_manager->ReleaseProjectLocks();
 
     // Shut down the thread pool explicitly here, before static destruction begins.
     // On macOS, if the thread pool destructor runs during static destruction
@@ -208,10 +234,181 @@ void PGM_BASE::Destroy()
 }
 
 
+void PGM_BASE::ExitIfTeardownUnsafe()
+{
+    ExitFastIfAccessWorkerAbandoned( m_runResult );
+
+    if( m_mdw_abandoned || MdwRevisionSweepRunning() )
+        KIPLATFORM::APP::TerminateWithCode( m_runResult );
+}
+
+
 wxApp& PGM_BASE::App()
 {
     wxASSERT( wxTheApp );
     return *wxTheApp;
+}
+
+
+MDW_FRAMEWORK* PGM_BASE::MdwFrameworkOrNull() const
+{
+    // Setup builds the framework while integration is off, so being built does not make it on
+    return m_mdw_enabled.load() ? m_mdw_live.load() : nullptr;
+}
+
+
+void PGM_BASE::SetMdwEnabled( bool aEnabled )
+{
+    m_mdw_enabled.store( aEnabled );
+
+    // Another process's client workers serve its team libraries, and nothing there would restart them
+    if( !m_mdw_host )
+        return;
+
+    if( aEnabled )
+        StartMdwFramework();
+    else
+        stopMdwFramework();
+}
+
+
+void PGM_BASE::HostMdwFramework()
+{
+    m_mdw_host = true;
+
+    if( MdwEnabled() )
+    {
+        StartMdwFramework();
+        MDW_SETUP::SweepDeadCopies();
+    }
+}
+
+
+MDW_FRAMEWORK* PGM_BASE::StartMdwFramework()
+{
+    // Setup may start it from a pool thread while the client worker reads it
+    std::lock_guard<std::mutex> lock( m_mdw_mutex );
+
+    // A stop in progress would close the new framework's client workers under it
+    if( !m_mdw_framework && m_mdw_host && !m_mdw_stopping )
+    {
+        // A program that stopped its workers takes client work again only once it has a framework anew
+        MdwStartWorkers();
+        m_mdw_framework = std::make_unique<MDW_FRAMEWORK>();
+        MDW_CLIENT::Get().Listen( *m_mdw_framework );
+
+        // A 5 s reap check, not a round trip. A respawned backend gets 8 s to handshake once the
+        // restart policy's backoff has been waited out
+        m_mdw_framework->WatchBackends( 5000, 8000 );
+        m_mdw_live.store( m_mdw_framework.get() );
+    }
+
+    return m_mdw_framework.get();
+}
+
+
+MDW_FRAMEWORK_LEASE PGM_BASE::LeaseMdwFramework( bool aGated )
+{
+    MDW_FRAMEWORK_LEASE lease;
+
+    if( aGated && !MdwFrameworkOrNull() )
+        return lease;
+
+    std::lock_guard<std::mutex> lock( m_mdw_mutex );
+
+    if( MDW_FRAMEWORK* framework = m_mdw_live.load() )
+    {
+        ++m_mdw_leases;
+        lease.m_pgm = this;
+        lease.m_framework = framework;
+    }
+
+    return lease;
+}
+
+
+MDW_FRAMEWORK_LEASE::MDW_FRAMEWORK_LEASE( MDW_FRAMEWORK_LEASE&& aOther ) noexcept :
+        m_pgm( std::exchange( aOther.m_pgm, nullptr ) ),
+        m_framework( std::exchange( aOther.m_framework, nullptr ) )
+{
+}
+
+
+MDW_FRAMEWORK_LEASE::~MDW_FRAMEWORK_LEASE()
+{
+    if( !m_pgm )
+        return;
+
+    std::lock_guard<std::mutex> lock( m_pgm->m_mdw_mutex );
+
+    if( --m_pgm->m_mdw_leases == 0 )
+        m_pgm->m_mdw_drained.notify_all();
+}
+
+
+void PGM_BASE::DestroyMdwFramework()
+{
+    MDW_MEMBER_INDEX::Shutdown();
+
+    {
+        std::lock_guard<std::mutex> lock( m_mdw_mutex );
+        m_mdw_host = false;
+    }
+
+    stopMdwFramework();
+}
+
+
+void PGM_BASE::stopMdwFramework()
+{
+    std::unique_ptr<MDW_FRAMEWORK> framework;
+
+    {
+        std::lock_guard<std::mutex> lock( m_mdw_mutex );
+        m_mdw_live.store( nullptr );
+        m_mdw_stopping = true;
+        framework = std::move( m_mdw_framework );
+    }
+
+    // Stopping the backends first fails the calls leaseholders wait on, and a framework leaked below has none
+    if( framework )
+        framework->Shutdown();
+
+    // Client workers resolve sources through the framework, so none may run past it
+    bool stopped = MdwStopWorkers( std::chrono::seconds( 5 ) );
+
+    bool abandoned = false;
+
+    {
+        std::lock_guard<std::mutex> lock( m_mdw_mutex );
+        abandoned = m_mdw_abandoned;
+    }
+
+    // A worker left running may still commit a copy. A sweep that outlives its wait abandons no worker, since
+    // ExitIfTeardownUnsafe() checks it at exit
+    if( stopped && !abandoned )
+        MdwSweepRevisionCopies( std::chrono::seconds( 5 ) );
+
+    // Destroyed unlocked, since its worker may still ask for it while it joins
+    {
+        std::unique_lock<std::mutex> lock( m_mdw_mutex );
+
+        // A lease held by a thread stuck behind the UI never returns, so its framework is left to a fast exit
+        if( !m_mdw_drained.wait_for( lock, std::chrono::seconds( 5 ),
+                                     [this]()
+                                     {
+                                         return m_mdw_leases == 0;
+                                     } ) )
+        {
+            MDW_FRAMEWORK* leaked = framework.release();
+            wxLogTrace( traceMdw, wxS( "Workspace framework %p still leased at shutdown" ), leaked );
+            stopped = false;
+        }
+
+        // A stop that left a thread running keeps the exit fast, whatever later stops manage
+        m_mdw_abandoned = m_mdw_abandoned || !stopped;
+        m_mdw_stopping = false;
+    }
 }
 
 
@@ -324,6 +521,27 @@ void PGM_BASE::HideSplash()
 }
 
 
+wxString PGM_BASE::DesktopAppIdForProgram( const wxString& aPgmName )
+{
+#if defined( __WXGTK__ ) && defined( KICAD_DESKTOP_APP_NAME )
+    // The prefix varies by build (regular, Flatpak, Nightly) and is supplied by CMake. The main
+    // manager keeps the bare app name; the other GUI apps are prefixed.
+    if( aPgmName == wxT( "kicad" ) )
+        return wxT( KICAD_DESKTOP_APP_NAME );
+
+    if( aPgmName == wxT( "eeschema" ) || aPgmName == wxT( "pcbnew" ) || aPgmName == wxT( "gerbview" )
+        || aPgmName == wxT( "pcb_calculator" ) )
+    {
+        // pcb_calculator installs as pcbcalculator to satisfy freedesktop naming rules.
+        wxString appName = aPgmName == wxT( "pcb_calculator" ) ? wxT( "pcbcalculator" ) : aPgmName;
+        return wxString( wxT( KICAD_DESKTOP_APP_PREFIX ) ) + wxT( "." ) + appName;
+    }
+#endif
+
+    return wxEmptyString;
+}
+
+
 bool PGM_BASE::InitPgm( bool aHeadless, bool aIsUnitTest )
 {
 #if defined( __WXMAC__ )
@@ -356,6 +574,10 @@ bool PGM_BASE::InitPgm( bool aHeadless, bool aIsUnitTest )
 
     wxInitAllImageHandlers();
 
+    // libpng warnings such as "iCCP: known incorrect sRGB profile" otherwise pop up for
+    // benign plugin and user images; load failures are still reported by the callers
+    wxImage::SetDefaultLoadFlags( wxImage::GetDefaultLoadFlags() & ~wxImage::Load_Verbose );
+
 #if !wxCHECK_VERSION( 3, 3, 0 )
     // Without this the wxPropertyGridManager segfaults on Windows.
     if( !wxPGGlobalVars )
@@ -370,23 +592,6 @@ bool PGM_BASE::InitPgm( bool aHeadless, bool aIsUnitTest )
         return false;
     }
 #endif
-
-    // Ensure the instance checker directory exists
-    // It should be globally writable because it is shared between all users on Linux, and so on a
-    // multi-user machine, other need to be able to access it to check for the lock files or make
-    // their own lock files.
-    wxString instanceCheckerDir = PATHS::GetInstanceCheckerPath();
-    PATHS::EnsurePathExists( instanceCheckerDir );
-    wxChmod( instanceCheckerDir,
-             wxPOSIX_USER_READ | wxPOSIX_USER_WRITE | wxPOSIX_USER_EXECUTE |
-             wxPOSIX_GROUP_READ | wxPOSIX_GROUP_WRITE | wxPOSIX_GROUP_EXECUTE |
-             wxPOSIX_OTHERS_READ | wxPOSIX_OTHERS_WRITE | wxPOSIX_OTHERS_EXECUTE );
-
-    wxString instanceCheckerName = wxString::Format( wxS( "%s-%s" ), pgm_name,
-                                                     GetMajorMinorVersion() );
-
-    m_pgm_checker = std::make_unique<wxSingleInstanceChecker>();
-    m_pgm_checker->Create( instanceCheckerName, instanceCheckerDir );
 
     // Init KiCad environment
     // the environment variable KICAD (if exists) gives the kicad path:
@@ -404,6 +609,17 @@ bool PGM_BASE::InitPgm( bool aHeadless, bool aIsUnitTest )
     // Init parameters for configuration
     App().SetVendorName(  wxT( "KiCad" ) );
     App().SetAppName( pgm_name );
+
+    m_desktopAppId = DesktopAppIdForProgram( pgm_name );
+
+#if defined( __WXGTK__ ) && defined( KICAD_DESKTOP_APP_NAME )
+    // On wx >= 3.3.1 wxGTK feeds the class name to gdk_wayland_window_set_application_id(),
+    // which lets Wayland compositors resolve the correct window icon and launch feedback. The
+    // X11 WM_CLASS is applied per window in EDA_BASE_FRAME instead, because wxGTK derives it
+    // from the (human-facing) app display name and would otherwise not match the launcher.
+    if( !m_desktopAppId.IsEmpty() )
+        App().SetClassName( m_desktopAppId );
+#endif
 
     // Analyze the command line & initialize the binary path
     wxString tmp;
@@ -430,9 +646,7 @@ bool PGM_BASE::InitPgm( bool aHeadless, bool aIsUnitTest )
     m_background_jobs_monitor = std::make_unique<BACKGROUND_JOBS_MONITOR>();
     m_notifications_manager = std::make_unique<NOTIFICATIONS_MANAGER>();
 
-#ifdef KICAD_IPC_API
     m_plugin_manager = std::make_unique<API_PLUGIN_MANAGER>( &App() );
-#endif
 
     // Our unit test mocks break if we continue
     // A bug caused InitPgm to terminate early in unit tests and the mocks are...simplistic
@@ -454,11 +668,9 @@ bool PGM_BASE::InitPgm( bool aHeadless, bool aIsUnitTest )
     // Load common settings from disk after setting up env vars
     GetSettingsManager().Load( commonSettings );
 
-#ifdef KICAD_IPC_API
     // If user doesn't have a saved Python interpreter, try (potentially again) to find one
     if( commonSettings->m_Api.python_interpreter.IsEmpty() )
         commonSettings->m_Api.python_interpreter = PYTHON_MANAGER::FindPythonInterpreter();
-#endif
 
     // Init user language *before* calling loadSettings, because
     // env vars could be incorrectly initialized on Linux
@@ -478,10 +690,8 @@ bool PGM_BASE::InitPgm( bool aHeadless, bool aIsUnitTest )
     // Need to create a project early for now (it can have an empty path for the moment)
     GetSettingsManager().LoadProject( "" );
 
-#ifdef KICAD_IPC_API
     if( commonSettings->m_Api.enable_server )
         m_plugin_manager->ReloadPlugins();
-#endif
 
     // This sets the maximum tooltip display duration to 10s (up from 5) but only affects
     // Windows as other platforms display tooltips while the mouse is not moving
@@ -494,6 +704,27 @@ bool PGM_BASE::InitPgm( bool aHeadless, bool aIsUnitTest )
     if( ADVANCED_CFG::GetCfg().m_UpdateUIEventInterval != 0 )
         wxUpdateUIEvent::SetUpdateInterval( ADVANCED_CFG::GetCfg().m_UpdateUIEventInterval );
 
+#if defined( __WXMSW__ ) || defined( __WXOSX__ )
+    // wx ends a session by closing the top window with an ordinary close event. Calling wx's handler
+    // here instead of Skip() keeps that close inside the flag's scope
+    if( !aHeadless )
+    {
+        App().Bind( wxEVT_QUERY_END_SESSION,
+                    [this]( wxCloseEvent& aEvent )
+                    {
+                        SCOPED_SET_RESET<bool> sessionEnding( m_sessionEnding, true );
+                        App().OnQueryEndSession( aEvent );
+                    } );
+
+        App().Bind( wxEVT_END_SESSION,
+                    [this]( wxCloseEvent& aEvent )
+                    {
+                        SCOPED_SET_RESET<bool> sessionEnding( m_sessionEnding, true );
+                        App().OnEndSession( aEvent );
+                    } );
+    }
+#endif
+
     // Now the application can safely start, show the splash screen
     if( !aHeadless )
         ShowSplash();
@@ -505,6 +736,7 @@ bool PGM_BASE::InitPgm( bool aHeadless, bool aIsUnitTest )
 void PGM_BASE::loadCommonSettings()
 {
     m_text_editor = GetCommonSettings()->m_System.text_editor;
+    m_mdw_enabled.store( GetCommonSettings()->m_Workspace.enable_integration );
 
     for( const std::pair<wxString, ENV_VAR_ITEM> it : GetCommonSettings()->m_Env.vars )
     {
@@ -727,10 +959,11 @@ void PGM_BASE::SetLanguagePath()
 #endif
     wxLocale::AddCatalogLookupPathPrefix( PATHS::GetLocaleDataPath() );
 
-    if( wxGetEnv( wxT( "KICAD_RUN_FROM_BUILD_DIR" ), nullptr ) )
+    if( PATHS::RunningFromBuildDir() )
     {
-        wxFileName fn( Pgm().GetExecutablePath() );
-        fn.RemoveLastDir();
+        // On macOS the executable path is the .app bundle, not the build root.
+        wxFileName fn;
+        fn.AssignDir( PATHS::GetStockDataPath( true ) );
         fn.AppendDir( wxT( "translation" ) );
         wxLocale::AddCatalogLookupPathPrefix( fn.GetPath() );
     }
@@ -886,11 +1119,8 @@ void PGM_BASE::WritePdfBrowserInfos()
 
 void PGM_BASE::PreloadDesignBlockLibraries( KIWAY* aKiway )
 {
-    // TODO(JE) much of this code can be shared across the 3 preloads
-    constexpr static int interval = 150;
-    constexpr static int timeLimit = 120000;
-
-    if( m_libraryPreloadInProgress.load() )
+    // A request while a preload runs makes it load again, so rows added since it started still load
+    if( !m_libraryPreloadGate.Enter() )
         return;
 
     m_libraryPreloadBackgroundJob =
@@ -899,70 +1129,63 @@ void PGM_BASE::PreloadDesignBlockLibraries( KIWAY* aKiway )
     auto preload =
         [this, aKiway]() -> void
         {
+            // A task that starts after its cancel must not reach the project that is going away
+            if( m_libraryPreloadAbort.load() )
+            {
+                m_libraryPreloadGate.Again( true,
+                        [this]()
+                        {
+                            m_libraryPreloadAbort.store( false );
+                            Pgm().GetBackgroundJobMonitor().Remove( m_libraryPreloadBackgroundJob );
+                            m_libraryPreloadBackgroundJob.reset();
+                        } );
+
+                return;
+            }
+
             std::shared_ptr<BACKGROUND_JOB_REPORTER> reporter =
                     m_libraryPreloadBackgroundJob->m_reporter;
 
             DESIGN_BLOCK_LIBRARY_ADAPTER* adapter = aKiway->Prj().DesignBlockLibs();
+            bool                          aborted = false;
 
-            int elapsed = 0;
+            auto finish =
+                    [&]()
+                    {
+                        Pgm().GetBackgroundJobMonitor().Remove( m_libraryPreloadBackgroundJob );
+                        m_libraryPreloadBackgroundJob.reset();
 
-            reporter->Report( _( "Loading Design Block Libraries" ) );
-            adapter->AsyncLoad();
+                        std::string payload = "";
+                        aKiway->ExpressMail( FRAME_SCH, MAIL_RELOAD_LIB, payload, nullptr, true );
+                        aKiway->ExpressMail( FRAME_PCB_EDITOR, MAIL_RELOAD_LIB, payload, nullptr, true );
+                    };
 
-            bool aborted = false;
-
-            while( true )
+            do
             {
-                if( m_libraryPreloadAbort.load() )
-                {
-                    m_libraryPreloadAbort.store( false );
-                    aborted = true;
-                    break;
-                }
-
-                std::this_thread::sleep_for( std::chrono::milliseconds( interval ) );
-
-                if( std::optional<float> loadStatus = adapter->AsyncLoadProgress() )
-                {
-                    float progress = *loadStatus;
-                    reporter->SetCurrentProgress( progress );
-
-                    if( progress >= 1 )
-                        break;
-                }
-                else
-                {
-                    reporter->SetCurrentProgress( 1 );
-                    break;
-                }
-
-                elapsed += interval;
-
-                if( elapsed > timeLimit )
-                    break;
-            }
-
-            // AbortAsyncLoad() sets the adapter's worker abort flag and then blocks,
-            // so workers exit at their next checkpoint. BlockUntilLoaded() alone just
-            // waits for each future to complete naturally, which can hang indefinitely
-            // if a worker is stuck on a stalled network or filesystem operation.
-            if( aborted )
-                adapter->AbortAsyncLoad();
-            else
-                adapter->BlockUntilLoaded();
-
-            Pgm().GetBackgroundJobMonitor().Remove( m_libraryPreloadBackgroundJob );
-            m_libraryPreloadBackgroundJob.reset();
-            m_libraryPreloadInProgress.store( false );
-
-            std::string payload = "";
-            aKiway->ExpressMail( FRAME_SCH, MAIL_RELOAD_LIB, payload, nullptr, true );
-            aKiway->ExpressMail( FRAME_PCB_EDITOR, MAIL_RELOAD_LIB, payload, nullptr, true );
+                reporter->Report( _( "Loading Design Block Libraries" ) );
+                aborted = !adapter->RunPreload( *reporter, m_libraryPreloadAbort );
+            } while( m_libraryPreloadGate.Again( aborted, finish ) );
         };
 
-    thread_pool& tp = GetKiCadThreadPool();
-    m_libraryPreloadInProgress.store( true );
-    m_libraryPreloadReturn = tp.submit_task( preload );
+    // The preload waits on loads it queues on the pool, so it must not hold a pool thread itself
+    m_libraryPreloadReturn = std::async( std::launch::async, preload );
+}
+
+
+void PGM_BASE::CancelDesignBlockPreload()
+{
+    if( m_libraryPreloadReturn.valid() )
+        m_libraryPreloadAbort.store( true );
+}
+
+
+void PGM_BASE::WaitForDesignBlockPreload()
+{
+    if( m_libraryPreloadReturn.valid() )
+        m_libraryPreloadReturn.wait();
+
+    // The preload has ended, so a flag it never read can only stop the next one
+    m_libraryPreloadAbort.store( false );
 }
 
 
@@ -1001,7 +1224,7 @@ void PGM_BASE::UnregisterLibraryLoadStatusBar( KISTATUSBAR* aStatusBar )
 }
 
 
-void PGM_BASE::AddLibraryLoadMessages( const std::vector<LOAD_MESSAGE>& aMessages )
+void PGM_BASE::AddLibraryLoadMessages( const std::vector<KI_ERROR>& aMessages )
 {
     wxLogTrace( traceLibraries, "AddLibraryLoadMessages: message_count=%zu", aMessages.size() );
 
@@ -1036,6 +1259,40 @@ void PGM_BASE::ClearLibraryLoadMessages()
         if( statusBar )
             statusBar->ClearWarningMessages( "load" );
     }
+}
+
+
+int PGM_BASE::FilterAppEvent( wxEvent& aEvent )
+{
+    // Windows hear a theme switch in no set order, and each reloads its icons from the store
+    if( aEvent.GetEventType() == wxEVT_SYS_COLOUR_CHANGED )
+        GetBitmapStore()->ThemeChanged();
+
+    if( aEvent.GetEventType() == wxEVT_SHOW )
+    {
+        wxShowEvent& event = static_cast<wxShowEvent&>( aEvent );
+        wxDialog*    dialog = dynamic_cast<wxDialog*>( event.GetEventObject() );
+
+        if( dialog )
+        {
+            if( event.IsShown() && dialog->IsModal() )
+            {
+                m_ModalDialogs.push_back( dialog );
+            }
+            // Under GTK, sometimes the modal flag is cleared before hiding
+            else if( !event.IsShown() && !m_ModalDialogs.empty() )
+            {
+                // If we close the expected dialog, remove it from our stack
+                if( m_ModalDialogs.back() == dialog )
+                    m_ModalDialogs.pop_back();
+                // If an out-of-order, remove all dialogs added after the closed one
+                else if( auto it = std::ranges::find( m_ModalDialogs, dialog ); it != m_ModalDialogs.end() )
+                    m_ModalDialogs.erase( it, m_ModalDialogs.end() );
+            }
+        }
+    }
+
+    return wxEventFilter::Event_Skip;
 }
 
 

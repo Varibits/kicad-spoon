@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef DRC_RE_RULE_LOADER_H_
@@ -76,7 +72,12 @@ public:
      * @param aRulesText The text content of the rules.
      * @return Vector of panel entries for all rules in the text.
      */
-    std::vector<DRC_RE_LOADED_PANEL_ENTRY> LoadFromString( const wxString& aRulesText );
+    std::vector<DRC_RE_LOADED_PANEL_ENTRY> LoadFromString( const wxString& aRulesText, bool* aParsed = nullptr );
+
+    /**
+     * @return The text outside the rules of the last loaded file, for DRC_RULE_SAVER.
+     */
+    const DRC_RE_FILE_TRIVIA& GetFileTrivia() const { return m_fileTrivia; }
 
     /**
      * Extract the complete original text of a rule from file content.
@@ -134,12 +135,18 @@ private:
     double toMM( int aValue );
 
     /**
+     * Convert internal time units to picoseconds.
+     */
+    double toPS( int aValue );
+
+    /**
      * Clean up a condition string after auto-generated tokens have been removed.
      * Strips empty parentheses, collapsed operators, and dangling leading/trailing operators.
      */
     wxString cleanStrippedCondition( const wxString& aCondition );
 
-    DRC_PANEL_MATCHER m_matcher;
+    DRC_PANEL_MATCHER  m_matcher;
+    DRC_RE_FILE_TRIVIA m_fileTrivia;
 };
 
 

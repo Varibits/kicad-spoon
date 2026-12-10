@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -70,7 +66,7 @@ public:
     /**
      * Set the current KiCad project directory as the first entry in the model path list.
      *
-     * @param[in]   aProjDir    current project directory.
+     * @param[in]   aProject    is the current project.
      * @param[out]  flgChanged  optional, set to true if directory was changed.
      * @retval      true        success.
      * @retval      false       failure.
@@ -94,17 +90,24 @@ public:
     /**
      * Determine the full path of the given file name.
      *
-     * In the future remote files may be supported, in which case it is best to require a full
-     * URI in which case ResolvePath should check that the URI conforms to RFC-2396 and related
-     * documents and copies \a aFileName into aResolvedName if the URI is valid.
+     * In the future remote files may be supported, in which case it is best to require a full URI in
+     * which case ResolvePath should check that the URI conforms to RFC-2396 and related documents and
+     * copies \a aFileName into aResolvedName if the URI is valid.
      *
      * @param aFileName The configured file path to resolve.
      * @param aWorkingPath The current working path for relative path resolutions.
-     * @param aEmbeddedFilesStack is a list of pointers to the embedded files list.  They will
-     *                            be searched from the front of the list.
+     * @param aEmbeddedFilesStack is a list of pointers to the embedded files list in most-global to
+     *                            most-local order.  They will be searched from the top of the "stack"
+     *                            (back of the std::vector).
      */
     wxString ResolvePath( const wxString& aFileName, const wxString& aWorkingPath,
                           std::vector<const EMBEDDED_FILES*> aEmbeddedFilesStack );
+
+    /**
+     * @return @a aFileName as ResolvePath() reads it, with variables expanded and, off Windows, backslashes
+     *         turned into slashes.
+     */
+    static wxString ExpandPath( const wxString& aFileName, const PROJECT* aProject );
 
     /**
      * Produce a relative path based on the existing search directories or returns the same path
@@ -128,7 +131,7 @@ public:
      * Return true if the given name contains an alias and populates the string \a anAlias
      * with the alias and \a aRelPath with the relative path.
      */
-    bool SplitAlias( const wxString& aFileName, wxString& anAlias, wxString& aRelPath ) const;
+    static bool SplitAlias( const wxString& aFileName, wxString& anAlias, wxString& aRelPath );
 
     /**
      * Return true if the given path is a valid aliased relative path.
@@ -164,7 +167,7 @@ private:
     bool addPath( const SEARCH_PATH& aPath );
 
     /**
-     * Check the ${ENV_VAR} component of a path and adds it to the resolver's path list if
+     * Check the \${ENV_VAR} component of a path and adds it to the resolver's path list if
      * it is not yet in the list.
      */
     void checkEnvVarPath( const wxString& aPath );

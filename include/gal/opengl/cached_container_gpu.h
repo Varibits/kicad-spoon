@@ -17,11 +17,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef CACHED_CONTAINER_GPU_H_
@@ -51,10 +47,13 @@ public:
         return m_isMapped;
     }
 
-    ///< @copydoc VERTEX_CONTAINER::Map()
+    /// @copydoc VERTEX_CONTAINER::Abandon()
+    void Abandon() override;
+
+    /// @copydoc VERTEX_CONTAINER::Map()
     void Map() override;
 
-    ///< @copydoc VERTEX_CONTAINER::Unmap()
+    /// @copydoc VERTEX_CONTAINER::Unmap()
     void Unmap() override;
 
     virtual unsigned int AllItemsSize() const override;
@@ -73,13 +72,23 @@ protected:
     bool defragmentResize( unsigned int aNewSize ) override;
     bool defragmentResizeMemcpy( unsigned int aNewSize );
 
-    ///< Flag saying if vertex buffer is currently mapped
+    /**
+     * Grow the buffer while keeping the peak video memory at max(old, new) rather than
+     * old + new, by staging the compacted vertices through host memory and releasing the
+     * old buffer before allocating the replacement.
+     *
+     * @param aNewSize is the new size of the container, expressed in number of vertices.
+     * @return false in case of failure (e.g. mapping the new buffer failed).
+     */
+    bool defragmentResizeStaged( unsigned int aNewSize );
+
+    /// Flag saying if vertex buffer is currently mapped
     bool m_isMapped;
 
-    ///< Vertex buffer handle
+    /// Vertex buffer handle
     unsigned int m_glBufferHandle;
 
-    ///< Flag saying whether it is safe to use glCopyBufferSubData
+    /// Flag saying whether it is safe to use glCopyBufferSubData
     bool m_useCopyBuffer;
 };
 } // namespace KIGFX

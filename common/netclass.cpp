@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <algorithm>
@@ -135,15 +131,44 @@ bool NETCLASS::operator==( const NETCLASS& other ) const
 }
 
 
-void NETCLASS::Serialize( google::protobuf::Any &aContainer ) const
+bool NETCLASS::EqualsByPersistedFields( const NETCLASS& aOther ) const
+{
+    // m_Description intentionally omitted: the project-file JSON writer does not
+    // serialize description, so a load round-trip drops it.  Including it here
+    // would mark every fresh load dirty (or every CopyFrom-produced copy unequal).
+    //
+    // This list is a hand-maintained mirror of the netclass JSON serialization in
+    // NET_SETTINGS (common/project/net_settings.cpp, the saveNetclass/readNetClass
+    // lambdas).  Any new persisted field added there must be added here too, or two
+    // netclasses differing only in the new field will silently compare equal.
+    return m_Name            == aOther.m_Name
+        && m_Priority        == aOther.m_Priority
+        && m_Clearance       == aOther.m_Clearance
+        && m_TrackWidth      == aOther.m_TrackWidth
+        && m_ViaDia          == aOther.m_ViaDia
+        && m_ViaDrill        == aOther.m_ViaDrill
+        && m_uViaDia         == aOther.m_uViaDia
+        && m_uViaDrill       == aOther.m_uViaDrill
+        && m_diffPairWidth   == aOther.m_diffPairWidth
+        && m_diffPairGap     == aOther.m_diffPairGap
+        && m_diffPairViaGap  == aOther.m_diffPairViaGap
+        && m_wireWidth       == aOther.m_wireWidth
+        && m_busWidth        == aOther.m_busWidth
+        && m_schematicColor  == aOther.m_schematicColor
+        && m_lineStyle       == aOther.m_lineStyle
+        && m_pcbColor        == aOther.m_pcbColor
+        && m_tuningProfile   == aOther.m_tuningProfile;
+}
+
+
+void NETCLASS::Serialize( kiapi::common::project::NetClass& nc ) const
 {
     using namespace kiapi::common;
-    project::NetClass nc;
 
     nc.set_name( m_Name.ToUTF8() );
     nc.set_priority( m_Priority );
 
-    nc.set_type( m_constituents.empty() ? project::NCT_EXPLICIT : project::NCT_IMPLICIT );
+    nc.set_type( m_constituents.size() <= 1 ? project::NCT_EXPLICIT : project::NCT_IMPLICIT );
 
     for( NETCLASS* member : m_constituents )
         nc.add_constituents( member->GetName() );
@@ -206,17 +231,23 @@ void NETCLASS::Serialize( google::protobuf::Any &aContainer ) const
         //         static_cast<LINE_STYLE>( *m_lineStyle ) ) );
     }
 
-    aContainer.PackFrom( nc );
 }
 
 
-bool NETCLASS::Deserialize( const google::protobuf::Any &aContainer )
+void NETCLASS::Serialize( google::protobuf::Any &aContainer ) const
+{
+    kiapi::common::project::NetClass nc;
+    Serialize( nc );
+
+    if( !aContainer.PackFrom( nc ) )
+        wxFAIL_MSG( wxT( "Failed to pack NETCLASS" ) );
+}
+
+
+bool NETCLASS::Deserialize( const kiapi::common::project::NetClass& nc )
 {
     using namespace kiapi::common;
-    project::NetClass nc;
 
-    if( !aContainer.UnpackTo( &nc ) )
-        return false;
 
     m_Name = wxString::FromUTF8( nc.name() );
     m_Priority = nc.priority();
@@ -225,7 +256,7 @@ bool NETCLASS::Deserialize( const google::protobuf::Any &aContainer )
     if( nc.type() == project::NCT_IMPLICIT )
         return false;
 
-    SetConstituentNetclasses( {} );
+    SetConstituentNetclasses( { this } );
 
     if( nc.board().has_clearance() )
         m_Clearance = nc.board().clearance().value_nm();
@@ -277,6 +308,17 @@ bool NETCLASS::Deserialize( const google::protobuf::Any &aContainer )
 }
 
 
+bool NETCLASS::Deserialize( const google::protobuf::Any &aContainer )
+{
+    kiapi::common::project::NetClass nc;
+
+    if( !aContainer.UnpackTo( &nc ) )
+        return false;
+
+    return Deserialize( nc );
+}
+
+
 const std::vector<NETCLASS*>& NETCLASS::GetConstituentNetclasses() const
 {
     return m_constituents;
@@ -286,6 +328,18 @@ const std::vector<NETCLASS*>& NETCLASS::GetConstituentNetclasses() const
 void NETCLASS::SetConstituentNetclasses( std::vector<NETCLASS*>&& constituents )
 {
     m_constituents = std::move( constituents );
+    m_constituentOwners.clear();
+}
+
+
+void NETCLASS::SetConstituentOwners( std::vector<std::shared_ptr<NETCLASS>>&& aConstituents )
+{
+    m_constituents.clear();
+
+    for( const std::shared_ptr<NETCLASS>& nc : aConstituents )
+        m_constituents.push_back( nc.get() );
+
+    m_constituentOwners = std::move( aConstituents );
 }
 
 
@@ -357,4 +411,33 @@ const wxString NETCLASS::GetName() const
     }
 
     return name;
+}
+
+
+bool NETCLASS::NameEquals( const wxString& aName ) const
+{
+    if( m_constituents.size() <= 1 )
+        return m_Name == aName;
+
+    size_t offset = 0;
+
+    for( size_t i = 0; i < m_constituents.size(); ++i )
+    {
+        if( i > 0 )
+        {
+            if( offset >= aName.length() || aName[offset] != wxS( ',' ) )
+                return false;
+
+            ++offset;
+        }
+
+        const wxString& constituentName = m_constituents[i]->m_Name;
+
+        if( aName.compare( offset, constituentName.length(), constituentName ) != 0 )
+            return false;
+
+        offset += constituentName.length();
+    }
+
+    return offset == aName.length();
 }

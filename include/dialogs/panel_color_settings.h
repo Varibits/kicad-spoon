@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef PANEL_COLOR_SETTINGS_H
@@ -70,6 +70,12 @@ protected:
      * @param aCurrent is the filename of the current color theme (no extension)
      */
     void createThemeList( const wxString& aCurrent );
+
+    /**
+     * @return the registered theme behind a theme list entry, or nullptr for the separator and "New Theme...".
+     *         Another panel may reload the themes after the list is built, which leaves its stored pointers stale.
+     */
+    COLOR_SETTINGS* themeAt( int aIndex ) const;
 
     void createSwatch( int aLayer, const wxString& aName );
 

@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <footprint_library_adapter.h>
@@ -26,8 +26,12 @@
 #include <thread_pool.h>
 #include <trace_helpers.h>
 #include <footprint.h>
+#include <pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h>
+#include <pcb_io/pcb_io_mgr.h>
+#include <wildcards_and_files_ext.h>
 
 #include <magic_enum.hpp>
+#include <wx/filename.h>
 #include <wx/hash.h>
 #include <wx/log.h>
 
@@ -36,16 +40,26 @@ using namespace std::chrono_literals;
 
 LEAK_AT_EXIT<std::map<wxString, LIB_DATA>> FOOTPRINT_LIBRARY_ADAPTER::GlobalLibraries;
 
-std::shared_mutex FOOTPRINT_LIBRARY_ADAPTER::GlobalLibraryMutex;
+LEAK_AT_EXIT<std::shared_mutex> FOOTPRINT_LIBRARY_ADAPTER::GlobalLibraryMutex;
 
-LEAK_AT_EXIT<std::map<wxString, std::vector<std::unique_ptr<FOOTPRINT>>>> FOOTPRINT_LIBRARY_ADAPTER::PreloadedFootprints;
+LEAK_AT_EXIT<std::map<FOOTPRINT_LIBRARY_ADAPTER::PRELOAD_KEY, std::vector<std::unique_ptr<FOOTPRINT>>>>
+        FOOTPRINT_LIBRARY_ADAPTER::PreloadedFootprints;
 
 std::shared_mutex FOOTPRINT_LIBRARY_ADAPTER::PreloadedFootprintsMutex;
+
+LEAK_AT_EXIT<std::map<FOOTPRINT_LIBRARY_ADAPTER::PRELOAD_KEY, long long>>
+        FOOTPRINT_LIBRARY_ADAPTER::PreloadedTimestamps;
 
 
 FOOTPRINT_LIBRARY_ADAPTER::FOOTPRINT_LIBRARY_ADAPTER( LIBRARY_MANAGER& aManager ) :
         LIBRARY_MANAGER_ADAPTER( aManager )
 {
+}
+
+
+FOOTPRINT_LIBRARY_ADAPTER::~FOOTPRINT_LIBRARY_ADAPTER()
+{
+    retireAllLibraries();
 }
 
 
@@ -61,6 +75,12 @@ void FOOTPRINT_LIBRARY_ADAPTER::enumerateLibrary( LIB_DATA* aLib, const wxString
     std::map<std::string, UTF8> options = aLib->row->GetOptionsMap();
     PCB_IO* plugin = pcbplugin( aLib );
     wxString nickname = aLib->row->Nickname();
+
+    long long timestamp = plugin->GetLibraryTimestamp( aUri );
+
+    // Hold across the enumerate-then-borrow sequence: GetEnumeratedFootprint returns borrowed
+    // FP_CACHE pointers, so no other thread may rebuild the cache until we finish cloning.
+    std::lock_guard pluginGuard( pluginMutex( nickname ) );
 
     // FootprintEnumerate populates the plugin's internal FP_CACHE with parsed footprints
     plugin->FootprintEnumerate( namesAS, aUri, false, &options );
@@ -82,8 +102,11 @@ void FOOTPRINT_LIBRARY_ADAPTER::enumerateLibrary( LIB_DATA* aLib, const wxString
             if( !cached )
                 continue;
 
-            FOOTPRINT* footprint = static_cast<FOOTPRINT*>( cached->Duplicate( IGNORE_PARENT_GROUP ) );
+            // Preserve disk UUIDs in the cache that serves keep-UUID loads
+            FOOTPRINT* footprint = static_cast<FOOTPRINT*>( cached->Clone() );
             footprint->SetParent( nullptr );
+            footprint->SetParentGroup( nullptr );
+            footprint->ClearAllNets();
 
             // For non-caching plugins, delete the allocated footprint now that we've cloned it
             if( !pluginCaches )
@@ -101,13 +124,13 @@ void FOOTPRINT_LIBRARY_ADAPTER::enumerateLibrary( LIB_DATA* aLib, const wxString
         }
     }
 
-    // GetLibraryTimestamp() reads the filesystem, so do it before taking the lock.
-    long long timestamp = plugin->GetLibraryTimestamp( aUri );
-
     {
         std::unique_lock lock( PreloadedFootprintsMutex );
-        PreloadedFootprints.Get()[nickname] = std::move( footprints );
-        m_preloadedTimestamps[nickname] = timestamp;
+        PreloadedFootprints.Get()[preloadKey( aLib->row )] = std::move( footprints );
+        PreloadedTimestamps.Get()[preloadKey( aLib->row )] = timestamp;
+
+        // A refresh may read another path than the load did, and a project switch compares against this
+        aLib->uri = aUri;
     }
 
     // Clear the plugin's FP_CACHE now that we've copied footprints to PreloadedFootprints.
@@ -118,24 +141,18 @@ void FOOTPRINT_LIBRARY_ADAPTER::enumerateLibrary( LIB_DATA* aLib, const wxString
 
 std::optional<LIB_STATUS> FOOTPRINT_LIBRARY_ADAPTER::LoadOne( LIB_DATA* aLib )
 {
-    aLib->status.load_status = LOAD_STATUS::LOADING;
-
-    std::map<std::string, UTF8> options = aLib->row->GetOptionsMap();
+    setStatus( aLib, { LOAD_STATUS::LOADING } );
 
     try
     {
-        wxArrayString dummyList;
-        pcbplugin( aLib )->FootprintEnumerate( dummyList, getUri( aLib->row ), false, &options );
-        aLib->status.load_status = LOAD_STATUS::LOADED;
+        enumerateLibrary( aLib, getUri( aLib->row ) );
+        return setStatus( aLib, { LOAD_STATUS::LOADED } );
     }
     catch( IO_ERROR& e )
     {
-        aLib->status.load_status = LOAD_STATUS::LOAD_ERROR;
-        aLib->status.error = LIBRARY_ERROR( { e.What() } );
         wxLogTrace( traceLibraries, "FP: %s: plugin threw exception: %s", aLib->row->Nickname(), e.What() );
+        return setStatus( aLib, { LOAD_STATUS::LOAD_ERROR, LIBRARY_ERROR( e.Problem(), e.Where() ) } );
     }
-
-    return aLib->status;
 }
 
 
@@ -146,19 +163,21 @@ std::optional<LIB_STATUS> FOOTPRINT_LIBRARY_ADAPTER::LoadOne( const wxString& ni
     if( result.has_value() )
         return LoadOne( *result );
 
-    return LIB_STATUS{
-        .load_status = LOAD_STATUS::LOAD_ERROR,
-        .error = LIBRARY_ERROR( { result.error() } )
-    };
+    return LIB_STATUS{ .load_status = LOAD_STATUS::LOAD_ERROR,
+                       .error = LIBRARY_ERROR( { result.error() } ) };
 }
 
 
 std::vector<FOOTPRINT*> FOOTPRINT_LIBRARY_ADAPTER::GetFootprints( const wxString& aNickname, bool aBestEfforts )
 {
-    std::vector<FOOTPRINT*> footprints;
+    std::vector<FOOTPRINT*>        footprints;
+    std::optional<const LIB_DATA*> lib = fetchIfLoaded( aNickname );
+
+    if( !lib )
+        return footprints;
 
     std::shared_lock lock( PreloadedFootprintsMutex );
-    auto it = PreloadedFootprints.Get().find( aNickname );
+    auto it = PreloadedFootprints.Get().find( preloadKey( ( *lib )->row ) );
 
     if( it == PreloadedFootprints.Get().end() )
         return footprints;
@@ -186,11 +205,16 @@ std::vector<wxString> FOOTPRINT_LIBRARY_ADAPTER::GetFootprintNames( const wxStri
 
         try
         {
-            pcbplugin( lib )->FootprintEnumerate( namesAS, getUri( lib->row ), true, &options );
+            std::lock_guard pluginGuard( pluginMutex( aNickname ) );
+
+            pcbplugin( lib )->FootprintEnumerate( namesAS, getUri( lib->row ), aBestEfforts, &options );
         }
         catch( IO_ERROR& e )
         {
             wxLogTrace( traceLibraries, "FP: Exception enumerating library %s: %s", lib->row->Nickname(), e.What() );
+
+            if( !aBestEfforts )
+                throw;
         }
     }
 
@@ -251,15 +275,42 @@ void FOOTPRINT_LIBRARY_ADAPTER::RefreshLibraryIfChanged( const wxString& aNickna
 
     {
         std::shared_lock lock( PreloadedFootprintsMutex );
-        auto tsIt = m_preloadedTimestamps.find( aNickname );
+        auto             tsIt = PreloadedTimestamps.Get().find( preloadKey( lib->row ) );
 
-        if( tsIt != m_preloadedTimestamps.end() && tsIt->second == currentTimestamp )
+        if( tsIt != PreloadedTimestamps.Get().end() && tsIt->second == currentTimestamp )
             return;
 
         wxLogTrace( traceLibraries, "FP: %s changed on disk, re-enumerating", aNickname );
     }
 
-    enumerateLibrary( lib, uri );
+    try
+    {
+        enumerateLibrary( lib, uri );
+    }
+    catch( IO_ERROR& )
+    {
+        std::unique_lock lock( PreloadedFootprintsMutex );
+        PreloadedFootprints.Get().erase( preloadKey( lib->row ) );
+        PreloadedTimestamps.Get().erase( preloadKey( lib->row ) );
+        throw;
+    }
+}
+
+
+void FOOTPRINT_LIBRARY_ADAPTER::RefreshChangedLibraries()
+{
+    for( const wxString& nickname : GetLibraryNames() )
+    {
+        // An unreadable library must not stop the others, nor escape into the caller.
+        try
+        {
+            RefreshLibraryIfChanged( nickname );
+        }
+        catch( const IO_ERROR& e )
+        {
+            wxLogTrace( traceLibraries, "FP: %s: refresh failed: %s", nickname, e.What() );
+        }
+    }
 }
 
 
@@ -269,6 +320,9 @@ bool FOOTPRINT_LIBRARY_ADAPTER::FootprintExists( const wxString& aNickname, cons
     {
         const LIB_DATA* lib = *maybeLib;
         std::map<std::string, UTF8> options = lib->row->GetOptionsMap();
+
+        std::lock_guard pluginGuard( pluginMutex( aNickname ) );
+
         return pcbplugin( lib )->FootprintExists( getUri( lib->row ), aName, &options );
     }
 
@@ -280,9 +334,10 @@ FOOTPRINT* FOOTPRINT_LIBRARY_ADAPTER::LoadFootprint( const wxString& aNickname, 
 {
     // First check if the footprint is in PreloadedFootprints and clone from there.
     // This avoids re-parsing the file and keeps FP_CACHE from being repopulated.
+    if( std::optional<const LIB_DATA*> lib = fetchIfLoaded( aNickname ) )
     {
         std::shared_lock lock( PreloadedFootprintsMutex );
-        auto libIt = PreloadedFootprints.Get().find( aNickname );
+        auto libIt = PreloadedFootprints.Get().find( preloadKey( ( *lib )->row ) );
 
         if( libIt != PreloadedFootprints.Get().end() )
         {
@@ -310,12 +365,18 @@ FOOTPRINT* FOOTPRINT_LIBRARY_ADAPTER::LoadFootprint( const wxString& aNickname, 
     {
         try
         {
-            if( FOOTPRINT* footprint = pcbplugin( *lib )->FootprintLoad( getUri( ( *lib )->row ), aName, aKeepUUID ) )
+            std::lock_guard pluginGuard( pluginMutex( aNickname ) );
+
+            if( std::unique_ptr<FOOTPRINT> footprint =
+                        pcbplugin( *lib )->FootprintLoad( getUri( ( *lib )->row ), aName, aKeepUUID ) )
             {
                 LIB_ID id = footprint->GetFPID();
                 id.SetLibNickname( ( *lib )->row->Nickname() );
                 footprint->SetFPID( id );
-                return footprint;
+                footprint->SetParent( nullptr );
+                footprint->SetParentGroup( nullptr );
+                footprint->ClearAllNets();
+                return footprint.release();
             }
         }
         catch( const IO_ERROR& ioe )
@@ -353,6 +414,44 @@ FOOTPRINT* FOOTPRINT_LIBRARY_ADAPTER::LoadFootprintWithOptionalNickname( const L
 }
 
 
+std::unique_ptr<FOOTPRINT> FOOTPRINT_LIBRARY_ADAPTER::FootprintOnDisk( const wxString& aNickname,
+                                                                      const wxString& aName )
+{
+    std::optional<const LIB_DATA*> lib = fetchIfLoaded( aNickname );
+
+    if( !lib )
+        return nullptr;
+
+    const wxString                    uri = getUri( ( *lib )->row );
+    const std::map<std::string, UTF8> options = ( *lib )->row->GetOptionsMap();
+    const PCB_IO_MGR::PCB_FILE_T      type = PCB_IO_MGR::EnumFromStr( ( *lib )->row->Type() );
+    std::unique_ptr<FOOTPRINT>        footprint;
+
+    if( type == PCB_IO_MGR::KICAD_SEXP )
+    {
+        // Read only the footprint's own file, not the whole folder a fresh plugin would load
+        wxFileName file( uri, aName, FILEEXT::KiCadFootprintFileExtension );
+
+        if( !file.FileExists() )
+            return nullptr;
+
+        PCB_IO_KICAD_SEXPR plugin;
+        wxString           name;
+
+        footprint = plugin.ImportFootprint( file.GetFullPath(), name, &options );
+    }
+    else if( IO_RELEASER<PCB_IO> plugin( PCB_IO_MGR::FindPlugin( type ) ); plugin )
+    {
+        footprint = plugin->FootprintLoad( uri, aName, true, &options );
+    }
+
+    if( footprint )
+        footprint->SetFPID( LIB_ID( aNickname, aName ) );
+
+    return footprint;
+}
+
+
 FOOTPRINT_LIBRARY_ADAPTER::SAVE_T FOOTPRINT_LIBRARY_ADAPTER::SaveFootprint( const wxString& aNickname,
                                                                             const FOOTPRINT* aFootprint,
                                                                             bool aOverwrite )
@@ -361,19 +460,20 @@ FOOTPRINT_LIBRARY_ADAPTER::SAVE_T FOOTPRINT_LIBRARY_ADAPTER::SaveFootprint( cons
 
     if( std::optional<const LIB_DATA*> lib = fetchIfLoaded( aNickname ) )
     {
+        // Serialize the load-check / save / cache-update sequence against a concurrent rebuild.
+        std::lock_guard pluginGuard( pluginMutex( aNickname ) );
+
         if( !aOverwrite )
         {
             wxString fpname = aFootprint->GetFPID().GetLibItemName();
 
             try
             {
-                FOOTPRINT* existing = pcbplugin( *lib )->FootprintLoad( getUri( ( *lib )->row ), fpname, false );
+                std::unique_ptr<FOOTPRINT> existing =
+                        pcbplugin( *lib )->FootprintLoad( getUri( ( *lib )->row ), fpname, false );
 
                 if( existing )
-                {
-                    delete existing;
                     return SAVE_SKIPPED;
-                }
             }
             catch( IO_ERROR& e )
             {
@@ -389,14 +489,16 @@ FOOTPRINT_LIBRARY_ADAPTER::SAVE_T FOOTPRINT_LIBRARY_ADAPTER::SaveFootprint( cons
         }
         catch( IO_ERROR& e )
         {
+            // Re-throw rather than returning SAVE_SKIPPED; swallowing a write failure (read-only
+            // file, full disk) would report a successful save while the file is unchanged.
             wxLogTrace( traceLibraries, "SaveFootprint: error saving %s: %s",
                         aFootprint->GetFPIDAsString(), e.What() );
-            return SAVE_SKIPPED;
+            throw;
         }
 
         {
             std::unique_lock lock( PreloadedFootprintsMutex );
-            auto             it = PreloadedFootprints.Get().find( aNickname );
+            auto             it = PreloadedFootprints.Get().find( preloadKey( ( *lib )->row ) );
 
             if( it != PreloadedFootprints.Get().end() )
             {
@@ -405,16 +507,18 @@ FOOTPRINT_LIBRARY_ADAPTER::SAVE_T FOOTPRINT_LIBRARY_ADAPTER::SaveFootprint( cons
                 if( aOverwrite )
                 {
                     auto& footprints = it->second;
-                    footprints.erase( std::remove_if( footprints.begin(), footprints.end(),
-                                                      [&fpName]( const std::unique_ptr<FOOTPRINT>& fp )
-                                                      {
-                                                          return fp->GetFPID().GetLibItemName().wx_str() == fpName;
-                                                      } ),
-                                      footprints.end() );
+                    std::erase_if( footprints,
+                                   [&fpName]( const std::unique_ptr<FOOTPRINT>& fp )
+                                   {
+                                       return fp->GetFPID().GetLibItemName().wx_str() == fpName;
+                                   } );
                 }
 
-                FOOTPRINT* clone = static_cast<FOOTPRINT*>( aFootprint->Duplicate( IGNORE_PARENT_GROUP ) );
+                // Must match what FootprintSave() just wrote, UUIDs included
+                FOOTPRINT* clone = static_cast<FOOTPRINT*>( aFootprint->Clone() );
                 clone->SetParent( nullptr );
+                clone->SetParentGroup( nullptr );
+                clone->ClearAllNets();
 
                 LIB_ID id = clone->GetFPID();
                 id.SetLibNickname( aNickname );
@@ -438,6 +542,8 @@ void FOOTPRINT_LIBRARY_ADAPTER::DeleteFootprint( const wxString& aNickname, cons
 {
     if( std::optional<const LIB_DATA*> lib = fetchIfLoaded( aNickname ) )
     {
+        std::lock_guard pluginGuard( pluginMutex( aNickname ) );
+
         try
         {
             pcbplugin( *lib )->FootprintDelete( getUri( ( *lib )->row ), aFootprintName );
@@ -446,22 +552,21 @@ void FOOTPRINT_LIBRARY_ADAPTER::DeleteFootprint( const wxString& aNickname, cons
         {
             wxLogTrace( traceLibraries, "DeleteFootprint: error deleting %s:%s: %s", aNickname,
                         aFootprintName, e.What() );
-            return;
+            throw;
         }
 
         {
             std::unique_lock lock( PreloadedFootprintsMutex );
-            auto             it = PreloadedFootprints.Get().find( aNickname );
+            auto             it = PreloadedFootprints.Get().find( preloadKey( ( *lib )->row ) );
 
             if( it != PreloadedFootprints.Get().end() )
             {
                 auto& footprints = it->second;
-                footprints.erase( std::remove_if( footprints.begin(), footprints.end(),
-                                                  [&aFootprintName]( const std::unique_ptr<FOOTPRINT>& fp )
-                                                  {
-                                                      return fp->GetFPID().GetLibItemName().wx_str() == aFootprintName;
-                                                  } ),
-                                  footprints.end() );
+                std::erase_if( footprints,
+                               [&aFootprintName]( const std::unique_ptr<FOOTPRINT>& fp )
+                               {
+                                   return fp->GetFPID().GetLibItemName().wx_str() == aFootprintName;
+                               } );
             }
         }
     }
@@ -477,7 +582,11 @@ bool FOOTPRINT_LIBRARY_ADAPTER::IsFootprintLibWritable( const wxString& aLib )
     // Route through fetchIfLoaded() so LOAD_ERROR sentinel entries, which carry a null
     // plugin, are filtered out instead of dereferenced.
     if( std::optional<const LIB_DATA*> lib = fetchIfLoaded( aLib ) )
+    {
+        std::lock_guard pluginGuard( pluginMutex( aLib ) );
+
         return ( *lib )->plugin->IsLibraryWritable( getUri( ( *lib )->row ) );
+    }
 
     return false;
 }

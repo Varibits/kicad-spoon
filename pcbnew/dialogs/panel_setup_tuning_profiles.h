@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef PANEL_SETUP_TUNING_PROFILES_H
@@ -58,8 +54,11 @@ public:
     /// Returns all configured tuning profile names. Used by the netclass setup panel
     std::vector<wxString> GetDelayProfileNames() const;
 
+    /// Returns profile renames since the last call. Used to update netclass references
+    std::map<wxString, wxString> TakeProfileRenames();
+
     /// Load configuration from the given settings object
-    void ImportSettingsFrom( const std::shared_ptr<TUNING_PROFILES>& aOtherParameters );
+    void ImportSettingsFrom( const std::shared_ptr<TUNING_PROFILES>& aOtherParameters, int aNumCopperLayers );
 
     /// Adds a new tuning profile entry to the tuning profile grid
     void OnAddTuningProfileClick( wxCommandEvent& event ) override;
@@ -87,6 +86,8 @@ private:
     BOARD* m_board;
 
     std::unique_ptr<UNITS_PROVIDER> m_unitsProvider;
+
+    int m_numCopperLayers;
 
     // Layer / index lookups
     std::map<PCB_LAYER_ID, int> m_copperLayerIdsToIndex;

@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include <wx/aui/framemanager.h>    // ensure class wxAuiPaneInfo is defined for other includes
 
@@ -38,11 +38,14 @@ const nlohmann::json PCM_DEFAULT_REPOSITORIES = nlohmann::json::array( {
 
 
 KICAD_SETTINGS::KICAD_SETTINGS() :
-        APP_SETTINGS_BASE( "kicad", kicadSchemaVersion ), m_LeftWinWidth( 200 ),
-        m_ShowHistoryPanel( false )
+        APP_SETTINGS_BASE( "kicad", kicadSchemaVersion ),
+        m_LeftWinWidth( 200 ),
+        m_ShowHistoryPanel( false ),
+        m_ShowGitCommitPanel( true )
 {
     m_params.emplace_back( new PARAM<int>( "appearance.left_frame_width", &m_LeftWinWidth, 200 ) );
     m_params.emplace_back( new PARAM<bool>( "aui.show_history_panel", &m_ShowHistoryPanel, false ) );
+    m_params.emplace_back( new PARAM<bool>( "aui.show_git_commit_panel", &m_ShowGitCommitPanel, true ) );
 
     m_params.emplace_back( new PARAM_LIST<wxString>( "system.open_projects", &m_OpenProjects, {} ) );
 
@@ -56,8 +59,11 @@ KICAD_SETTINGS::KICAD_SETTINGS() :
     m_params.emplace_back( new PARAM<wxSize>( "template.window.size", &m_TemplateWindowSize, wxDefaultSize ) );
     m_params.emplace_back( new PARAM<wxString>( "template.last_used", &m_LastUsedTemplate, "" ) );
     m_params.emplace_back( new PARAM_LIST<wxString>( "template.recent_templates", &m_RecentTemplates, {} ) );
+    m_params.emplace_back( new PARAM_LIST<wxString>( "template.pinned_templates", &m_PinnedTemplates, {} ) );
 
     m_params.emplace_back( new PARAM<int>( "template.filter", &m_TemplateFilterChoice, 0 ) );
+
+    m_params.emplace_back( new PARAM<wxString>( "template.browsed_path", &m_BrowsedTemplatesPath, "" ) );
 
     m_params.emplace_back( new PARAM_LAMBDA<nlohmann::json>(
             "pcm.repositories",
@@ -155,6 +161,9 @@ KICAD_SETTINGS::KICAD_SETTINGS() :
                 }
             },
             nlohmann::json::object() ) );
+
+    // The getter omits an override once both flags clear, so the save has to delete the key
+    m_params.back()->SetClearUnknownKeys();
 
     m_params.emplace_back(
             new PARAM<wxString>( "pcm.last_download_dir", &m_PcmLastDownloadDir, "" ) );

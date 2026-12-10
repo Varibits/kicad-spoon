@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -37,6 +33,7 @@
 #include <wx/wfstream.h>
 #include <wx/file.h>
 #include <wx/filename.h>
+#include <wx/log.h>
 
 
 PCB_IO_DIPTRACE::PCB_IO_DIPTRACE() : PCB_IO( wxS( "DipTrace" ) )
@@ -77,24 +74,18 @@ bool PCB_IO_DIPTRACE::CanReadBoard( const wxString& aFileName ) const
 }
 
 
-BOARD* PCB_IO_DIPTRACE::LoadBoard( const wxString& aFileName, BOARD* aAppendToMe,
-                                    const std::map<std::string, UTF8>* aProperties,
-                                    PROJECT* aProject )
+void PCB_IO_DIPTRACE::loadBoard( const wxString& aFileName, BOARD& aBoard, bool aIsNewLoad,
+                                 const std::map<std::string, UTF8>* aProperties, PROJECT* aProject )
 {
     m_props = aProperties;
-
-    m_board = aAppendToMe ? aAppendToMe : new BOARD();
-
-    // Give the filename to the board if it's new
-    if( !aAppendToMe )
-        m_board->SetFileName( aFileName );
+    m_board = &aBoard;
 
     if( m_progressReporter )
     {
         m_progressReporter->Report( wxString::Format( _( "Loading %s..." ), aFileName ) );
 
         if( !m_progressReporter->KeepRefreshing() )
-            THROW_IO_ERROR( _( "File import canceled by user." ) );
+            THROW_IO_CANCELLED();
     }
 
     DIPTRACE::PCB_PARSER parser( aFileName, m_board );
@@ -102,7 +93,7 @@ BOARD* PCB_IO_DIPTRACE::LoadBoard( const wxString& aFileName, BOARD* aAppendToMe
 
     // Emit a sidecar .kicad_dru for per-zone DipTrace properties KiCad cannot
     // store natively. Skip when appending so an existing project's rules survive.
-    if( !aAppendToMe )
+    if( aIsNewLoad )
     {
         wxString rules = parser.GenerateDesignRules();
 
@@ -115,8 +106,10 @@ BOARD* PCB_IO_DIPTRACE::LoadBoard( const wxString& aFileName, BOARD* aAppendToMe
 
             if( drcFile.IsOpened() )
                 drcFile.Write( rules );
+            else
+                Report( wxString::Format( _( "DipTrace import: could not write design rules to '%s'; "
+                                             "imported board is missing DipTrace-specific clearance rules." ),
+                                          drcPath.GetFullPath() ), RPT_SEVERITY_WARNING );
         }
     }
-
-    return m_board;
 }

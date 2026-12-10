@@ -17,18 +17,14 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <gal/graphics_abstraction_layer.h>
 #include <wx/string.h>
 #include <wx/textfile.h>
 #include <newstroke_font.h>
-#include <font/glyph.h>
+#include <font/glyph_types.h>
 #include <font/stroke_font.h>
 #include <geometry/shape_line_chain.h>
 #include <trigo.h>
@@ -207,9 +203,6 @@ VECTOR2I STROKE_FONT::GetTextAsGlyphs( BOX2I* aBBox, std::vector<std::unique_ptr
 {
     constexpr int    TAB_WIDTH = 4;
     constexpr double INTER_CHAR = 0.2;
-    constexpr double SUPER_SUB_SIZE_MULTIPLIER = 0.8;
-    constexpr double SUPER_HEIGHT_OFFSET = 0.35;
-    constexpr double SUB_HEIGHT_OFFSET = 0.15;
 
     VECTOR2I cursor( aPosition );
     VECTOR2D glyphSize( aSize );
@@ -219,12 +212,8 @@ VECTOR2I STROKE_FONT::GetTextAsGlyphs( BOX2I* aBBox, std::vector<std::unique_ptr
 
     if( aTextStyle & TEXT_STYLE::SUBSCRIPT || aTextStyle & TEXT_STYLE::SUPERSCRIPT )
     {
-        glyphSize = glyphSize * SUPER_SUB_SIZE_MULTIPLIER;
-
-        if( aTextStyle & TEXT_STYLE::SUBSCRIPT )
-            cursor.y += glyphSize.y * SUB_HEIGHT_OFFSET;
-        else
-            cursor.y -= glyphSize.y * SUPER_HEIGHT_OFFSET;
+        glyphSize = glyphSize * GetSuperSubSizeMultiplier();
+        cursor.y += glyphSize.y * GetSuperSubBaselineOffset( aTextStyle );
     }
 
     for( wxUniChar c : aText )
@@ -237,7 +226,8 @@ VECTOR2I STROKE_FONT::GetTextAsGlyphs( BOX2I* aBBox, std::vector<std::unique_ptr
             int new_cursor = aPosition.x + aSize.x * char_count
                     + aSize.x * space_width;
 
-            while( new_cursor <= cursor.x )
+            // A zero-width tab never advances, so it cannot pass the cursor
+            while( aSize.x > 0 && new_cursor <= cursor.x )
             {
                 char_count += TAB_WIDTH;
                 new_cursor += aSize.x * TAB_WIDTH;

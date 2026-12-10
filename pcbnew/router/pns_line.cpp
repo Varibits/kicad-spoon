@@ -15,12 +15,12 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <optional>
-
+#include <core/typeinfo.h>
 #include <math/box2.h>
 #include <math/vector2d.h>
 
@@ -32,6 +32,10 @@
 #include "pns_debug_decorator.h"
 
 #include <geometry/shape_rect.h>
+#include <geometry/circle.h>
+#include <trigo.h>
+#include <advanced_config.h>
+#include <base_units.h>
 
 namespace PNS {
 
@@ -46,20 +50,8 @@ LINE::LINE( const LINE& aOther ) :
     m_layers = aOther.m_layers;
 
     m_via = nullptr;
-
-    if( aOther.m_via )
-    {
-        if( aOther.m_via->BelongsTo( &aOther ) )
-        {
-            m_via = aOther.m_via->Clone();
-            m_via->SetOwner( this );
-            m_via->SetNet( m_net );
-        }
-        else
-        {
-            m_via = aOther.m_via;
-        }
-    }
+    m_ownsVia = false;
+    copyVia( aOther );
 
     m_marker = aOther.m_marker;
     m_rank = aOther.m_rank;
@@ -71,13 +63,45 @@ LINE::LINE( const LINE& aOther ) :
 
 LINE::~LINE()
 {
-    if( m_via && m_via->BelongsTo( this ) )
+    dropVia();
+}
+
+
+void LINE::copyVia( const LINE& aOther )
+{
+    if( !aOther.m_via )
+        return;
+
+    if( aOther.m_ownsVia )
+    {
+        m_via = aOther.m_via->Clone();
+        m_via->SetOwner( this );
+        m_via->SetNet( m_net );
+        m_ownsVia = true;
+    }
+    else
+    {
+        m_via = aOther.m_via;
+    }
+}
+
+
+void LINE::dropVia()
+{
+    // A borrowed via may already be freed, so only the flag says whose it is
+    if( m_ownsVia )
         delete m_via;
+
+    m_via = nullptr;
+    m_ownsVia = false;
 }
 
 
 LINE& LINE::operator=( const LINE& aOther )
 {
+    if( this == &aOther )
+        return *this;
+
     m_parent = aOther.m_parent;
     m_sourceItem = aOther.m_sourceItem;
 
@@ -87,21 +111,8 @@ LINE& LINE::operator=( const LINE& aOther )
     m_movable = aOther.m_movable;
     m_layers = aOther.m_layers;
 
-    m_via = nullptr;
-
-    if( aOther.m_via )
-    {
-        if( aOther.m_via->BelongsTo( &aOther ) )
-        {
-            m_via = aOther.m_via->Clone();
-            m_via->SetOwner( this );
-            m_via->SetNet( m_net );
-        }
-        else
-        {
-            m_via = aOther.m_via;
-        }
-    }
+    dropVia();
+    copyVia( aOther );
 
     m_marker = aOther.m_marker;
     m_rank = aOther.m_rank;
@@ -129,21 +140,8 @@ LINE& LINE::operator=( LINE&& aOther ) noexcept
        m_movable = aOther.m_movable;
        m_layers = aOther.m_layers;
 
-       m_via = nullptr;
-
-       if( aOther.m_via )
-       {
-           if( aOther.m_via->BelongsTo( &aOther ) )
-           {
-               m_via = aOther.m_via->Clone();
-               m_via->SetOwner( this );
-               m_via->SetNet( m_net );
-           }
-           else
-           {
-               m_via = aOther.m_via;
-           }
-       }
+       dropVia();
+       copyVia( aOther );
 
        m_marker = aOther.m_marker;
        m_rank = aOther.m_rank;
@@ -247,6 +245,49 @@ static int areNeighbours( int x, int y, int max = 0 )
 SHAPE_LINE_CHAIN g_pnew, g_hnew;
 #endif
 
+
+void LINE::restoreUntouchedArcs( SHAPE_LINE_CHAIN& aPath, const SHAPE_LINE_CHAIN& aOriginal ) const
+{
+    if( aOriginal.ArcCount() == 0 )
+        return;
+
+    const int origCount = aOriginal.PointCount();
+    const int pathCount = aPath.PointCount();
+
+    int head = 0;
+
+    while( head < origCount && head < pathCount
+           && aOriginal.CPoint( head ) == aPath.CPoint( head ) )
+    {
+        head++;
+    }
+
+    int tail = 0;
+
+    while( tail < origCount - head && tail < pathCount - head
+           && aOriginal.CPoint( origCount - 1 - tail ) == aPath.CPoint( pathCount - 1 - tail ) )
+    {
+        tail++;
+    }
+
+    if( head == 0 && tail == 0 )
+        return;
+
+    SHAPE_LINE_CHAIN rebuilt;
+
+    if( head > 0 )
+        rebuilt = aOriginal.Slice( 0, head - 1 );
+
+    if( head + tail < pathCount )
+        rebuilt.Append( aPath.Slice( std::max( head - 1, 0 ), pathCount - tail - 1 ) );
+
+    if( tail > 0 )
+        rebuilt.Append( aOriginal.Slice( origCount - tail, origCount - 1 ) );
+
+    aPath = std::move( rebuilt );
+}
+
+
 bool LINE::Walkaround( const SHAPE_LINE_CHAIN& aObstacle, SHAPE_LINE_CHAIN& aPath, bool aCw ) const
 {
     const SHAPE_LINE_CHAIN& line( CLine() );
@@ -289,7 +330,7 @@ bool LINE::Walkaround( const SHAPE_LINE_CHAIN& aObstacle, SHAPE_LINE_CHAIN& aPat
         bool visited = false;
     };
 
-    SHAPE_LINE_CHAIN::INTERSECTIONS ips;
+    std::vector<SHAPE_LINE_CHAIN::INTERSECTION> ips;
 
     HullIntersection( aObstacle, line, ips );
 
@@ -608,6 +649,11 @@ bool LINE::Walkaround( const SHAPE_LINE_CHAIN& aObstacle, SHAPE_LINE_CHAIN& aPat
     if( appendV )
         out.Append( v->pos );
 
+    // Vertices outside the hull are emitted twice; the duplicates have to go before the point
+    // runs can be matched against the original
+    out.Simplify2( false );
+    restoreUntouchedArcs( out, pnew );
+
     aPath = std::move( out );
     return true;
 }
@@ -853,6 +899,239 @@ void LINE::DragSegment( const VECTOR2I& aP, int aIndex, bool aFreeAngle )
     {
         dragSegment45( aP, aIndex );
     }
+}
+
+
+void LINE::DragArc( const VECTOR2I& aP, int aIndex )
+{
+    if( aIndex < 0 || aIndex >= m_line.PointCount() )
+        return;
+
+    ssize_t arcIdx = m_line.ArcIndex( aIndex );
+
+    if( arcIdx < 0 )
+        return;
+
+    int firstArcPt = -1;
+    int lastArcPt = -1;
+
+    for( int i = 0; i < m_line.PointCount(); i++ )
+    {
+        if( m_line.ArcIndex( i ) == arcIdx )
+        {
+            if( firstArcPt < 0 )
+                firstArcPt = i;
+
+            lastArcPt = i;
+        }
+    }
+
+    if( firstArcPt < 0 || lastArcPt < 0 )
+        return;
+
+    const SHAPE_ARC& oldArc = m_line.CArcs()[arcIdx];
+    int              width = oldArc.GetWidth();
+
+    auto tangentLineAtArcEndpoint = [&]( const VECTOR2I& aEndpoint ) -> SEG
+    {
+        VECTOR2I center = oldArc.GetCenter();
+        VECTOR2I radial = aEndpoint - center;
+        VECTOR2I perp( -radial.y, radial.x );
+        return SEG( aEndpoint - perp, aEndpoint + perp );
+    };
+
+    auto isCollinearTo = [&]( const SEG& aA, const SEG& aB, double aMaxDeviationDeg ) -> bool
+    {
+        VECTOR2D dirA( aA.B - aA.A );
+        VECTOR2D dirB( aB.B - aB.A );
+        double   magA = dirA.EuclideanNorm();
+        double   magB = dirB.EuclideanNorm();
+
+        if( magA <= 0 || magB <= 0 )
+            return false;
+
+        double crossMag = std::abs( dirA.x * dirB.y - dirA.y * dirB.x );
+        double sinAngle = crossMag / ( magA * magB );
+        double angleDeg = std::asin( std::clamp( sinAngle, 0.0, 1.0 ) ) * 180.0 / M_PI;
+
+        return angleDeg <= aMaxDeviationDeg;
+    };
+
+    double maxDeviation = ADVANCED_CFG::GetCfg().m_MaxTangentAngleDeviation;
+    SEG    arcLineStart = tangentLineAtArcEndpoint( oldArc.GetP0() );
+    SEG    arcLineEnd = tangentLineAtArcEndpoint( oldArc.GetP1() );
+
+    bool useChainStart = false;
+    bool useChainEnd = false;
+
+    if( firstArcPt > 0 )
+    {
+        SEG candidate( m_line.CPoint( firstArcPt - 1 ), m_line.CPoint( firstArcPt ) );
+
+        if( isCollinearTo( candidate, arcLineStart, maxDeviation ) )
+            useChainStart = true;
+    }
+
+    if( lastArcPt < m_line.PointCount() - 1 )
+    {
+        SEG candidate( m_line.CPoint( lastArcPt ), m_line.CPoint( lastArcPt + 1 ) );
+
+        if( isCollinearTo( candidate, arcLineEnd, maxDeviation ) )
+            useChainEnd = true;
+    }
+
+    OPT_VECTOR2I arcOwnTanIntersect = arcLineStart.IntersectLines( arcLineEnd );
+
+    SEG tanStartSeg, tanEndSeg;
+
+    if( useChainStart )
+    {
+        tanStartSeg = SEG( m_line.CPoint( firstArcPt - 1 ), m_line.CPoint( firstArcPt ) );
+    }
+    else
+    {
+        if( !arcOwnTanIntersect )
+            return;
+
+        tanStartSeg = SEG( *arcOwnTanIntersect, oldArc.GetP0() );
+    }
+
+    if( useChainEnd )
+    {
+        tanEndSeg = SEG( m_line.CPoint( lastArcPt ), m_line.CPoint( lastArcPt + 1 ) );
+    }
+    else
+    {
+        if( !arcOwnTanIntersect )
+            return;
+
+        tanEndSeg = SEG( *arcOwnTanIntersect, oldArc.GetP1() );
+    }
+
+    OPT_VECTOR2I tanIntersect = tanStartSeg.IntersectLines( tanEndSeg );
+
+    if( !tanIntersect )
+        return; // parallel tangents have no tangent-circle solution
+
+    // Reorient tangent segments so they emanate from the intersection point, so the
+    // constraint math below operates on the (intersect, arc-endpoint) directed segments.
+    SEG tanStartFromIntersect = SEG( *tanIntersect, oldArc.GetP0() );
+    SEG tanEndFromIntersect = SEG( *tanIntersect, oldArc.GetP1() );
+
+    auto furthestFromIntersect = [&]( const VECTOR2I& aA, const VECTOR2I& aB ) -> VECTOR2I
+    {
+        return ( aA - *tanIntersect ).EuclideanNorm() > ( aB - *tanIntersect ).EuclideanNorm() ? aA : aB;
+    };
+
+    VECTOR2I tanStartFar = furthestFromIntersect( tanStartSeg.A, tanStartSeg.B );
+    VECTOR2I tanEndFar = furthestFromIntersect( tanEndSeg.A, tanEndSeg.B );
+    VECTOR2I tempTangentPoint = furthestFromIntersect( tanStartFar, tanEndFar ) == tanEndFar ? tanStartFar : tanEndFar;
+
+    CIRCLE maxTanCircle;
+    maxTanCircle.ConstructFromTanTanPt( tanStartFromIntersect, tanEndFromIntersect, tempTangentPoint );
+
+    VECTOR2I maxTanPtStart = tanStartFromIntersect.LineProject( maxTanCircle.Center );
+    VECTOR2I maxTanPtEnd = tanEndFromIntersect.LineProject( maxTanCircle.Center );
+
+    SEG cSegTanStart( maxTanPtStart, *tanIntersect );
+    SEG cSegTanEnd( maxTanPtEnd, *tanIntersect );
+    SEG cSegChord( maxTanPtStart, maxTanPtEnd );
+
+    VECTOR2I oldMid = oldArc.GetArcMid();
+    int      cSegTanStartSide = cSegTanStart.Side( oldMid );
+    int      cSegTanEndSide = cSegTanEnd.Side( oldMid );
+    int      cSegChordSide = cSegChord.Side( oldMid );
+
+    VECTOR2I cursor = aP;
+
+    if( cSegTanStartSide != cSegTanStart.Side( cursor ) || cSegTanEndSide != cSegTanEnd.Side( cursor )
+        || cSegChordSide != cSegChord.Side( cursor ) )
+    {
+        VECTOR2I best = cSegTanStart.NearestPoint( cursor );
+
+        for( const VECTOR2I& candidate : { cSegTanEnd.NearestPoint( cursor ), cSegChord.NearestPoint( cursor ) } )
+        {
+            if( ( candidate - cursor ).SquaredEuclideanNorm() < ( best - cursor ).SquaredEuclideanNorm() )
+            {
+                best = candidate;
+            }
+        }
+
+        cursor = best;
+    }
+
+    if( ( cursor - maxTanCircle.Center ).EuclideanNorm() < maxTanCircle.Radius )
+        cursor = maxTanCircle.NearestPoint( cursor );
+
+    CIRCLE c;
+    c.ConstructFromTanTanPt( tanStartSeg, tanEndSeg, cursor );
+
+    if( c.Radius <= 0 )
+        return;
+
+    VECTOR2I newCenter = c.Center;
+    VECTOR2I newStart = tanStartSeg.LineProject( newCenter );
+    VECTOR2I newEnd = tanEndSeg.LineProject( newCenter );
+
+    // Non-tangent side keeps the original arc endpoint in the chain so the corner
+    // stays put while a new tangent stub grows out to newStart.
+    int maxStubIU = KiROUND( ADVANCED_CFG::GetCfg().m_MaxTrackLengthToKeep * pcbIUScale.IU_PER_MM );
+
+    int prefixCutoff = useChainStart ? ( firstArcPt - 1 ) : firstArcPt;
+    int suffixCutoff = useChainEnd ? ( lastArcPt + 1 ) : lastArcPt;
+
+    if( ( newEnd - newStart ).EuclideanNorm() <= maxStubIU )
+    {
+        SHAPE_LINE_CHAIN rebuilt;
+        rebuilt.SetWidth( m_line.Width() );
+
+        if( prefixCutoff >= 0 )
+            rebuilt.Append( m_line.Slice( 0, prefixCutoff ) );
+
+        if( suffixCutoff <= m_line.PointCount() - 1 )
+            rebuilt.Append( m_line.Slice( suffixCutoff, m_line.PointCount() - 1 ) );
+
+        m_line = rebuilt;
+        return;
+    }
+
+    if( firstArcPt > 0 )
+    {
+        VECTOR2I anchor = useChainStart ? m_line.CPoint( firstArcPt - 1 ) : m_line.CPoint( firstArcPt );
+
+        if( ( anchor - newStart ).EuclideanNorm() <= maxStubIU )
+        {
+            newStart = anchor;
+            prefixCutoff = useChainStart ? ( firstArcPt - 2 ) : ( firstArcPt - 1 );
+        }
+    }
+
+    if( lastArcPt < m_line.PointCount() - 1 )
+    {
+        VECTOR2I anchor = useChainEnd ? m_line.CPoint( lastArcPt + 1 ) : m_line.CPoint( lastArcPt );
+
+        if( ( anchor - newEnd ).EuclideanNorm() <= maxStubIU )
+        {
+            newEnd = anchor;
+            suffixCutoff = useChainEnd ? ( lastArcPt + 2 ) : ( lastArcPt + 1 );
+        }
+    }
+
+    VECTOR2I  newMid = CalcArcMid( newStart, newEnd, newCenter );
+    SHAPE_ARC newArc( newStart, newMid, newEnd, width );
+
+    SHAPE_LINE_CHAIN rebuilt;
+    rebuilt.SetWidth( m_line.Width() );
+
+    if( prefixCutoff >= 0 )
+        rebuilt.Append( m_line.Slice( 0, prefixCutoff ) );
+
+    rebuilt.Append( newArc );
+
+    if( suffixCutoff <= m_line.PointCount() - 1 )
+        rebuilt.Append( m_line.Slice( suffixCutoff, m_line.PointCount() - 1 ) );
+
+    m_line = rebuilt;
 }
 
 VECTOR2I LINE::snapDraggedCorner(
@@ -1133,9 +1412,12 @@ void LINE::AppendVia( const VIA& aVia )
         Reverse();
     }
 
+    dropVia();
+
     m_via = aVia.Clone();
     m_via->SetOwner( this );
     m_via->SetNet( m_net );
+    m_ownsVia = true;
 }
 
 
@@ -1145,6 +1427,8 @@ void LINE::LinkVia( VIA* aVia )
     {
         Reverse();
     }
+
+    dropVia();
 
     m_via = aVia;
     Link( aVia );
@@ -1213,17 +1497,14 @@ void LINE::ClipVertexRange( int aStart, int aEnd )
 
     if( IsLinked() )
     {
+        auto oldLinks( m_links );
         wxASSERT( m_links.size() < INT_MAX );
         wxASSERT( static_cast<int>( m_links.size() ) >= ( lastLink - firstLink ) );
 
-        // Note: The range includes aEnd, but we have n-1 segments.
-        std::rotate(
-            m_links.begin(),
-            m_links.begin() + firstLink,
-            m_links.begin() + lastLink
-        );
 
-        m_links.resize( lastLink - firstLink + 1 );
+        m_links.clear();
+        for( int i = firstLink; i <= lastLink; i++ )
+            m_links.push_back( oldLinks[i] );
     }
 }
 
@@ -1359,15 +1640,10 @@ void LINE::Clear()
 
 void LINE::RemoveVia()
 {
-    if( m_via )
-    {
-        if( ContainsLink( m_via ) )
-            Unlink( m_via );
-        if( m_via->BelongsTo( this ) )
-            delete m_via;
-    }
+    if( m_via && ContainsLink( m_via ) )
+        Unlink( m_via );
 
-    m_via = nullptr;
+    dropVia();
 }
 
 
@@ -1391,6 +1667,39 @@ int LINE::FindSegment( const SEGMENT* aSeg ) const
 
     return -1;
 }
+
+
+SEGMENT* LINE::FindLinkedSegment( const SEG& aSeg ) const
+{
+    for( auto lnk : Links() )
+    {
+        if( auto seg = dyn_cast<SEGMENT*>( lnk ) )
+        {
+            if( seg->Seg() == aSeg || seg->Seg() == aSeg.Reversed() )
+                return seg;
+        }
+    }
+
+    return nullptr;
+}
+
+
+SEGMENT* LINE::FindLinkContainingVertex( const VECTOR2I& aP ) const
+{
+    for( auto lnk : Links() )
+    {
+        if( auto seg = dyn_cast<SEGMENT*>( lnk ) )
+        {
+            if( seg->Seg().Contains( aP ) )
+            {
+                return seg;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
 
 }
 

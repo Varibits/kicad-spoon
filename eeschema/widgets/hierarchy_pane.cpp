@@ -16,30 +16,32 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <optional>
+
+#include <wx/object.h>
+#include <wx/generic/textdlgg.h>
+#include <wx/menu.h>
+#include <wx/wupdlock.h>
+#include <wx/msgdlg.h>
+
+#include <sch_render_settings.h>
 #include <bitmaps.h>
 #include <sch_edit_frame.h>
 #include <sch_commit.h>
-#include <connection_graph.h>
+#include <connectivity/conn_navigation.h>
 #include <schematic.h>
 #include <gal/color4d.h>
 #include <layer_ids.h>
 #include <tool/tool_manager.h>
 #include <tools/sch_actions.h>
 #include <hierarchy_pane.h>
+#include <dialogs/dialog_sheet_name_entry.h>
 #include <project/project_local_settings.h>
 #include <kiface_base.h>
-#include <wx/object.h>
-#include <wx/generic/textdlgg.h>
-#include <wx/menu.h>
-#include <wx/wupdlock.h>
-#include <wx/msgdlg.h>
+
 
 /**
  * Store an SCH_SHEET_PATH of each sheet in hierarchy.
@@ -133,17 +135,7 @@ void HIERARCHY_PANE::buildHierarchyTree( SCH_SHEET_PATH* aList, const wxTreeItem
         SCH_SHEET* sheet = static_cast<SCH_SHEET*>( aItem );
         aList->push_back( sheet );
 
-        wxString     sheetNameBase = sheet->GetField( FIELD_T::SHEET_NAME )->GetShownText( false );
-
-        // If the sheet name is empty, use the filename (without extension) as fallback
-        if( sheetNameBase.IsEmpty() )
-        {
-            wxFileName fn( sheet->GetFileName() );
-            sheetNameBase = fn.GetName();
-        }
-
-        wxString     sheetName = formatPageString( sheetNameBase, aList->GetPageNumber() );
-        wxTreeItemId child = m_tree->AppendItem( aParent, sheetName, 0, 1 );
+        wxTreeItemId child = m_tree->AppendItem( aParent, formatSheetLabel( *aList ), 0, 1 );
         m_tree->SetItemData( child, new TREE_ITEM_DATA( *aList ) );
 
         buildHierarchyTree( aList, child );
@@ -315,18 +307,8 @@ void HIERARCHY_PANE::UpdateHierarchyTree( bool aClear )
             m_list.clear();
             m_list.push_back( sheet );
 
-            wxString sheetNameBase = sheet->GetShownName( false );
-
-            // If the sheet name is empty, use the filename (without extension) as fallback
-            if( sheetNameBase.IsEmpty() && sheet->GetScreen() )
-            {
-                wxFileName fn( sheet->GetScreen()->GetFileName() );
-                sheetNameBase = fn.GetName();
-            }
-
             // Create tree item for this top-level sheet
-            wxString sheetName = formatPageString( sheetNameBase, m_list.GetPageNumber() );
-            wxTreeItemId topLevelItem = m_tree->AppendItem( projectRoot, sheetName, 0, 1 );
+            wxTreeItemId topLevelItem = m_tree->AppendItem( projectRoot, formatSheetLabel( m_list ), 0, 1 );
             m_tree->SetItemData( topLevelItem, new TREE_ITEM_DATA( m_list ) );
 
             // Build hierarchy for this top-level sheet
@@ -414,10 +396,7 @@ void HIERARCHY_PANE::UpdateLabelsHierarchyTree()
                 if( !itemData )     // happens if not shown in wxTreeCtrl m_tree (virtual sheet)
                     return;
 
-                SCH_SHEET* sheet = itemData->m_SheetPath.Last();
-                wxString   sheetNameBase = sheet->GetField( FIELD_T::SHEET_NAME )->GetShownText( false );
-                wxString   sheetName = formatPageString( sheetNameBase,
-                                                         itemData->m_SheetPath.GetPageNumber() );
+                wxString sheetName = formatSheetLabel( itemData->m_SheetPath );
 
                 if( m_tree->GetItemText( id ) != sheetName )
                     m_tree->SetItemText( id, sheetName );
@@ -503,6 +482,52 @@ void HIERARCHY_PANE::onContextMenu( wxContextMenuEvent& aEvent )
 }
 
 
+void HIERARCHY_PANE::resyncAfterTopLevelSheetChange( const SCH_SHEET_PATH& aPreviousSheet )
+{
+    // Adding or removing a top-level sheet drops the connection graph, and the emptied graph
+    // reads as minor, so no cleanup is needed to get a full rebuild out of this
+    SCH_COMMIT dummy( m_frame );
+
+    m_frame->RecalculateConnections( &dummy, NO_CLEANUP );
+    m_frame->UpdateHierarchyNavigator();
+
+    // Removing the displayed sheet moves the current sheet without telling the canvas, which
+    // otherwise keeps drawing the deleted screen and the surviving page looks empty
+    if( m_frame->GetCurrentSheet() != aPreviousSheet )
+        m_frame->DisplayCurrentSheet();
+
+    m_frame->OnModify();
+}
+
+
+/**
+ * A sheet name and the file name that backs it.
+ */
+struct NEW_SHEET
+{
+    wxString m_Name;
+    wxString m_Filename;
+};
+
+
+/**
+ * Prompt the user for a new top-level sheet name and file name, reporting problems as they
+ * type.
+ *
+ * @return the accepted name and file, or std::nullopt if the user cancels.
+ */
+static std::optional<NEW_SHEET> getSafeNameForNewSheet( SCH_EDIT_FRAME& aFrame, const wxString& aProjectPath )
+{
+    DIALOG_SHEET_NAME_ENTRY dlg( &aFrame, _( "New Top-Level Sheet" ), aFrame.Schematic(), aProjectPath,
+                                 _( "Untitled" ) );
+
+    if( dlg.ShowModal() != wxID_OK )
+        return std::nullopt;
+
+    return NEW_SHEET{ dlg.GetSheetName(), dlg.GetSheetFileName() };
+}
+
+
 void HIERARCHY_PANE::onRightClick( wxTreeItemId aItem )
 {
     wxMenu          ctxMenu;
@@ -551,57 +576,40 @@ void HIERARCHY_PANE::onRightClick( wxTreeItemId aItem )
     {
     case NEW_TOP_LEVEL_SHEET:
     {
-        // Create a new top-level sheet
-        wxTextEntryDialog dlg( m_frame, _( "Enter name for new top-level sheet:" ),
-                                        _( "New Top-Level Sheet" ),
-                                        _( "Untitled" ) );
+        const std::optional<NEW_SHEET> accepted =
+                getSafeNameForNewSheet( *m_frame, m_frame->Prj().GetProjectDirectory() );
 
-        if( dlg.ShowModal() == wxID_OK )
+        if( accepted )
         {
-            wxString newName = dlg.GetValue();
+            SCH_SHEET_PATH previousSheet = m_frame->GetCurrentSheet();
 
-            if( !newName.IsEmpty() )
+            // Create new sheet and screen
+            SCH_SHEET*  newSheet = new SCH_SHEET( &m_frame->Schematic() );
+            SCH_SCREEN* newScreen = new SCH_SCREEN( &m_frame->Schematic() );
+
+            newSheet->SetScreen( newScreen );
+            newSheet->GetField( FIELD_T::SHEET_NAME )->SetText( accepted->m_Name );
+
+            newSheet->SetFileName( accepted->m_Filename );
+            newScreen->SetFileName( accepted->m_Filename );
+
+            // Find the lowest unused page number
+            SCH_SHEET_LIST hierarchy = m_frame->Schematic().Hierarchy();
+            int            nextPage = 1;
+            wxString       pageStr;
+
+            do
             {
-                SCH_COMMIT commit( m_frame );
+                pageStr = wxString::Format( "%d", nextPage++ );
+            } while( hierarchy.PageNumberExists( pageStr ) );
 
-                // Create new sheet and screen
-                SCH_SHEET* newSheet = new SCH_SHEET( &m_frame->Schematic() );
-                SCH_SCREEN* newScreen = new SCH_SCREEN( &m_frame->Schematic() );
+            m_frame->Schematic().AddTopLevelSheet( newSheet );
 
-                newSheet->SetScreen( newScreen );
-                newSheet->GetField( FIELD_T::SHEET_NAME )->SetText( newName );
+            SCH_SHEET_PATH newSheetPath;
+            newSheetPath.push_back( newSheet );
+            newSheetPath.SetPageNumber( pageStr );
 
-                // Generate a unique filename
-                wxString filename = newName;
-                filename.Replace( " ", "_" );
-                filename = filename.Lower();
-
-                if( !filename.EndsWith( ".kicad_sch" ) )
-                    filename += ".kicad_sch";
-
-                newScreen->SetFileName( filename );
-
-                // Find the lowest unused page number
-                SCH_SHEET_LIST hierarchy = m_frame->Schematic().Hierarchy();
-                int            nextPage = 1;
-                wxString       pageStr;
-
-                do
-                {
-                    pageStr = wxString::Format( "%d", nextPage++ );
-                } while( hierarchy.PageNumberExists( pageStr ) );
-
-                m_frame->Schematic().AddTopLevelSheet( newSheet );
-
-                SCH_SHEET_PATH newSheetPath;
-                newSheetPath.push_back( newSheet );
-                newSheetPath.SetPageNumber( pageStr );
-
-                commit.Push( _( "Add new top-level sheet" ) );
-
-                // Refresh the hierarchy tree
-                UpdateHierarchyTree();
-            }
+            resyncAfterTopLevelSheetChange( previousSheet );
         }
         break;
     }
@@ -626,16 +634,11 @@ void HIERARCHY_PANE::onRightClick( wxTreeItemId aItem )
                     break;
                 }
 
-                SCH_COMMIT commit( m_frame );
+                SCH_SHEET_PATH previousSheet = m_frame->GetCurrentSheet();
 
                 // Remove from schematic
                 if( m_frame->Schematic().RemoveTopLevelSheet( sheet ) )
-                {
-                    commit.Push( _( "Delete top-level sheet" ) );
-
-                    // Refresh the hierarchy tree
-                    UpdateHierarchyTree();
-                }
+                    resyncAfterTopLevelSheetChange( previousSheet );
             }
         }
         break;
@@ -684,7 +687,7 @@ void HIERARCHY_PANE::onRightClick( wxTreeItemId aItem )
                 }
             }
 
-            commit.Push( wxS( "Change sheet page number." ) );
+            commit.Push( _( "Change Page Number" ) );
 
             UpdateLabelsHierarchyTree();
         }
@@ -720,55 +723,69 @@ void HIERARCHY_PANE::onTreeEditFinished( wxTreeEvent& event )
 
     if( data && data->m_SheetPath.Last() )
     {
-        if( !newName.IsEmpty() )
-        {
-            // The editor holds only the page name as a text, while normally
-            // the tree items displaying it suffixed with the page number
-            if( data->m_SheetPath.Last()->GetName() != newName )
-            {
-                SCH_COMMIT commit( m_frame );
-                SCH_SCREEN* modifyScreen = nullptr;
-
-                // For top-level sheets (size == 1), modify on the virtual root's screen
-                // For sub-sheets, modify on the parent sheet's screen
-                if( data->m_SheetPath.size() == 1 )
-                {
-                    modifyScreen = m_frame->Schematic().Root().GetScreen();
-                }
-                else
-                {
-                    const SCH_SHEET* parentSheet = data->m_SheetPath.GetSheet( data->m_SheetPath.size() - 2 );
-                    if( parentSheet )
-                        modifyScreen = parentSheet->GetScreen();
-                }
-
-                if( modifyScreen )
-                {
-                    commit.Modify( data->m_SheetPath.Last()->GetField( FIELD_T::SHEET_NAME ),
-                                   modifyScreen );
-
-                    data->m_SheetPath.Last()->SetName( newName );
-
-                    renameIdenticalSheets( data->m_SheetPath, newName, &commit );
-
-                    if( !commit.Empty() )
-                        commit.Push( _( "Renaming sheet" ) );
-
-                    if( data->m_SheetPath == m_frame->GetCurrentSheet() )
-                    {
-                        m_frame->OnPageSettingsChange();
-                    }
-                }
-            }
-        }
-
-        m_tree->SetItemText( event.GetItem(), formatPageString( data->m_SheetPath.Last()->GetName(),
-                                                                data->m_SheetPath.GetPageNumber() ) );
-        setIdenticalSheetsHighlighted( data->m_SheetPath, false );
-        // The event needs to be rejected otherwise the SetItemText call above
+        // The event needs to be rejected otherwise the SetItemText call below
         // will be ineffective (the treeview item will hold the editor's content)
         event.Veto();
+
+        // The editor holds only the page name as a text, while normally
+        // the tree items displaying it suffixed with the page number
+        if( !newName.IsEmpty() && data->m_SheetPath.Last()->GetName() != newName )
+        {
+            // The commit rebuilds the tree, which cannot happen inside this edit event; resolve the
+            // path again later since the schematic may be replaced first
+            CallAfter( [this, path = data->m_SheetPath.Path(), newName]()
+                       {
+                           if( m_frame->IsClosing() )
+                               return;
+
+                           std::optional<SCH_SHEET_PATH> current =
+                                   m_frame->Schematic().Hierarchy().GetSheetPathByKIIDPath( path );
+
+                           if( current )
+                               renameSheet( *current, newName );
+                       } );
+            return;
+        }
+
+        m_tree->SetItemText( event.GetItem(), formatSheetLabel( data->m_SheetPath ) );
+        setIdenticalSheetsHighlighted( data->m_SheetPath, false );
     }
+}
+
+
+void HIERARCHY_PANE::renameSheet( const SCH_SHEET_PATH& aPath, const wxString& aNewName )
+{
+    SCH_COMMIT  commit( m_frame );
+    SCH_SCREEN* modifyScreen = nullptr;
+
+    // For top-level sheets (size == 1), modify on the virtual root's screen
+    // For sub-sheets, modify on the parent sheet's screen
+    if( aPath.size() == 1 )
+    {
+        modifyScreen = m_frame->Schematic().Root().GetScreen();
+    }
+    else
+    {
+        const SCH_SHEET* parentSheet = aPath.GetSheet( aPath.size() - 2 );
+
+        if( parentSheet )
+            modifyScreen = parentSheet->GetScreen();
+    }
+
+    if( !modifyScreen )
+        return;
+
+    commit.Modify( aPath.Last()->GetField( FIELD_T::SHEET_NAME ), modifyScreen );
+
+    aPath.Last()->SetName( aNewName );
+
+    renameIdenticalSheets( aPath, aNewName, &commit );
+
+    if( !commit.Empty() )
+        commit.Push( _( "Rename Sheet" ) );
+
+    if( aPath == m_frame->GetCurrentSheet() )
+        m_frame->OnPageSettingsChange();
 }
 
 
@@ -847,6 +864,25 @@ wxString HIERARCHY_PANE::formatPageString( const wxString& aName, const wxString
 }
 
 
+wxString HIERARCHY_PANE::formatSheetLabel( const SCH_SHEET_PATH& aPath )
+{
+    SCH_SHEET* sheet = aPath.Last();
+    wxString   name = sheet->GetShownName( FOR_GUI );
+
+    if( name.IsEmpty() )
+    {
+        // A new root sheet has no file field, only its screen's default name
+        if( sheet->GetScreen() )
+            name = wxFileName( sheet->GetScreen()->GetFileName() ).GetName();
+
+        if( name.IsEmpty() )
+            name = wxFileName( sheet->GetFileName() ).GetName();
+    }
+
+    return formatPageString( name, aPath.GetPageNumber() );
+}
+
+
 void HIERARCHY_PANE::UpdateNetHighlight( const wxString& aNetName )
 {
     m_highlightedNet = aNetName;
@@ -858,39 +894,32 @@ void HIERARCHY_PANE::UpdateNetHighlight( const wxString& aNetName )
 
     if( !aNetName.IsEmpty() && m_frame->Schematic().IsValid() )
     {
-        CONNECTION_GRAPH* graph = m_frame->Schematic().ConnectionGraph();
-
-        if( graph )
-        {
-            for( const CONNECTION_SUBGRAPH* sg : graph->GetAllSubgraphs( aNetName ) )
-            {
-                if( sg && sg->GetSheet().Last() )
-                    sheetsWithNet.insert( sg->GetSheet().PathAsString() );
-            }
-        }
+        for( const KIID_PATH& path : SCH_CONNECTIVITY::NAVIGATION_QUERY( m_frame->Schematic() ).NetSheets( aNetName ) )
+            sheetsWithNet.insert( path.AsString() );
     }
 
-    std::function<void( const wxTreeItemId& )> recurse = [&]( const wxTreeItemId& id )
-    {
-        wxCHECK_RET( id.IsOk(), wxT( "Invalid tree item" ) );
+    std::function<void( const wxTreeItemId& )> recurse =
+            [&]( const wxTreeItemId& id )
+            {
+                wxCHECK_RET( id.IsOk(), wxT( "Invalid tree item" ) );
 
-        TREE_ITEM_DATA* data = static_cast<TREE_ITEM_DATA*>( m_tree->GetItemData( id ) );
+                TREE_ITEM_DATA* data = static_cast<TREE_ITEM_DATA*>( m_tree->GetItemData( id ) );
 
-        if( data )
-        {
-            bool mark = sheetsWithNet.count( data->m_SheetPath.PathAsString() ) > 0;
-            m_tree->SetItemTextColour( id, mark ? markText : wxNullColour );
-        }
+                if( data )
+                {
+                    bool mark = sheetsWithNet.count( data->m_SheetPath.Path().AsString() ) > 0;
+                    m_tree->SetItemTextColour( id, mark ? markText : wxNullColour );
+                }
 
-        wxTreeItemIdValue cookie;
-        wxTreeItemId      child = m_tree->GetFirstChild( id, cookie );
+                wxTreeItemIdValue cookie;
+                wxTreeItemId      child = m_tree->GetFirstChild( id, cookie );
 
-        while( child.IsOk() )
-        {
-            recurse( child );
-            child = m_tree->GetNextChild( id, cookie );
-        }
-    };
+                while( child.IsOk() )
+                {
+                    recurse( child );
+                    child = m_tree->GetNextChild( id, cookie );
+                }
+            };
 
     if( m_tree->GetRootItem().IsOk() )
         recurse( m_tree->GetRootItem() );
@@ -898,29 +927,30 @@ void HIERARCHY_PANE::UpdateNetHighlight( const wxString& aNetName )
 
 void HIERARCHY_PANE::setIdenticalSheetsHighlighted( const SCH_SHEET_PATH& path, bool highLighted )
 {
-    std::function<void( const wxTreeItemId& )> recursiveDescent = [&]( const wxTreeItemId& id )
-    {
-        wxCHECK_RET( id.IsOk(), wxT( "Invalid tree item" ) );
+    std::function<void( const wxTreeItemId& )> recursiveDescent =
+            [&]( const wxTreeItemId& id )
+            {
+                wxCHECK_RET( id.IsOk(), wxT( "Invalid tree item" ) );
 
-        TREE_ITEM_DATA* itemData = static_cast<TREE_ITEM_DATA*>( m_tree->GetItemData( id ) );
+                TREE_ITEM_DATA* itemData = static_cast<TREE_ITEM_DATA*>( m_tree->GetItemData( id ) );
 
-        // Skip items without data (e.g., project root node)
-        if( itemData && itemData->m_SheetPath.Cmp( path ) != 0 && itemData->m_SheetPath.Last() == path.Last() )
-        {
-            wxFont font = m_tree->GetItemFont( id );
-            font.SetUnderlined( highLighted );
-            m_tree->SetItemFont( id, font );
-        }
+                // Skip items without data (e.g., project root node)
+                if( itemData && itemData->m_SheetPath.Cmp( path ) != 0 && itemData->m_SheetPath.Last() == path.Last() )
+                {
+                    wxFont font = m_tree->GetItemFont( id );
+                    font.SetUnderlined( highLighted );
+                    m_tree->SetItemFont( id, font );
+                }
 
-        wxTreeItemIdValue cookie;
-        wxTreeItemId      child = m_tree->GetFirstChild( id, cookie );
+                wxTreeItemIdValue cookie;
+                wxTreeItemId      child = m_tree->GetFirstChild( id, cookie );
 
-        while( child.IsOk() )
-        {
-            recursiveDescent( child );
-            child = m_tree->GetNextChild( id, cookie );
-        }
-    };
+                while( child.IsOk() )
+                {
+                    recursiveDescent( child );
+                    child = m_tree->GetNextChild( id, cookie );
+                }
+            };
 
     recursiveDescent( m_tree->GetRootItem() );
 }
@@ -928,72 +958,72 @@ void HIERARCHY_PANE::setIdenticalSheetsHighlighted( const SCH_SHEET_PATH& path, 
 void HIERARCHY_PANE::renameIdenticalSheets( const SCH_SHEET_PATH& renamedSheet,
                                             const wxString newName, SCH_COMMIT* commit )
 {
-    std::function<void( const wxTreeItemId& )> recursiveDescent = [&]( const wxTreeItemId& id )
-    {
-        wxCHECK_RET( id.IsOk(), wxT( "Invalid tree item" ) );
-
-        TREE_ITEM_DATA* data = static_cast<TREE_ITEM_DATA*>( m_tree->GetItemData( id ) );
-
-        // Skip items without data (e.g., project root node)
-        if( !data )
-        {
-            wxTreeItemIdValue cookie;
-            wxTreeItemId      child = m_tree->GetFirstChild( id, cookie );
-
-            while( child.IsOk() )
+    std::function<void( const wxTreeItemId& )> recursiveDescent =
+            [&]( const wxTreeItemId& id )
             {
-                recursiveDescent( child );
-                child = m_tree->GetNextChild( id, cookie );
-            }
+                wxCHECK_RET( id.IsOk(), wxT( "Invalid tree item" ) );
 
-            return;
-        }
+                TREE_ITEM_DATA* data = static_cast<TREE_ITEM_DATA*>( m_tree->GetItemData( id ) );
 
-        // Check if this is an identical sheet that needs renaming (but not the renamed sheet itself)
-        if( data->m_SheetPath.Cmp( renamedSheet ) != 0
-            && data->m_SheetPath.Last() == renamedSheet.Last() )
-        {
-            SCH_SCREEN* modifyScreen = nullptr;
-
-            // For top-level sheets (size == 1), modify on the virtual root's screen
-            // For sub-sheets, modify on the parent sheet's screen
-            if( data->m_SheetPath.size() == 1 )
-            {
-                modifyScreen = m_frame->Schematic().Root().GetScreen();
-            }
-            else
-            {
-                const SCH_SHEET* parentSheet = data->m_SheetPath.GetSheet( data->m_SheetPath.size() - 2 );
-                if( parentSheet )
-                    modifyScreen = parentSheet->GetScreen();
-            }
-
-            if( modifyScreen )
-            {
-                commit->Modify( data->m_SheetPath.Last()->GetField( FIELD_T::SHEET_NAME ),
-                                modifyScreen );
-
-                data->m_SheetPath.Last()->SetName( newName );
-
-                if( data->m_SheetPath == m_frame->GetCurrentSheet() )
+                // Skip items without data (e.g., project root node)
+                if( !data )
                 {
-                    m_frame->OnPageSettingsChange();
+                    wxTreeItemIdValue cookie;
+                    wxTreeItemId      child = m_tree->GetFirstChild( id, cookie );
+
+                    while( child.IsOk() )
+                    {
+                        recursiveDescent( child );
+                        child = m_tree->GetNextChild( id, cookie );
+                    }
+
+                    return;
                 }
 
-                m_tree->SetItemText( id, formatPageString( data->m_SheetPath.Last()->GetName(),
-                                                           data->m_SheetPath.GetPageNumber() ) );
-            }
-        }
+                // Check if this is an identical sheet that needs renaming (but not the renamed sheet itself)
+                if( data->m_SheetPath.Cmp( renamedSheet ) != 0
+                    && data->m_SheetPath.Last() == renamedSheet.Last() )
+                {
+                    SCH_SCREEN* modifyScreen = nullptr;
 
-        wxTreeItemIdValue cookie;
-        wxTreeItemId      child = m_tree->GetFirstChild( id, cookie );
+                    // For top-level sheets (size == 1), modify on the virtual root's screen
+                    // For sub-sheets, modify on the parent sheet's screen
+                    if( data->m_SheetPath.size() == 1 )
+                    {
+                        modifyScreen = m_frame->Schematic().Root().GetScreen();
+                    }
+                    else
+                    {
+                        const SCH_SHEET* parentSheet = data->m_SheetPath.GetSheet( data->m_SheetPath.size() - 2 );
+                        if( parentSheet )
+                            modifyScreen = parentSheet->GetScreen();
+                    }
 
-        while( child.IsOk() )
-        {
-            recursiveDescent( child );
-            child = m_tree->GetNextChild( id, cookie );
-        }
-    };
+                    if( modifyScreen )
+                    {
+                        commit->Modify( data->m_SheetPath.Last()->GetField( FIELD_T::SHEET_NAME ),
+                                        modifyScreen );
+
+                        data->m_SheetPath.Last()->SetName( newName );
+
+                        if( data->m_SheetPath == m_frame->GetCurrentSheet() )
+                        {
+                            m_frame->OnPageSettingsChange();
+                        }
+
+                        m_tree->SetItemText( id, formatSheetLabel( data->m_SheetPath ) );
+                    }
+                }
+
+                wxTreeItemIdValue cookie;
+                wxTreeItemId      child = m_tree->GetFirstChild( id, cookie );
+
+                while( child.IsOk() )
+                {
+                    recursiveDescent( child );
+                    child = m_tree->GetNextChild( id, cookie );
+                }
+            };
 
     recursiveDescent( m_tree->GetRootItem() );
 }

@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "item_modification_routine.h"
@@ -30,14 +26,13 @@
 #include <geometry/shape_rect.h>
 #include <geometry/shape_utils.h>
 #include <geometry/vector_utils.h>
-#include <math.h>
 
+#include <board.h>
+#include <footprint.h>
 #include <pad.h>
 #include <pcb_track.h>
 #include <tools/pcb_tool_utils.h>
 #include <confirm.h>
-#include <board.h>
-#include <wx/log.h>
 
 namespace
 {
@@ -98,6 +93,52 @@ bool ITEM_MODIFICATION_ROUTINE::ModifyLineOrDeleteIfZeroLength( PCB_SHAPE& aLine
     }
 
     return removed;
+}
+
+
+void ITEM_MODIFICATION_ROUTINE::SplitCornerConstraint( const CONSTRAINT_MEMBER& aCornerA,
+                                                       const CONSTRAINT_MEMBER& aCornerB,
+                                                       const CONSTRAINT_MEMBER& aInsertedForA,
+                                                       const CONSTRAINT_MEMBER& aInsertedForB )
+{
+    BOARD_ITEM* container = GetBoard();
+    BOARD*      board = container ? container->GetBoard() : nullptr;
+
+    if( !board )
+        return;
+
+    std::vector<PCB_CONSTRAINT*> constraints( board->Constraints().begin(), board->Constraints().end() );
+
+    for( FOOTPRINT* footprint : board->Footprints() )
+        constraints.insert( constraints.end(), footprint->Constraints().begin(), footprint->Constraints().end() );
+
+    for( PCB_CONSTRAINT* constraint : constraints )
+    {
+        if( constraint->GetConstraintType() != PCB_CONSTRAINT_TYPE::COINCIDENT )
+            continue;
+
+        std::vector<CONSTRAINT_MEMBER>& members = constraint->Members();
+
+        if( members.size() != 2 )
+            continue;
+
+        // Match on the lines alone, because the operation can move the corner to another anchor
+        if( !( ( members[0].m_item == aCornerA.m_item && members[1].m_item == aCornerB.m_item )
+               || ( members[0].m_item == aCornerB.m_item && members[1].m_item == aCornerA.m_item ) ) )
+        {
+            continue;
+        }
+
+        GetHandler().MarkItemModified( *constraint );
+        members = { aCornerA, aInsertedForA };
+
+        auto split = std::make_unique<PCB_CONSTRAINT>( constraint->GetParent(), PCB_CONSTRAINT_TYPE::COINCIDENT );
+        split->AddMember( aCornerB.m_item, aCornerB.m_anchor, aCornerB.m_index );
+        split->AddMember( aInsertedForB.m_item, aInsertedForB.m_anchor, aInsertedForB.m_index );
+
+        GetHandler().AddNewItem( std::move( split ) );
+        return;
+    }
 }
 
 
@@ -182,13 +223,29 @@ void LINE_FILLET_ROUTINE::ProcessLinePair( PCB_SHAPE& aLineA, PCB_SHAPE& aLineB 
 
     CHANGE_HANDLER& handler = GetHandler();
 
+    const KIID     arcId = tArc->m_Uuid;
+    const VECTOR2I arcStart = tArc->GetStart();
+
     handler.AddNewItem( std::move( tArc ) );
+
+    // GetSharedEndpoints hands back a pointer into the segment, so A means the line's start
+    const CONSTRAINT_ANCHOR cornerA = a_pt == &seg_a.A ? CONSTRAINT_ANCHOR::START : CONSTRAINT_ANCHOR::END;
+    const CONSTRAINT_ANCHOR cornerB = b_pt == &seg_b.A ? CONSTRAINT_ANCHOR::START : CONSTRAINT_ANCHOR::END;
 
     *a_pt = t1newPoint;
     *b_pt = t2newPoint;
 
-    ModifyLineOrDeleteIfZeroLength( aLineA, seg_a );
-    ModifyLineOrDeleteIfZeroLength( aLineB, seg_b );
+    const bool removedA = ModifyLineOrDeleteIfZeroLength( aLineA, seg_a );
+    const bool removedB = ModifyLineOrDeleteIfZeroLength( aLineB, seg_b );
+
+    if( !removedA && !removedB )
+    {
+        const CONSTRAINT_ANCHOR arcForA = t1newPoint == arcStart ? CONSTRAINT_ANCHOR::START : CONSTRAINT_ANCHOR::END;
+        const CONSTRAINT_ANCHOR arcForB = t2newPoint == arcStart ? CONSTRAINT_ANCHOR::START : CONSTRAINT_ANCHOR::END;
+
+        SplitCornerConstraint( { aLineA.m_Uuid, cornerA }, { aLineB.m_Uuid, cornerB }, { arcId, arcForA },
+                               { arcId, arcForB } );
+    }
 
     AddSuccess();
 }
@@ -248,10 +305,19 @@ void LINE_CHAMFER_ROUTINE::ProcessLinePair( PCB_SHAPE& aLineA, PCB_SHAPE& aLineB
 
     CHANGE_HANDLER& handler = GetHandler();
 
+    const KIID chamferId = tSegment->m_Uuid;
+
     handler.AddNewItem( std::move( tSegment ) );
 
-    ModifyLineOrDeleteIfZeroLength( aLineA, chamfer_result->m_updated_seg_a );
-    ModifyLineOrDeleteIfZeroLength( aLineB, chamfer_result->m_updated_seg_b );
+    const bool removedA = ModifyLineOrDeleteIfZeroLength( aLineA, chamfer_result->m_updated_seg_a );
+    const bool removedB = ModifyLineOrDeleteIfZeroLength( aLineB, chamfer_result->m_updated_seg_b );
+
+    if( !removedA && !removedB )
+    {
+        // ComputeChamferPoints leaves each line running from its far end to the chamfer
+        SplitCornerConstraint( { aLineA.m_Uuid, CONSTRAINT_ANCHOR::END }, { aLineB.m_Uuid, CONSTRAINT_ANCHOR::END },
+                               { chamferId, CONSTRAINT_ANCHOR::START }, { chamferId, CONSTRAINT_ANCHOR::END } );
+    }
 
     AddSuccess();
 }
@@ -295,17 +361,7 @@ std::optional<wxString> DOGBONE_CORNER_ROUTINE::GetStatusMessage( int aSegmentCo
 void DOGBONE_CORNER_ROUTINE::ProcessLinePair( PCB_SHAPE& aLineA, PCB_SHAPE& aLineB )
 {
     if( aLineA.GetLength() == 0.0 || aLineB.GetLength() == 0.0 )
-    {
-        wxLogTrace( "DOGBONE", "Skip: zero-length line(s) (A len=%f, B len=%f)",
-                    aLineA.GetLength(), aLineB.GetLength() );
         return;
-    }
-
-    if( !EnsureBoardOutline() )
-    {
-        wxLogTrace( "DOGBONE", "Skip: board outline unavailable" );
-        return;
-    }
 
     SEG seg_a( aLineA.GetStart(), aLineA.GetEnd() );
     SEG seg_b( aLineB.GetStart(), aLineB.GetEnd() );
@@ -313,59 +369,12 @@ void DOGBONE_CORNER_ROUTINE::ProcessLinePair( PCB_SHAPE& aLineA, PCB_SHAPE& aLin
     auto [a_pt, b_pt] = GetSharedEndpoints( seg_a, seg_b );
 
     if( !a_pt || !b_pt )
-    {
-        wxLogTrace( "DOGBONE", "Skip: segments do not share endpoint" );
         return;
-    }
 
     // Cannot handle parallel lines
     if( seg_a.Angle( seg_b ).IsHorizontal() )
     {
-        wxLogTrace( "DOGBONE", "Skip: parallel segments" );
         AddFailure();
-        return;
-    }
-
-    // Determine if this corner points into the board outline: we construct the bisector
-    // vector (as done in ComputeDogbone) and test a point a small distance in the opposite
-    // direction (i.e. exterior). If that opposite point is INSIDE the board outline, the
-    // corner indentation points inward (needs dogbone). If the opposite test point is
-    // outside, skip.
-
-    const VECTOR2I corner = *a_pt; // shared endpoint
-    // Build vectors from corner toward other ends
-    const VECTOR2I vecA = ( seg_a.A == corner ? seg_a.B - corner : seg_a.A - corner );
-    const VECTOR2I vecB = ( seg_b.A == corner ? seg_b.B - corner : seg_b.A - corner );
-    // Normalize (resize) to common length to form bisector reliably
-    int maxLen = std::max( vecA.EuclideanNorm(), vecB.EuclideanNorm() );
-
-    if( maxLen == 0 )
-    {
-        wxLogTrace( "DOGBONE", "Skip: degenerate corner (maxLen==0)" );
-        return;
-    }
-
-    VECTOR2I vecAn = vecA.Resize( maxLen );
-    VECTOR2I vecBn = vecB.Resize( maxLen );
-    VECTOR2I bisectorOutward = vecAn + vecBn; // direction inside angle region
-
-    // If vectors are nearly opposite, no meaningful dogbone
-    if( bisectorOutward.EuclideanNorm() == 0 )
-    {
-        wxLogTrace( "DOGBONE", "Skip: bisector zero (vectors opposite)" );
-        return;
-    }
-
-    // Opposite direction of bisector (points "outside" if angle is convex, or further into
-    // material if reflex). We'll sample a point a small distance along -bisectorOutward.
-    VECTOR2I sampleDir = ( -bisectorOutward ).Resize( std::min( 1000, m_params.DogboneRadiusIU ) );
-    VECTOR2I samplePoint = corner + sampleDir; // test point opposite bisector
-
-    bool oppositeInside = m_boardOutline.Contains( samplePoint );
-
-    if( !oppositeInside )
-    {
-        wxLogTrace( "DOGBONE", "Skip: corner not inward (sample outside polygon)" );
         return;
     }
 
@@ -374,15 +383,12 @@ void DOGBONE_CORNER_ROUTINE::ProcessLinePair( PCB_SHAPE& aLineA, PCB_SHAPE& aLin
 
     if( !dogbone_result )
     {
-        wxLogTrace( "DOGBONE", "Skip: ComputeDogbone failed (radius=%d slots=%d)",
-                    m_params.DogboneRadiusIU, (int) m_params.AddSlots );
         AddFailure();
         return;
     }
 
     if( dogbone_result->m_small_arc_mouth )
     {
-        wxLogTrace( "DOGBONE", "Info: small arc mouth (slots %s)", m_params.AddSlots ? "enabled" : "disabled" );
         // The arc is too small to fit the radius
         m_haveNarrowMouths = true;
     }
@@ -398,19 +404,22 @@ void DOGBONE_CORNER_ROUTINE::ProcessLinePair( PCB_SHAPE& aLineA, PCB_SHAPE& aLin
         aShape.SetLocked( aLineA.IsLocked() );
     };
 
-    const auto addSegment =
-            [&]( const SEG& aSeg )
-            {
-                if( aSeg.Length() == 0 )
-                    return;
+    const auto addSegment = [&]( const SEG& aSeg ) -> std::optional<KIID>
+    {
+        if( aSeg.Length() == 0 )
+            return std::nullopt;
 
-                auto tSegment = std::make_unique<PCB_SHAPE>( GetBoard(), SHAPE_T::SEGMENT );
-                tSegment->SetStart( aSeg.A );
-                tSegment->SetEnd( aSeg.B );
+        auto tSegment = std::make_unique<PCB_SHAPE>( GetBoard(), SHAPE_T::SEGMENT );
+        tSegment->SetStart( aSeg.A );
+        tSegment->SetEnd( aSeg.B );
 
-                copyProps( *tSegment );
-                handler.AddNewItem( std::move( tSegment ) );
-            };
+        copyProps( *tSegment );
+
+        const KIID id = tSegment->m_Uuid;
+        handler.AddNewItem( std::move( tSegment ) );
+
+        return id;
+    };
 
     tArc->SetArcGeometry( dogbone_result->m_arc.GetP0(), dogbone_result->m_arc.GetArcMid(),
                           dogbone_result->m_arc.GetP1() );
@@ -418,43 +427,31 @@ void DOGBONE_CORNER_ROUTINE::ProcessLinePair( PCB_SHAPE& aLineA, PCB_SHAPE& aLin
     // Copy properties from one of the source lines
     copyProps( *tArc );
 
-    addSegment( SEG{ dogbone_result->m_arc.GetP0(), dogbone_result->m_updated_seg_a->B } );
-    addSegment( SEG{ dogbone_result->m_arc.GetP1(), dogbone_result->m_updated_seg_b->B } );
+    const std::optional<KIID> slotA =
+            addSegment( SEG{ dogbone_result->m_arc.GetP0(), dogbone_result->m_updated_seg_a->B } );
+    const std::optional<KIID> slotB =
+            addSegment( SEG{ dogbone_result->m_arc.GetP1(), dogbone_result->m_updated_seg_b->B } );
+
+    const KIID arcId = tArc->m_Uuid;
 
     handler.AddNewItem( std::move( tArc ) );
 
-    ModifyLineOrDeleteIfZeroLength( aLineA, dogbone_result->m_updated_seg_a );
-    ModifyLineOrDeleteIfZeroLength( aLineB, dogbone_result->m_updated_seg_b );
+    const bool removedA = ModifyLineOrDeleteIfZeroLength( aLineA, dogbone_result->m_updated_seg_a );
+    const bool removedB = ModifyLineOrDeleteIfZeroLength( aLineB, dogbone_result->m_updated_seg_b );
 
-    wxLogTrace( "DOGBONE", "Success: dogbone added at (%d,%d)", corner.x, corner.y );
+    if( !removedA && !removedB )
+    {
+        // On a narrow mouth a slot reaches the line, otherwise the arc does
+        const CONSTRAINT_MEMBER heldA = slotA ? CONSTRAINT_MEMBER( *slotA, CONSTRAINT_ANCHOR::END )
+                                              : CONSTRAINT_MEMBER( arcId, CONSTRAINT_ANCHOR::START );
+        const CONSTRAINT_MEMBER heldB = slotB ? CONSTRAINT_MEMBER( *slotB, CONSTRAINT_ANCHOR::END )
+                                              : CONSTRAINT_MEMBER( arcId, CONSTRAINT_ANCHOR::END );
+
+        SplitCornerConstraint( { aLineA.m_Uuid, CONSTRAINT_ANCHOR::END }, { aLineB.m_Uuid, CONSTRAINT_ANCHOR::END },
+                               heldA, heldB );
+    }
+
     AddSuccess();
-}
-
-bool DOGBONE_CORNER_ROUTINE::EnsureBoardOutline() const
-{
-    if( m_boardOutlineCached )
-        return !m_boardOutline.IsEmpty();
-
-    m_boardOutlineCached = true;
-
-    BOARD* board = dynamic_cast<BOARD*>( GetBoard() );
-
-    if( !board )
-    {
-        wxLogTrace( "DOGBONE", "EnsureBoardOutline: board cast failed" );
-        return false;
-    }
-
-    // Build outlines; ignore errors and arcs for this classification
-    if( !board->GetBoardPolygonOutlines( m_boardOutline, false ) )
-    {
-        wxLogTrace( "DOGBONE", "EnsureBoardOutline: GetBoardPolygonOutlines failed" );
-        return false;
-    }
-
-    bool ok = !m_boardOutline.IsEmpty();
-    wxLogTrace( "DOGBONE", "EnsureBoardOutline: outline %s", ok ? "ready" : "empty" );
-    return ok;
 }
 
 
@@ -769,7 +766,7 @@ void OUTSET_ROUTINE::ProcessItem( BOARD_ITEM& aItem )
      * the ones you want to outset anyway, most usually when making a courtyard for a footprint.
      */
 
-    PCB_LAYER_ID layer = m_params.useSourceLayers ? aItem.GetLayer() : m_params.layer;
+    PCB_LAYER_ID targetLayer = m_params.useSourceLayers ? aItem.GetLayer() : m_params.layer;
 
     // Not all items have a width, even if the parameters want to copy it
     // So fall back to the given width if we can't get one.
@@ -793,7 +790,7 @@ void OUTSET_ROUTINE::ProcessItem( BOARD_ITEM& aItem )
                 std::unique_ptr<PCB_SHAPE> new_shape = std::make_unique<PCB_SHAPE>( GetBoard(), SHAPE_T::POLY );
 
                 new_shape->SetPolyShape( new_poly );
-                new_shape->SetLayer( layer );
+                new_shape->SetLayer( targetLayer );
                 new_shape->SetWidth( width );
 
                 handler.AddNewItem( std::move( new_shape ) );
@@ -825,7 +822,7 @@ void OUTSET_ROUTINE::ProcessItem( BOARD_ITEM& aItem )
                     std::unique_ptr<PCB_SHAPE> new_shape = std::make_unique<PCB_SHAPE>( GetBoard(), SHAPE_T::SEGMENT );
                     new_shape->SetStart( seg.A );
                     new_shape->SetEnd( seg.B );
-                    new_shape->SetLayer( layer );
+                    new_shape->SetLayer( targetLayer );
                     new_shape->SetWidth( width );
 
                     handler.AddNewItem( std::move( new_shape ) );
@@ -840,7 +837,7 @@ void OUTSET_ROUTINE::ProcessItem( BOARD_ITEM& aItem )
 
                     std::unique_ptr<PCB_SHAPE> new_shape = std::make_unique<PCB_SHAPE>( GetBoard(), SHAPE_T::ARC );
                     new_shape->SetArcGeometry( arc.GetP0(), arc.GetArcMid(), arc.GetP1() );
-                    new_shape->SetLayer( layer );
+                    new_shape->SetLayer( targetLayer );
                     new_shape->SetWidth( width );
 
                     handler.AddNewItem( std::move( new_shape ) );
@@ -875,7 +872,7 @@ void OUTSET_ROUTINE::ProcessItem( BOARD_ITEM& aItem )
                     new_shape->SetRectangleHeight( grid_rect.GetHeight() );
                 }
 
-                new_shape->SetLayer( layer );
+                new_shape->SetLayer( targetLayer );
                 new_shape->SetWidth( width );
 
                 handler.AddNewItem( std::move( new_shape ) );
@@ -887,7 +884,7 @@ void OUTSET_ROUTINE::ProcessItem( BOARD_ITEM& aItem )
                 std::unique_ptr<PCB_SHAPE> new_shape = std::make_unique<PCB_SHAPE>( GetBoard(), SHAPE_T::CIRCLE );
                 new_shape->SetCenter( aCircle.Center );
                 new_shape->SetRadius( aCircle.Radius );
-                new_shape->SetLayer( layer );
+                new_shape->SetLayer( targetLayer );
                 new_shape->SetWidth( width );
 
                 handler.AddNewItem( std::move( new_shape ) );
@@ -914,70 +911,77 @@ void OUTSET_ROUTINE::ProcessItem( BOARD_ITEM& aItem )
     {
         const PAD& pad = static_cast<const PAD&>( aItem );
 
-        // TODO(JE) padstacks
-        const PAD_SHAPE pad_shape = pad.GetShape( PADSTACK::ALL_LAYERS );
+        pad.Padstack().ForEachUniqueLayer(
+                [&]( PCB_LAYER_ID aLayer )
+                {
+                    if( m_params.useSourceLayers )
+                        targetLayer = aLayer;
 
-        switch( pad_shape )
-        {
-        case PAD_SHAPE::RECTANGLE:
-        case PAD_SHAPE::ROUNDRECT:
-        case PAD_SHAPE::OVAL:
-        {
-            const VECTOR2I pad_size = pad.GetSize( PADSTACK::ALL_LAYERS );
+                    const PAD_SHAPE pad_shape = pad.GetShape( aLayer );
 
-            BOX2I box{ pad.GetPosition() - pad_size / 2, pad_size };
-            box.Inflate( m_params.outsetDistance );
+                    switch( pad_shape )
+                    {
+                    case PAD_SHAPE::RECTANGLE:
+                    case PAD_SHAPE::ROUNDRECT:
+                    case PAD_SHAPE::OVAL:
+                    {
+                        const VECTOR2I pad_size = pad.GetSize( aLayer );
 
-            if( box.GetWidth() <= 0 || box.GetHeight() <= 0 )
-            {
-                AddFailure();
-                break;
-            }
+                        BOX2I box{ pad.GetPosition() - pad_size / 2, pad_size };
+                        box.Offset( pad.GetOffset( aLayer ) );
+                        box.Inflate( m_params.outsetDistance );
 
-            int radius = m_params.outsetDistance;
+                        if( box.GetWidth() <= 0 || box.GetHeight() <= 0 )
+                        {
+                            AddFailure();
+                            break;
+                        }
 
-            if( pad_shape == PAD_SHAPE::ROUNDRECT )
-                radius += pad.GetRoundRectCornerRadius( PADSTACK::ALL_LAYERS );
-            else if( pad_shape == PAD_SHAPE::OVAL )
-                radius += std::min( pad_size.x, pad_size.y ) / 2;
+                        int radius = m_params.outsetDistance;
 
-            radius = m_params.roundCorners ? std::max( radius, 0 ) : 0;
+                        if( pad_shape == PAD_SHAPE::ROUNDRECT )
+                            radius += pad.GetRoundRectCornerRadius( aLayer );
+                        else if( pad_shape == PAD_SHAPE::OVAL )
+                            radius += std::min( pad_size.x, pad_size.y ) / 2;
 
-            // No point doing a SHAPE_RECT as we may need to rotate it
-            ROUNDRECT      rrect( box, radius );
-            SHAPE_POLY_SET poly;
-            rrect.TransformToPolygon( poly, pad.GetMaxError() );
+                        radius = m_params.roundCorners ? std::max( radius, 0 ) : 0;
 
-            poly.Rotate( pad.GetOrientation(), pad.GetPosition() );
-            addPoly( poly );
-            AddSuccess();
-            break;
-        }
+                        // No point doing a SHAPE_RECT as we may need to rotate it
+                        ROUNDRECT      rrect( box, radius );
+                        SHAPE_POLY_SET poly;
+                        rrect.TransformToPolygon( poly, pad.GetMaxError() );
 
-        case PAD_SHAPE::CIRCLE:
-        {
-            const int radius = pad.GetSize( PADSTACK::ALL_LAYERS ).x / 2 + m_params.outsetDistance;
+                        poly.Rotate( pad.GetOrientation(), pad.GetPosition() );
+                        addPoly( poly );
+                        AddSuccess();
+                        break;
+                    }
 
-            if( radius <= 0 )
-            {
-                AddFailure();
-                break;
-            }
+                    case PAD_SHAPE::CIRCLE:
+                    {
+                        const int radius = pad.GetSize( aLayer ).x / 2 + m_params.outsetDistance;
 
-            const CIRCLE circle( pad.GetPosition(), radius );
-            addCircleOrRect( circle );
-            AddSuccess();
-            break;
-        }
+                        if( radius <= 0 )
+                        {
+                            AddFailure();
+                            break;
+                        }
 
-        case PAD_SHAPE::TRAPEZOID:
-            // Not handled yet, but could use a generic convex polygon outset method.
-            break;
+                        const CIRCLE circle( pad.GetPosition() + pad.GetOffset( aLayer ), radius );
+                        addCircleOrRect( circle );
+                        AddSuccess();
+                        break;
+                    }
 
-        default:
-            // Other pad shapes are not supported with exact outsets
-            break;
-        }
+                    case PAD_SHAPE::TRAPEZOID:
+                        // Not handled yet, but could use a generic convex polygon outset method.
+                        break;
+
+                    default:
+                        // Other pad shapes are not supported with exact outsets
+                        break;
+                    }
+                } );
         break;
     }
     case PCB_SHAPE_T:
@@ -988,8 +992,8 @@ void OUTSET_ROUTINE::ProcessItem( BOARD_ITEM& aItem )
         {
         case SHAPE_T::RECTANGLE:
         {
-            BOX2I box{ pcb_shape.GetPosition(),
-                       VECTOR2I{ pcb_shape.GetRectangleWidth(), pcb_shape.GetRectangleHeight() } };
+            BOX2I box{ pcb_shape.GetPosition(), VECTOR2I{ pcb_shape.GetRectangleWidth(),
+                                                          pcb_shape.GetRectangleHeight() } };
             box.Inflate( m_params.outsetDistance );
 
             if( box.GetWidth() <= 0 || box.GetHeight() <= 0 )

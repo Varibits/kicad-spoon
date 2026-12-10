@@ -15,21 +15,23 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
 
 #include <widgets/properties_panel.h>
-#include <set>
 
+class wxButton;
+class wxCommandEvent;
 class SELECTION;
 class SCHEMATIC;
 class SCH_BASE_FRAME;
 class SCH_COMMIT;
 class SCH_EDIT_FRAME;
 class SCH_SHEET;
+class SCH_SYMBOL;
 class PROPERTY_MANAGER;
 class PG_UNIT_EDITOR;
 class PG_CHECKBOX_EDITOR;
@@ -58,6 +60,19 @@ protected:
     void valueChanging( wxPropertyGridEvent& aEvent ) override;
     void valueChanged( wxPropertyGridEvent& aEvent ) override;
 
+    bool isKeyEditable( const wxPGProperty* aPGProp ) const override;
+    bool isKeyNameInUse( const wxString& aName ) const override;
+    void onKeyRenamed( const wxString& aOldName, const wxString& aNewName ) override;
+
+    bool buildContextMenu( wxMenu& aMenu, wxPGProperty* aPGProp ) override;
+    void onNewItemLeftBlank( const wxString& aKey ) override;
+
+    void addBlankField();
+    void addBlankCustomProperty();
+    void removeField( const wxString& aName );
+    void removeCustomProperty( const wxString& aName );
+    void onContextMenu( wxCommandEvent& aEvent );
+
     bool handleSheetFilenameChange( SCH_EDIT_FRAME* aFrame, SCH_SHEET* aSheet,
                                     SCH_COMMIT& aChanges, const wxString& aNewFilename );
 
@@ -80,6 +95,15 @@ protected:
      */
     EDA_ITEM* getFrontItem();
 
+    /**
+     * Open the symbol properties dialog on its Pin Map page for the single selected symbol
+     * (issue #2282).  Only enabled in the schematic editor.
+     */
+    void onEditPinMap();
+
+    /// @return the single selected SCH_SYMBOL with an effective associated footprint, else nullptr.
+    SCH_SYMBOL* getSinglePinMappedSymbol();
+
 protected:
     SCH_BASE_FRAME*     m_frame;
     PROPERTY_MANAGER&   m_propMgr;
@@ -89,7 +113,9 @@ protected:
     PG_FPID_EDITOR*     m_fpEditorInstance;
     PG_URL_EDITOR*      m_urlEditorInstance;
 
-    static std::set<wxString> m_currentSymbolFieldNames;
-    static std::set<wxString> m_currentSheetFieldNames;
+    static bool               m_selContainsJunctions;
+    static bool               m_selContainsWiresOrBuses;
+
     wxPGChoices               m_nets;
+
 };

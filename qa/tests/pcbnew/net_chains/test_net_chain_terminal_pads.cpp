@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <boost/test/unit_test.hpp>
@@ -81,10 +77,9 @@ BOOST_AUTO_TEST_CASE( SignalTerminalPadsRoundTrip )
     PCB_TRACK* t2 = new PCB_TRACK( board.get() ); t2->SetNetCode( 2 ); t2->SetStart( p1a->GetPosition() ); t2->SetEnd( p2a->GetPosition() ); board->Add( t2 );
 
     auto tmpFile = std::filesystem::temp_directory_path() / "net_chain_terminal_pads_roundtrip.kicad_pcb";
-    plugin.SaveBoard( tmpFile.string(), board.get() );
+    plugin.SaveBoard( tmpFile.string(), *board );
 
-    std::unique_ptr<BOARD> loaded = std::make_unique<BOARD>();
-    plugin.LoadBoard( tmpFile.string(), loaded.get() );
+    std::unique_ptr<BOARD> loaded = plugin.LoadBoard( tmpFile.string() );
 
     NETINFO_ITEM* ln1 = loaded->FindNet( 1 );
     NETINFO_ITEM* ln2 = loaded->FindNet( 2 );
@@ -138,10 +133,9 @@ BOOST_AUTO_TEST_CASE( SingleNetSignalNamePersists )
     PCB_TRACK* t = new PCB_TRACK( board.get() ); t->SetNetCode( 1 ); t->SetStart( VECTOR2I(0,0) ); t->SetEnd( VECTOR2I(1000000,0) ); board->Add( t );
 
     auto tmpFile = std::filesystem::temp_directory_path() / "single_net_chain_roundtrip.kicad_pcb";
-    plugin.SaveBoard( tmpFile.string(), board.get() );
+    plugin.SaveBoard( tmpFile.string(), *board );
 
-    std::unique_ptr<BOARD> loaded = std::make_unique<BOARD>();
-    plugin.LoadBoard( tmpFile.string(), loaded.get() );
+    std::unique_ptr<BOARD> loaded = plugin.LoadBoard( tmpFile.string() );
     NETINFO_ITEM* ln1 = loaded->FindNet( 1 );
     BOOST_REQUIRE( ln1 );
     BOOST_CHECK_EQUAL( ln1->GetNetChain(), wxS( "CLK_REF" ) );
@@ -173,10 +167,9 @@ BOOST_AUTO_TEST_CASE( SignalsSurviveBuildListOfNets )
     }
 
     auto tmpFile = std::filesystem::temp_directory_path() / "net_chains_survive_buildlist.kicad_pcb";
-    plugin.SaveBoard( tmpFile.string(), board.get() );
+    plugin.SaveBoard( tmpFile.string(), *board );
 
-    std::unique_ptr<BOARD> loaded = std::make_unique<BOARD>();
-    plugin.LoadBoard( tmpFile.string(), loaded.get() );
+    std::unique_ptr<BOARD> loaded = plugin.LoadBoard( tmpFile.string() );
 
     // Simulate GUI post-load rebuild that previously cleared signals
     loaded->BuildListOfNets();

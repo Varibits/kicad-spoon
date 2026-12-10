@@ -13,14 +13,14 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
 
-#include <bitmaps.h>
 #include <widgets/bitmap_button.h>
+#include <widgets/wx_dataviewctrl.h>
 
 #include <wx/dataview.h>
 #include <wx/gbsizer.h>
@@ -55,6 +55,11 @@ public:
     virtual void OnParentSetupChanged() {};
 
     /**
+     * Rebuild every net after a netlist update moved items between nets
+     */
+    virtual void OnNetlistUpdated() {}
+
+    /**
      * Save the net inspector settings - called from EDA_EDIT_FRAME when hiding the panel
      */
     virtual void SaveSettings() {};
@@ -66,8 +71,10 @@ public:
 
     /**
      * Notification from file loader when board changed and connectivity rebuilt
+     *
+     * @param aBoardLoaded false for the blank board left by a failed load, which owns no project settings
      */
-    virtual void OnBoardChanged() {}
+    virtual void OnBoardChanged( bool aBoardLoaded ) {}
 
 protected:
     // User-driven UI events (override in derrived classes as required)
@@ -88,5 +95,5 @@ protected:
     wxGridBagSizer* m_sizerOuter;
     wxSearchCtrl*   m_searchCtrl;
     BITMAP_BUTTON*  m_configureBtn;
-    wxDataViewCtrl* m_netsList;
+    WX_DATAVIEWCTRL* m_netsList;
 };

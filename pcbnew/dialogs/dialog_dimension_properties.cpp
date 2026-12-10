@@ -14,22 +14,33 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+
+#include "dialog_dimension_properties.h"
+
+#include <algorithm>
+
+#include <wx/msgdlg.h>
 
 #include <widgets/bitmap_button.h>
 #include <widgets/font_choice.h>
+#include <base_units.h>
+#include <bitmaps.h>
+#include <eda_units.h>
+#include <math/util.h>
 #include <board.h>
 #include <board_commit.h>
+#include <footprint.h>
 #include <pcb_dimension.h>
 #include <pcb_base_edit_frame.h>
 #include <pcb_layer_box_selector.h>
 #include <widgets/unit_binder.h>
-#include <wx/msgdlg.h>
 
-#include "dialog_dimension_properties.h"
-
+#include <constraints/pcb_constraint.h>
+#include <constraints/board_constraint_adapter.h>
+#include <constraints/constraint_builder.h>
 
 
 DIALOG_DIMENSION_PROPERTIES::DIALOG_DIMENSION_PROPERTIES( PCB_BASE_EDIT_FRAME* aParent,
@@ -38,6 +49,7 @@ DIALOG_DIMENSION_PROPERTIES::DIALOG_DIMENSION_PROPERTIES( PCB_BASE_EDIT_FRAME* a
         m_frame( aParent ),
         m_cbLayerActual( m_cbLayer ),
         m_txtValueActual( m_txtValue ),
+        m_valueFieldUnits( EDA_UNITS::MM ),
         m_textWidth( aParent, m_lblTextWidth, m_txtTextWidth, m_lblTextWidthUnits ),
         m_textHeight( aParent, m_lblTextHeight, m_txtTextHeight, m_lblTextHeightUnits ),
         m_textThickness( aParent, m_lblTextThickness, m_txtTextThickness, m_lblTextThicknessUnits ),
@@ -91,6 +103,10 @@ DIALOG_DIMENSION_PROPERTIES::DIALOG_DIMENSION_PROPERTIES( PCB_BASE_EDIT_FRAME* a
         break;
     }
 
+    // Value mode choice offered only for aligned orthogonal and radial
+    // centre and leader have no measured value
+    m_choiceValueMode->Show( hasValueModeChoice() );
+
     m_separator0->SetIsSeparator();
 
     m_bold->SetIsCheckButton();
@@ -113,6 +129,9 @@ DIALOG_DIMENSION_PROPERTIES::DIALOG_DIMENSION_PROPERTIES( PCB_BASE_EDIT_FRAME* a
     m_mirrored->SetBitmap( KiBitmapBundle( BITMAPS::text_mirrored ) );
 
     m_separator3->SetIsSeparator();
+
+    m_autoTextThickness->SetIsCheckButton();
+    m_autoTextThickness->SetBitmap( KiBitmapBundle( BITMAPS::link ) );
 
     // Fix the size after hiding/showing some of the properties
     Layout();
@@ -140,19 +159,34 @@ DIALOG_DIMENSION_PROPERTIES::DIALOG_DIMENSION_PROPERTIES( PCB_BASE_EDIT_FRAME* a
     for( size_t ii = 0; ii < m_cbTextOrientation->GetCount() && ii < 4; ++ii )
         m_cbTextOrientation->SetString( ii, wxString::Format( "%.1f", rot_list[ii] ) );
 
-    m_cbOverrideValue->Bind( wxEVT_CHECKBOX,
+    m_choiceValueMode->Bind( wxEVT_CHOICE,
             [&]( wxCommandEvent& evt )
             {
-                m_txtValue->Enable( m_cbOverrideValue->GetValue() );
+                // Driven mirrors geometry other modes hold user value
+                DIM_VALUE_MODE mode = selectedValueMode();
 
-                if( !m_cbOverrideValue->GetValue() )
+                m_txtValue->Enable( mode != DIM_VALUE_MODE::DRIVEN );
+
+                if( mode == DIM_VALUE_MODE::DRIVEN )
+                {
                     m_txtValue->SetValue( m_dimension->GetValueText() );
+                }
+                else if( mode == DIM_VALUE_MODE::DRIVING )
+                {
+                    // Default to measured value if stale expression is not positive
+                    int lengthIU = 0;
+
+                    if( !parseDrivingLength( lengthIU ) )
+                        m_txtValue->SetValue( m_dimension->GetValueText() );
+                }
+
+                updatePreviewText();
             } );
 
     auto updateEventHandler =
             [&]( wxCommandEvent& evt )
             {
-                if( !m_cbOverrideValue->GetValue() )
+                if( valueFieldTracksMeasurement() )
                     m_txtValue->ChangeValue( m_dimension->GetValueText() );
 
                 updatePreviewText();
@@ -178,6 +212,8 @@ DIALOG_DIMENSION_PROPERTIES::DIALOG_DIMENSION_PROPERTIES( PCB_BASE_EDIT_FRAME* a
                 m_txtTextPosY->Enable( allowPositioning );
             } );
 
+    m_txtTextWidth->Bind( wxEVT_TEXT, &DIALOG_DIMENSION_PROPERTIES::onTextSize, this );
+
     m_cbKeepAligned->Bind( wxEVT_CHECKBOX,
             [&]( wxCommandEvent& aEvt )
             {
@@ -200,8 +236,14 @@ bool DIALOG_DIMENSION_PROPERTIES::TransferDataToWindow()
 {
     BOARD*  board = m_frame->GetBoard();
 
-    m_txtValue->Enable( m_dimension->GetOverrideTextEnabled() );
-    m_cbOverrideValue->SetValue( m_dimension->GetOverrideTextEnabled() );
+    // Capture dimension units so Driving length round trips correctly
+    m_valueFieldUnits = m_dimension->GetUnits();
+
+    if( hasValueModeChoice() )
+    {
+        setValueModeSelection( DimensionValueMode( board, m_dimension ) );
+        m_txtValue->Enable( selectedValueMode() != DIM_VALUE_MODE::DRIVEN );
+    }
 
     switch( m_dimension->GetUnitsMode() )
     {
@@ -236,7 +278,18 @@ bool DIALOG_DIMENSION_PROPERTIES::TransferDataToWindow()
 
     m_textWidth.SetValue( m_dimension->GetTextSize().x );
     m_textHeight.SetValue( m_dimension->GetTextSize().y );
-    m_textThickness.SetValue( m_dimension->GetTextThickness() );
+
+    if( m_dimension->GetAutoThickness() )
+    {
+        // Must match EDA_TEXT::SetAutoThickness() so unchecking auto keeps the rendered width
+        m_autoTextThickness->Check( true );
+        m_textThickness.SetValue( GetPenSizeForNormal( m_dimension->GetTextWidth() ) );
+        m_textThickness.Enable( false );
+    }
+    else
+    {
+        m_textThickness.SetValue( m_dimension->GetTextThickness() );
+    }
 
     m_textPosX.SetValue( m_dimension->GetTextPos().x );
     m_textPosY.SetValue( m_dimension->GetTextPos().y );
@@ -276,7 +329,19 @@ bool DIALOG_DIMENSION_PROPERTIES::TransferDataToWindow()
         m_extensionOvershoot.Show( false );
 
     // Do this last; it depends on the other settings
-    if( m_dimension->GetOverrideTextEnabled() )
+    if( hasValueModeChoice() && selectedValueMode() == DIM_VALUE_MODE::DRIVING )
+    {
+        // Shows constraint length not geometry to prevent silent restage on OK
+        PCB_CONSTRAINT*       lengthConstraint = FindDimensionLengthConstraint( board, m_dimension );
+        std::optional<double> value = lengthConstraint ? lengthConstraint->GetValue() : std::nullopt;
+
+        if( value )
+            m_txtValueActual->SetValue( EDA_UNIT_UTILS::UI::StringFromValue( pcbIUScale,
+                                                                            m_valueFieldUnits, *value ) );
+        else
+            m_txtValueActual->SetValue( m_dimension->GetValueText() );
+    }
+    else if( m_dimension->GetOverrideTextEnabled() )
     {
         wxString txt = board->ConvertKIIDsToCrossReferences( m_dimension->GetOverrideText() );
         m_txtValueActual->SetValue( txt );
@@ -286,7 +351,7 @@ bool DIALOG_DIMENSION_PROPERTIES::TransferDataToWindow()
         m_txtValueActual->SetValue( m_dimension->GetValueText() );
     }
 
-    if( PCB_DIM_LEADER* leader = static_cast<PCB_DIM_LEADER*>( m_dimension ) )
+    if( PCB_DIM_LEADER* leader = dynamic_cast<PCB_DIM_LEADER*>( m_dimension ) )
         m_cbTextFrame->SetSelection( static_cast<int>( leader->GetTextBorder() ) );
 
     return DIALOG_DIMENSION_PROPERTIES_BASE::TransferDataToWindow();
@@ -297,6 +362,28 @@ bool DIALOG_DIMENSION_PROPERTIES::TransferDataFromWindow()
 {
     if( !DIALOG_DIMENSION_PROPERTIES_BASE::TransferDataFromWindow() )
         return false;
+
+    if( hasValueModeChoice() && selectedValueMode() == DIM_VALUE_MODE::DRIVING )
+    {
+        // Offer the mode even when it cannot be taken, and say what it needs. Dropping it from
+        // the list left no way to find out the mode exists (issue 26068)
+        if( !DimensionCanDrive( m_frame->GetBoard(), m_dimension ) )
+        {
+            wxMessageBox( _( "Driving requires both dimension endpoints bound to objects" ),
+                          _( "Driving Not Available" ), wxOK | wxICON_ERROR, this );
+            return false;
+        }
+
+        // Non positive length keeps dialog open avoids collapsing constraint to zero
+        int lengthIU = 0;
+
+        if( !parseDrivingLength( lengthIU ) )
+        {
+            wxMessageBox( _( "Enter a positive length for a driving dimension." ),
+                          _( "Invalid Value" ), wxOK | wxICON_ERROR, this );
+            return false;
+        }
+    }
 
     BOARD_COMMIT commit( m_frame );
     commit.Modify( m_dimension );
@@ -314,42 +401,155 @@ bool DIALOG_DIMENSION_PROPERTIES::TransferDataFromWindow()
 
     updateDimensionFromDialog( m_dimension );
 
+    // Value dimensions always own their commit so the constraint stages and pushes here
+    wxASSERT_MSG( pushCommit || !hasValueModeChoice(),
+                  wxT( "value dimension edited without owning its commit; value mode would be lost" ) );
+
+    PCB_CONSTRAINT* drivingConstraint = pushCommit ? stageValueModeConstraint( commit ) : nullptr;
+
     if( pushCommit )
         commit.Push( _( "Edit Dimension Properties" ) );
+
+    if( drivingConstraint )
+        resolveDrivingConstraint( drivingConstraint );
 
     return true;
 }
 
 
-void DIALOG_DIMENSION_PROPERTIES::onFontSelected( wxCommandEvent & aEvent )
+bool DIALOG_DIMENSION_PROPERTIES::hasValueModeChoice() const
 {
-    if( KIFONT::FONT::IsStroke( aEvent.GetString() ) )
+    switch( m_dimension->Type() )
     {
-        m_textThickness.Show( true );
+    case PCB_DIM_ALIGNED_T:
+    case PCB_DIM_ORTHOGONAL_T:
+    case PCB_DIM_RADIAL_T:
+        return true;
 
-        int textSize = std::min( m_textWidth.GetValue(), m_textHeight.GetValue() );
-        int thickness = m_textThickness.GetValue();
-
-        m_bold->Check( abs( thickness - GetPenSizeForBold( textSize ) )
-                        < abs( thickness - GetPenSizeForNormal( textSize ) ) );
-    }
-    else
-    {
-        m_textThickness.Show( false );
+    default:
+        return false;
     }
 }
 
 
-void DIALOG_DIMENSION_PROPERTIES::onBoldToggle( wxCommandEvent & aEvent )
+DIM_VALUE_MODE DIALOG_DIMENSION_PROPERTIES::selectedValueMode() const
 {
-    int textSize = std::min( m_textWidth.GetValue(), m_textHeight.GetValue() );
+    switch( m_choiceValueMode->GetSelection() )
+    {
+    case 1: return DIM_VALUE_MODE::DRIVING;
+    case 2: return DIM_VALUE_MODE::ARBITRARY;
+    default: return DIM_VALUE_MODE::DRIVEN;
+    }
+}
 
-    if( aEvent.IsChecked() )
-        m_textThickness.ChangeValue( GetPenSizeForBold( textSize ) );
-    else
-        m_textThickness.ChangeValue( GetPenSizeForNormal( textSize ) );
+
+void DIALOG_DIMENSION_PROPERTIES::setValueModeSelection( DIM_VALUE_MODE aMode )
+{
+    switch( aMode )
+    {
+    case DIM_VALUE_MODE::DRIVEN: m_choiceValueMode->SetSelection( 0 ); break;
+    case DIM_VALUE_MODE::DRIVING: m_choiceValueMode->SetSelection( 1 ); break;
+    case DIM_VALUE_MODE::ARBITRARY: m_choiceValueMode->SetSelection( 2 ); break;
+    }
+}
+
+
+bool DIALOG_DIMENSION_PROPERTIES::valueFieldTracksMeasurement() const
+{
+    if( hasValueModeChoice() )
+        return selectedValueMode() == DIM_VALUE_MODE::DRIVEN;
+
+    return false;
+}
+
+
+PCB_CONSTRAINT* DIALOG_DIMENSION_PROPERTIES::stageValueModeConstraint( BOARD_COMMIT& aCommit )
+{
+    if( !hasValueModeChoice() )
+        return nullptr;
+
+    DIM_VALUE_MODE     mode = selectedValueMode();
+    std::optional<int> length;
+
+    if( mode == DIM_VALUE_MODE::DRIVING )
+    {
+        int lengthIU = 0;
+
+        // Already validated so failure here stages nothing not a zero length
+        if( parseDrivingLength( lengthIU ) )
+            length = lengthIU;
+    }
+
+    // Override text already written by updateDimensionFromDialog skip here
+    return SetDimensionValueMode( m_frame->GetBoard(), m_dimension, mode, length, std::nullopt,
+                                  [&]( BOARD_ITEM* aItem ) { aCommit.Modify( aItem ); },
+                                  [&]( BOARD_ITEM* aItem ) { aCommit.Add( aItem ); },
+                                  [&]( BOARD_ITEM* aItem ) { aCommit.Remove( aItem ); } );
+}
+
+
+bool DIALOG_DIMENSION_PROPERTIES::parseDrivingLength( int& aLengthIU ) const
+{
+    // Parse using the field displayed units stale text parses to zero caught by positive check
+    double iu = EDA_UNIT_UTILS::UI::DoubleValueFromString( pcbIUScale, m_valueFieldUnits,
+                                                           m_txtValue->GetValue() );
+
+    if( !( iu > 0.0 ) )
+        return false;
+
+    aLengthIU = KiROUND( iu );
+    return true;
+}
+
+
+void DIALOG_DIMENSION_PROPERTIES::resolveDrivingConstraint( PCB_CONSTRAINT* aConstraint )
+{
+    BOARD_COMMIT            commit( m_frame );
+    std::vector<PCB_SHAPE*> modified;
+
+    // Driving length moves far endpoint and coincident geometry
+    // Stage each item just before it changes for clean undo
+    ApplyConstraintImmediately( m_frame->GetBoard(), aConstraint, &modified,
+                                [&]( BOARD_ITEM* aItem )
+                                {
+                                    commit.Modify( aItem );
+                                } );
+
+    // APPEND_UNDO folds solve into prior edit one undo reverts both
+    if( !commit.Empty() )
+        commit.Push( _( "Apply Dimension Length" ), APPEND_UNDO );
+}
+
+
+void DIALOG_DIMENSION_PROPERTIES::onFontSelected( wxCommandEvent & aEvent )
+{
+    bool stroke = KIFONT::FONT::IsStroke( aEvent.GetString() );
+
+    m_textThickness.Show( stroke );
+    m_autoTextThickness->Show( stroke );
+}
+
+
+void DIALOG_DIMENSION_PROPERTIES::onTextSize( wxCommandEvent& aEvent )
+{
+    if( m_autoTextThickness->IsChecked() )
+        m_textThickness.SetValue( GetPenSizeForNormal( m_textWidth.GetValue() ) );
 
     aEvent.Skip();
+}
+
+
+void DIALOG_DIMENSION_PROPERTIES::onAutoTextThickness( wxCommandEvent& aEvent )
+{
+    if( aEvent.IsChecked() )
+    {
+        m_textThickness.SetValue( GetPenSizeForNormal( m_textWidth.GetValue() ) );
+        m_textThickness.Enable( false );
+    }
+    else
+    {
+        m_textThickness.Enable( true );
+    }
 }
 
 
@@ -363,31 +563,38 @@ void DIALOG_DIMENSION_PROPERTIES::onAlignButton( wxCommandEvent& aEvent )
 }
 
 
-void DIALOG_DIMENSION_PROPERTIES::onThickness( wxCommandEvent& event )
-{
-    int textSize = std::min( m_textWidth.GetValue(), m_textHeight.GetValue() );
-    int thickness = m_textThickness.GetValue();
-
-    m_bold->Check( abs( thickness - GetPenSizeForBold( textSize ) )
-                    < abs( thickness - GetPenSizeForNormal( textSize ) ) );
-}
-
-
 void DIALOG_DIMENSION_PROPERTIES::updateDimensionFromDialog( PCB_DIMENSION_BASE* aTarget )
 {
     BOARD* board = m_frame->GetBoard();
 
-    aTarget->SetOverrideTextEnabled( m_cbOverrideValue->GetValue() );
-
-    if( m_cbOverrideValue->GetValue() )
+    if( hasValueModeChoice() )
     {
-        wxString txt = board->ConvertCrossReferencesToKIIDs( m_txtValueActual->GetValue() );
-        aTarget->SetOverrideText( txt );
+        // Only Arbitrary shows custom text Driven and Driving measure geometry natively
+        if( selectedValueMode() == DIM_VALUE_MODE::ARBITRARY )
+        {
+            aTarget->SetOverrideTextEnabled( true );
+            aTarget->SetOverrideText( board->ConvertCrossReferencesToKIIDs( m_txtValueActual->GetValue() ) );
+        }
+        else
+        {
+            aTarget->SetOverrideTextEnabled( false );
+        }
+    }
+    else
+    {
+        // Centre and leader lack value mode choice preserve existing override state
+        aTarget->SetOverrideTextEnabled( m_dimension->GetOverrideTextEnabled() );
+
+        if( m_dimension->GetOverrideTextEnabled() )
+        {
+            wxString txt = board->ConvertCrossReferencesToKIIDs( m_txtValueActual->GetValue() );
+            aTarget->SetOverrideText( txt );
+        }
     }
 
     aTarget->SetPrefix( board->ConvertCrossReferencesToKIIDs( m_txtPrefix->GetValue() ) );
     aTarget->SetSuffix( board->ConvertCrossReferencesToKIIDs( m_txtSuffix->GetValue() ) );
-    aTarget->SetLayer( static_cast<PCB_LAYER_ID>( m_cbLayerActual->GetLayerSelection() ) );
+    aTarget->SetLayer( m_cbLayerActual->GetLayerIDSelection() );
 
     switch ( m_cbArrowDirection->GetSelection() ) {
         case 0: aTarget->SetArrowDirection( DIM_ARROW_DIRECTION::INWARD );  break;
@@ -420,13 +627,17 @@ void DIALOG_DIMENSION_PROPERTIES::updateDimensionFromDialog( PCB_DIMENSION_BASE*
     aTarget->SetTextAngle( m_orientation.GetAngleValue().Normalize() );
     aTarget->SetTextWidth( m_textWidth.GetValue() );
     aTarget->SetTextHeight( m_textHeight.GetValue() );
-    aTarget->SetTextThickness( m_textThickness.GetValue() );
+
+    if( m_autoTextThickness->IsChecked() )
+        aTarget->SetAutoThickness( true );
+    else
+        aTarget->SetTextThickness( m_textThickness.GetValue() );
 
     if( m_fontCtrl->HaveFontSelection() )
         aTarget->SetFont( m_fontCtrl->GetFontSelection( m_bold->IsChecked(), m_italic->IsChecked() ) );
 
     // Must come after SetTextWidth/Height()
-    aTarget->SetBold( m_bold->IsChecked() );
+    aTarget->SetBoldFlag( m_bold->IsChecked() );
     aTarget->SetItalic( m_italic->IsChecked() );
 
     if( m_alignLeft->IsChecked() )
@@ -455,5 +666,5 @@ void DIALOG_DIMENSION_PROPERTIES::updateDimensionFromDialog( PCB_DIMENSION_BASE*
 void DIALOG_DIMENSION_PROPERTIES::updatePreviewText()
 {
     updateDimensionFromDialog( m_previewDimension );
-    m_staticTextPreview->SetLabel( m_previewDimension->GetShownText( true ) );
+    m_staticTextPreview->SetLabel( m_previewDimension->GetShownText( FOR_GUI ) );
 }

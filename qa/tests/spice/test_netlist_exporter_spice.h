@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
@@ -26,7 +22,6 @@
 #include <eeschema_test_utils.h>
 #include <netlist_exporter_spice.h>
 #include <sim/ngspice.h>
-#include <sim/simulator_reporter.h>
 #include <wx/ffile.h>
 #include <mock_pgm_base.h>
 #include <locale_io.h>
@@ -38,7 +33,7 @@
 class TEST_NETLIST_EXPORTER_SPICE_FIXTURE : public TEST_NETLIST_EXPORTER_FIXTURE<NETLIST_EXPORTER_SPICE>
 {
 public:
-    class SPICE_TEST_REPORTER : public SIMULATOR_REPORTER
+    class SPICE_TEST_REPORTER : public REPORTER
     {
     public:
         SPICE_TEST_REPORTER( std::shared_ptr<wxString> aLog ) :
@@ -55,8 +50,6 @@ public:
         }
 
         bool HasMessage() const override { return false; }
-
-        void OnSimStateChange( SIMULATOR* aObject, SIM_STATE aNewState ) override { }
 
     private:
         std::shared_ptr<wxString> m_log;
@@ -75,10 +68,34 @@ public:
     {
         using namespace boost::unit_test;
 
-        // Detach the reporter before m_reporter destructs.  SetReporter blocks
-        // until any in-flight bg callback that holds the reporter has returned.
+        // The NGSPICE instance is a singleton that outlives this fixture, so a background
+        // simulation left running would call back into m_reporter after it is destroyed and
+        // bleed state into the next test case.  Halt it and wait for the background thread to
+        // settle, then detach the reporter (SetReporter blocks until any in-flight callback
+        // returns).  Guard the whole sequence because a destructor must never throw.
         if( m_simulator )
-            m_simulator->SetReporter( nullptr );
+        {
+            try
+            {
+                if( m_simulator->IsRunning() )
+                {
+                    m_simulator->Stop();
+
+                    // Bounded wait so a wedged bg_halt fails the test instead of hanging QA.
+                    for( int i = 0; i < 200 && m_simulator->IsRunning(); ++i )
+                        wxMilliSleep( 10 );
+
+                    BOOST_CHECK_MESSAGE( !m_simulator->IsRunning(),
+                                         "Timed out waiting for ngspice to stop during teardown" );
+                }
+
+                m_simulator->SetSimStateListener( nullptr );
+                m_simulator->SetReporter( nullptr );
+            }
+            catch( ... )
+            {
+            }
+        }
 
         test_case::id_t id = framework::current_test_case().p_id;
         test_results    results = results_collector.results( id );
@@ -120,11 +137,14 @@ public:
 
         m_abort = false;
 
-        // Our simulator is actually Ngspice.
         NGSPICE* ngspice = dynamic_cast<NGSPICE*>( m_simulator.get() );
         BOOST_REQUIRE( ngspice );
 
         ngspice->SetReporter( m_reporter.get() );
+
+        // Free vectors from any previous simulation to reduce memory pressure.
+        // The NGSPICE instance is a singleton shared across all test cases.
+        ngspice->Clean();
 
         wxFFile  file( netlistPath, "rt" );
         wxString netlist;
@@ -132,7 +152,6 @@ public:
         BOOST_REQUIRE( file.IsOpened() );
         file.ReadAll( &netlist );
 
-        //ngspice->Init();
         ngspice->Command( "set ngbehavior=ps" );
         ngspice->Command( "setseed 1" );
         BOOST_REQUIRE( ngspice->LoadNetlist( std::string( netlist.ToUTF8() ) ) );
@@ -188,7 +207,6 @@ public:
 
         // We need to make sure that the number of points always the same.
         ngspice->Command( "linearize" );
-
 
         // Debug info.
 

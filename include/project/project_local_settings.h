@@ -15,14 +15,16 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef KICAD_PROJECT_LOCAL_SETTINGS_H
 #define KICAD_PROJECT_LOCAL_SETTINGS_H
 
 #include <layer_ids.h>
+#include <mdw/client/mdw_client_types.h>
+#include <project/board_opacity_defaults.h>
 #include <project/board_project_settings.h>
 #include <project/sch_project_settings.h>
 #include <settings/json_settings.h>
@@ -34,7 +36,7 @@ class PROJECT;
 struct KICOMMON_API PROJECT_FILE_STATE
 {
     wxString fileName;
-    bool open;
+    bool open = false;
     struct WINDOW_STATE window;
 };
 
@@ -46,7 +48,7 @@ struct KICOMMON_API PROJECT_FILE_STATE
  *
  * Examples include layer visibility, recently-used design entry settings, and so on.
  *
- * The backing store is a JSON file named <project>.kicad_prl
+ * The backing store is a JSON file named \<project\>.kicad_prl
  *
  * This file doesn't need to exist for a project to be loaded.  It will be created on-demand if
  * any of the things stored here are modified by the user.
@@ -54,7 +56,11 @@ struct KICOMMON_API PROJECT_FILE_STATE
 class KICOMMON_API PROJECT_LOCAL_SETTINGS : public JSON_SETTINGS
 {
 public:
-    PROJECT_LOCAL_SETTINGS( PROJECT* aProject, const wxString& aFilename );
+    /**
+     * @param aOpacityDefaults are the board opacities used when the file does not set them.
+     */
+    PROJECT_LOCAL_SETTINGS( PROJECT* aProject, const wxString& aFilename,
+                            const BOARD_OPACITY_DEFAULTS& aOpacityDefaults = BOARD_OPACITY_DEFAULTS() );
 
     virtual ~PROJECT_LOCAL_SETTINGS() {}
 
@@ -65,6 +71,8 @@ public:
     bool SaveToFile( const wxString& aDirectory = "", bool aForce = false ) override;
 
     void SetProject( PROJECT* aProject ) { m_project = aProject; }
+
+    const PROJECT* GetOwningProject() const override { return m_project; }
 
     void SaveFileState( const wxString& aFileName, const WINDOW_SETTINGS* aWindowCfg, bool aOpen );
 
@@ -139,6 +147,7 @@ public:
     double m_ZoneOpacity;      ///< Opacity override for filled zones
     double m_ShapeOpacity;     ///< Opacity override for graphic shapes
     double m_ImageOpacity;     ///< Opacity override for user images
+    double m_OutsideGroupOpacity; ///< Opacity override for items outside the entered group
 
     /**
      * A list of netnames that have been manually hidden in the board editor.
@@ -162,7 +171,73 @@ public:
     /// If true, KiCad will not use Git integration for this project even if a .git directory exists
     bool m_GitIntegrationDisabled;
 
+    /// If true, this computer does not use the project's Design Workspace binding, which the project file still holds
+    bool m_WorkspaceDisabledHere;
+
+    /// Which workspace item each checked-out file came from, keyed by project-relative path, or none when
+    /// they were recorded under another binding than the project file now holds.
+    const std::map<wxString, wxString>& WorkspaceItems() const;
+
+    /// The item a checked-out file belongs to, or empty when the file is not
+    /// under workspace control. aLocalPath may be absolute or project-relative.
+    wxString GetWorkspaceItemId( const wxString& aLocalPath ) const;
+
+    /// Record that aLocalPath holds aItemId. An empty item id removes the entry,
+    /// which is what abandoning a checkout means. A different item drops the old base,
+    /// and any other file recorded for aItemId is forgotten with its base.
+    void SetWorkspaceItemId( const wxString& aLocalPath, const wxString& aItemId );
+
+    /// The base of aLocalPath, or nothing when no checkout, download or check-in recorded one.
+    std::optional<MDW_ITEM_BASE> GetWorkspaceBase( const wxString& aLocalPath ) const;
+
+    /// Record aBase for aLocalPath, which must already hold an item; an empty revision id removes it.
+    void SetWorkspaceBase( const wxString& aLocalPath, const MDW_ITEM_BASE& aBase );
+
+    /// Forget every checkout and its base, and record later ones under the binding the project file holds now.
+    void ClearWorkspaceItems();
+
+    /// Every checkout, its base and the binding they were recorded under, to put back after a failed save.
+    struct WORKSPACE_CHECKOUTS
+    {
+        std::map<wxString, wxString>      items;
+        std::map<wxString, MDW_ITEM_BASE> bases;
+        MDW_PROJECT_BINDING               binding;
+    };
+
+    WORKSPACE_CHECKOUTS WorkspaceCheckouts() const
+    {
+        return { m_workspaceItems, m_workspaceBases, m_workspaceItemsBinding };
+    }
+
+    void RestoreWorkspaceCheckouts( const WORKSPACE_CHECKOUTS& aCheckouts )
+    {
+        m_workspaceItems = aCheckouts.items;
+        m_workspaceBases = aCheckouts.bases;
+        m_workspaceItemsBinding = aCheckouts.binding;
+    }
+
+    /// True when aLocalPath is this project's local settings file, which holds the copy's own checkouts and is
+    /// never a workspace item.
+    bool IsLocalSettingsFile( const wxString& aLocalPath ) const;
+
 private:
+    wxString projectRelativePath( const wxString& aLocalPath ) const;
+
+    /// True when the checkouts were recorded under the binding the project file holds now
+    bool workspaceItemsCurrent() const;
+
+    /// Keyed by project-relative path so the binding survives moving the project. Kept here with the
+    /// bases because both describe this copy. Users check out different files, and a project file
+    /// shared through the workspace, git or a synced folder would carry a teammate's.
+    std::map<wxString, wxString> m_workspaceItems;
+
+    /// The revision each file in m_workspaceItems was last checked out, downloaded or checked in at.
+    std::map<wxString, MDW_ITEM_BASE> m_workspaceBases;
+
+    /// The binding m_workspaceItems was recorded under. A pull can bring a teammate's rebind while
+    /// this copy is open, and the recorded ids then name items of another workspace.
+    MDW_PROJECT_BINDING m_workspaceItemsBinding;
+
     /// A link to the owning project
     PROJECT* m_project;
 

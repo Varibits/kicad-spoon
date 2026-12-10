@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -111,8 +107,6 @@ public:
 
     /**
      * Get the position (center) of the barcode in internal units.
-     *
-     * @return center position of the barcode.
      */
     VECTOR2I GetPosition() const override;
     void SetPosition( const VECTOR2I& aPos ) override;
@@ -201,11 +195,12 @@ public:
                                   bool ignoreLineWidth = false ) const override;
 
 
-    // @copydoc BOARD_ITEM::GetEffectiveShape
-    virtual std::shared_ptr<SHAPE> GetEffectiveShape( PCB_LAYER_ID aLayer = UNDEFINED_LAYER,
-                                                      FLASHING aFlash = FLASHING::DEFAULT ) const override;
+    /// @copydoc BOARD_ITEM::GetEffectiveShape
+    std::shared_ptr<SHAPE> GetEffectiveShape( PCB_LAYER_ID aLayer = UNDEFINED_LAYER,
+                                              FLASHING aFlash = FLASHING::DEFAULT,
+                                              DRC_CONSTRAINT_T aUsage = NULL_CONSTRAINT ) const override;
 
-    /*
+    /**
      * Add two rectangular polygons separately bounding the barcode's symbol and the barcode's text.
      */
     void GetBoundingHull( SHAPE_POLY_SET& aBuffer, PCB_LAYER_ID aLayer, int aClearance,
@@ -240,7 +235,7 @@ public:
      */
     void     SetText( const wxString& aText );
     wxString GetText() const;
-    wxString GetShownText() const;
+    wxString GetShownText( RESOLUTION_CONTEXT aContext ) const;
 
     /**
      * Return the text variable references used by the barcode's content string.
@@ -248,11 +243,7 @@ public:
     const std::vector<TEXT_VAR_REF_KEY>& GetTextVarReferences() const { return m_text.GetTextVarReferences(); }
 
     /**
-     * Function Move
-     * @param offset : moving vector
-     */
-    /**
-     * Translate the barcode and its text by the given offset.
+     * Move the barcode and its text by the given \a offset.
      *
      * @param offset translation vector in internal units.
      */
@@ -275,6 +266,12 @@ public:
      * @param aFlipLeftRight flip direction enum.
      */
     void Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipLeftRight ) override;
+
+    void OnFootprintRescaled( double aRatioX, double aRatioY, double aLinearFactor, const VECTOR2I& aAnchor,
+                              const EDA_ANGLE& aParentRotate ) override;
+
+    const VECTOR2I& GetLibraryPos() const { return m_libPos; }
+    EDA_ANGLE       GetLibraryAngle() const { return m_libAngle.GetAngle(); }
 
     void StyleFromSettings( const BOARD_DESIGN_SETTINGS& settings, bool aCheckSide ) override;
 
@@ -350,6 +347,8 @@ public:
      */
     virtual const BOX2I ViewBBox() const override;
 
+    double ViewGetLOD( int aLayer, const KIGFX::VIEW* aView ) const override;
+
     /**
      * Compute a simple similarity score between this barcode and another board item.
      *
@@ -400,12 +399,12 @@ public:
     void SetBarcodeWidth( int aWidth );
     void SetBarcodeHeight( int aHeight );
 
-    EDA_ANGLE GetAngle() const { return m_angle; }
-    double GetOrientation() const { return m_angle.AsDegrees(); }
+    EDA_ANGLE GetAngle() const;
+    double    GetOrientation() const { return GetAngle().AsDegrees(); }
     void   SetOrientation( double aDegrees )
     {
-        EDA_ANGLE newAngle( aDegrees, DEGREES_T );
-        EDA_ANGLE oldAngle = m_angle;
+        EDA_ANGLE newAngle = EDA_ANGLE( aDegrees, DEGREES_T ).Normalized();
+        EDA_ANGLE oldAngle = GetAngle();
 
         if( newAngle != oldAngle )
         {
@@ -444,14 +443,14 @@ public:
     }
 
 private:
-    int            m_width;      ///< Barcode width
-    int            m_height;     ///< Barcode height
-    VECTOR2I       m_pos;        ///< Position of the barcode
-    VECTOR2I       m_margin;     ///< Margin around the barcode (only valid for knockout)
-    PCB_TEXT       m_text;
-    BARCODE_T      m_kind;
-    EDA_ANGLE      m_angle;
-    BARCODE_ECC_T  m_errorCorrection; ///< Error correction level for QR codes
+    int             m_width;      ///< Barcode width
+    int             m_height;     ///< Barcode height
+    VECTOR2I        m_libPos;     ///< Position, FP-relative when in a footprint, board absolute otherwise.
+    VECTOR2I        m_margin;     ///< Margin around the barcode (only valid for knockout)
+    PCB_TEXT        m_text;
+    BARCODE_T       m_kind;
+    EDA_ORIENTATION m_libAngle;        ///< Angle, FP-relative when in a footprint, board absolute otherwise.
+    BARCODE_ECC_T   m_errorCorrection; ///< Error correction level for QR codes
 
     mutable std::unique_ptr<PCB_BARCODE_CACHE> m_cache;
 

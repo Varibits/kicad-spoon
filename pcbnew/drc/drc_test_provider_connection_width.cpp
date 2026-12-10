@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <algorithm>
@@ -81,6 +77,21 @@ namespace std
             return hash<int>()( k.Netcode ) ^ ( hash<int>()( k.Layer ) * prime );
         }
     };
+}
+
+
+static void addItemPolysWithEndings( BOARD_ITEM* aItem, SHAPE_POLY_SET& aBuffer, PCB_LAYER_ID aLayer, int aClearance,
+                                     int aError, ERROR_LOC aErrorLoc )
+{
+    if( aItem->Type() == PCB_SHAPE_T )
+    {
+        PCB_SHAPE* shape = static_cast<PCB_SHAPE*>( aItem );
+        shape->TransformWithLineEndingsToPolygon( aBuffer, aClearance, aError, aErrorLoc );
+    }
+    else
+    {
+        aItem->TransformShapeToPolygon( aBuffer, aLayer, aClearance, aError, aErrorLoc );
+    }
 }
 
 
@@ -326,17 +337,18 @@ bool DRC_TEST_PROVIDER_CONNECTION_WIDTH::Run()
     if( m_drcEngine->IsCancelled() )
         return false;   // DRC cancelled
 
+    // Items stay in board order; pointer order would vary the merged polygon and so the reported necks
     struct ITEMS_POLY
     {
-        std::set<BOARD_ITEM*> Items;
-        SHAPE_POLY_SET        Poly;
+        std::vector<BOARD_ITEM*> Items;
+        SHAPE_POLY_SET           Poly;
     };
 
     std::unordered_map<NETCODE_LAYER_CACHE_KEY, ITEMS_POLY> dataset;
     std::atomic<size_t> done( 1 );
 
     auto calc_effort =
-            [&]( const std::set<BOARD_ITEM*>& items, PCB_LAYER_ID aLayer ) -> size_t
+            [&]( const std::vector<BOARD_ITEM*>& items, PCB_LAYER_ID aLayer ) -> size_t
             {
                 size_t effort = 0;
 
@@ -369,7 +381,7 @@ bool DRC_TEST_PROVIDER_CONNECTION_WIDTH::Run()
                 ITEMS_POLY& itemsPoly = dataset[ { aNetcode, aLayer } ];
 
                 for( BOARD_ITEM* item : itemsPoly.Items )
-                    item->TransformShapeToPolygon( itemsPoly.Poly, aLayer, 0, ARC_HIGH_DEF, ERROR_OUTSIDE );
+                    addItemPolysWithEndings( item, itemsPoly.Poly, aLayer, 0, ARC_HIGH_DEF, ERROR_OUTSIDE );
 
                 itemsPoly.Poly.Fracture();
 
@@ -423,9 +435,14 @@ bool DRC_TEST_PROVIDER_CONNECTION_WIDTH::Run()
                                 contributingItems.push_back( item );
                         }
 
-                        for( auto& [ zone, rtree ] : board->m_CopperZoneRTreeCache )
+                        // The first two hits feed EvalRules, and the tree returns them in pointer order
+                        std::sort( contributingItems.begin(), contributingItems.end(), CompareByUuid() );
+
+                        for( ZONE* zone : board->m_DRCCopperZones )
                         {
-                            if( !rtree.get() )
+                            DRC_RTREE* rtree = board->GetCopperZoneRTree( zone );
+
+                            if( !rtree )
                                 continue;
 
                             auto obj_list = rtree->GetObjectsAt( location, aLayer, aMinWidth );
@@ -476,7 +493,7 @@ bool DRC_TEST_PROVIDER_CONNECTION_WIDTH::Run()
         for( ZONE* zone : board->m_DRCCopperZones )
         {
             if( !zone->GetIsRuleArea() && zone->IsOnLayer( layer ) )
-                dataset[ { zone->GetNetCode(), layer } ].Items.emplace( zone );
+                dataset[ { zone->GetNetCode(), layer } ].Items.push_back( zone );
         }
 
         for( PCB_TRACK* track : board->Tracks() )
@@ -484,11 +501,11 @@ bool DRC_TEST_PROVIDER_CONNECTION_WIDTH::Run()
             if( PCB_VIA* via = dynamic_cast<PCB_VIA*>( track ) )
             {
                 if( via->FlashLayer( static_cast<int>( layer ) ) )
-                    dataset[ { via->GetNetCode(), layer } ].Items.emplace( via );
+                    dataset[ { via->GetNetCode(), layer } ].Items.push_back( via );
             }
             else if( track->IsOnLayer( layer ) )
             {
-                dataset[ { track->GetNetCode(), layer } ].Items.emplace( track );
+                dataset[ { track->GetNetCode(), layer } ].Items.push_back( track );
             }
         }
 
@@ -497,7 +514,7 @@ bool DRC_TEST_PROVIDER_CONNECTION_WIDTH::Run()
             for( PAD* pad : fp->Pads() )
             {
                 if( pad->FlashLayer( static_cast<int>( layer ) ) )
-                    dataset[ { pad->GetNetCode(), layer } ].Items.emplace( pad );
+                    dataset[ { pad->GetNetCode(), layer } ].Items.push_back( pad );
             }
 
             // Footprint zones are also in the m_DRCCopperZones cache

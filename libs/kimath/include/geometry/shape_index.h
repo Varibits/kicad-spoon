@@ -18,11 +18,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef __SHAPE_INDEX_H
@@ -41,11 +37,13 @@
  * doesn't allow that method.
  *
  * @param aItem generic T object.
+ * @param aLayer is the layer ID of \a aObject.
  * @return a SHAPE* object equivalent to object.
  */
 template <class T>
 static const SHAPE* shapeFunctor( T aItem, int aLayer )
 {
+    wxCHECK( aItem, nullptr );
     return aItem->Shape( aLayer );
 }
 
@@ -56,21 +54,26 @@ static const SHAPE* shapeFunctor( T aItem, int aLayer )
  * doesn't allow that method.
  *
  * @param aObject is a generic T object.
+ * @param aLayer is the layer ID of \a aObject.
  * @return a BOX2I object containing the bounding box of the T object.
  */
 template <class T>
 BOX2I boundingBox( T aObject, int aLayer )
 {
-    BOX2I bbox = shapeFunctor( aObject, aLayer )->BBox();
+    const SHAPE* shape = shapeFunctor( aObject, aLayer );
 
-    return bbox;
+    BOX2I bBox;
+    wxCHECK( shape, bBox );
+
+    bBox = shape->BBox();
+    return bBox;
 }
 
 /**
  * Used by #SHAPE_INDEX to implement Accept().
  *
  * By default relies on V::operation() redefinition, should be specialized if V class
- * doesn't have its () operation defined to accept T objects.
+ * doesn't have its () operation defined to accept T objects.;
  *
  * @param aObject is a generic T object.
  * @param aVisitor is a visitor object.
@@ -96,7 +99,11 @@ void acceptVisitor( T aObject, V aVisitor )
 template <class T, class U>
 bool collide( T aObject, U aAnotherObject, int aLayer, int aMinDistance )
 {
-    return shapeFunctor( aObject, aLayer )->Collide( aAnotherObject, aMinDistance );
+    const SHAPE* shape = shapeFunctor( aObject, aLayer );
+
+    wxCHECK( shape, false );
+
+    return shape->Collide( aAnotherObject, aMinDistance );
 }
 
 template <class T, class V>
@@ -241,14 +248,15 @@ class SHAPE_INDEX
          * Remove a #SHAPE from the index.
          *
          * @param aShape is the #SHAPE to remove.
+         * @return false if the index did not hold aShape.
          */
-        void Remove( T aShape )
+        bool Remove( T aShape )
         {
             BOX2I box = boundingBox( aShape, m_shapeLayer );
             int min[2] = { box.GetX(), box.GetY() };
             int max[2] = { box.GetRight(), box.GetBottom() };
 
-            m_tree.Remove( min, max, aShape );
+            return m_tree.Remove( min, max, aShape );
         }
 
         /**

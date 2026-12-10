@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "tools/sch_actions.h"
@@ -28,7 +24,9 @@
 #include <core/typeinfo.h>
 #include <layer_ids.h>
 #include <sch_bitmap.h>
+#include <sch_shape.h>
 #include <sch_line_wire_bus_tool.h>
+#include <tool/arc_draw_mode.h>
 #include <tool/tool_action.h>
 
 class DESIGN_BLOCK;
@@ -63,6 +61,20 @@ TOOL_ACTION SCH_ACTIONS::diffSymbol( TOOL_ACTION_ARGS()
         .Scope( AS_GLOBAL )
         .FriendlyName( _( "Compare Symbol with Library" ) )
         .Tooltip( _( "Show differences between schematic symbol and its library equivalent" ) )
+        .Icon( BITMAPS::library ) );
+
+TOOL_ACTION SCH_ACTIONS::compareSchematicWithFile( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InspectionTool.CompareSchematicWithFile" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Compare Schematic with File..." ) )
+        .Tooltip( _( "Diff the current schematic against another .kicad_sch file" ) )
+        .Icon( BITMAPS::library ) );
+
+TOOL_ACTION SCH_ACTIONS::compareSchematicWithHistory( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InspectionTool.CompareSchematicWithHistory" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Compare Schematic with Local History..." ) )
+        .Tooltip( _( "Diff the current schematic against the most recent local-history snapshot" ) )
         .Icon( BITMAPS::library ) );
 
 TOOL_ACTION SCH_ACTIONS::showBusSyntaxHelp( TOOL_ACTION_ARGS()
@@ -183,6 +195,34 @@ TOOL_ACTION SCH_ACTIONS::saveLibraryAs( TOOL_ACTION_ARGS()
         .FriendlyName( _( "Save Library As..." ) )
         .Tooltip( _( "Save the current library to a new file" ) ) );
 
+TOOL_ACTION SCH_ACTIONS::saveLibraryAsPacked( TOOL_ACTION_ARGS()
+        .Name( "eeschema.SymbolLibraryControl.saveLibraryAsPacked" )
+        .Scope( AS_GLOBAL )
+        .LegacyHotkeyName( "Save As Packed" )
+        .FriendlyName( _( "Save Library As Packed..." ) )
+        .Tooltip( _( "Save the current unpacked library to a new packed library file" ) ) );
+
+TOOL_ACTION SCH_ACTIONS::saveLibraryAsUnpacked( TOOL_ACTION_ARGS()
+        .Name( "eeschema.SymbolLibraryControl.saveLibraryAsUnpacked" )
+        .Scope( AS_GLOBAL )
+        .LegacyHotkeyName( "Save As Unpacked" )
+        .FriendlyName( _( "Save Library As Unpacked..." ) )
+        .Tooltip( _( "Save the current packed library to a new unpacked library folder" ) ) );
+
+TOOL_ACTION SCH_ACTIONS::compareLibraryWithFile( TOOL_ACTION_ARGS()
+        .Name( "eeschema.SymbolLibraryControl.CompareLibraryWithFile" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Compare Library with File..." ) )
+        .Tooltip( _( "Diff the current symbol library against another .kicad_sym file" ) )
+        .Icon( BITMAPS::library ) );
+
+TOOL_ACTION SCH_ACTIONS::upgradeTeamLibraryFormat( TOOL_ACTION_ARGS()
+        .Name( "eeschema.SymbolLibraryControl.upgradeTeamLibraryFormat" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Upgrade Team Library Format..." ) )
+        .Tooltip( _( "Save the team library in the current file format and check that in for the team" ) )
+        .Icon( BITMAPS::library ) );
+
 TOOL_ACTION SCH_ACTIONS::newSymbol( TOOL_ACTION_ARGS()
         .Name( "eeschema.SymbolLibraryControl.newSymbol" )
         .Scope( AS_GLOBAL )
@@ -282,6 +322,25 @@ TOOL_ACTION SCH_ACTIONS::flattenSymbol( TOOL_ACTION_ARGS()
         .Scope( AS_GLOBAL )
         .FriendlyName( _( "Flatten Symbol" ) )
         .Tooltip( _( "Remove inheritance from symbol" ) ) );
+
+// Not DefaultHotkeys because GTK refuses WXK_TAB as a menu accelerator. Ctrl+Tab uses the char hook.
+TOOL_ACTION SCH_ACTIONS::nextSymbolTab( TOOL_ACTION_ARGS()
+        .Name( "eeschema.SymbolLibraryControl.nextSymbolTab" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Next Symbol Tab" ) )
+        .Tooltip( _( "Switch to the next open symbol tab" ) ) );
+
+TOOL_ACTION SCH_ACTIONS::prevSymbolTab( TOOL_ACTION_ARGS()
+        .Name( "eeschema.SymbolLibraryControl.prevSymbolTab" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Previous Symbol Tab" ) )
+        .Tooltip( _( "Switch to the previous open symbol tab" ) ) );
+
+TOOL_ACTION SCH_ACTIONS::closeSymbolTab( TOOL_ACTION_ARGS()
+        .Name( "eeschema.SymbolLibraryControl.closeSymbolTab" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Close Symbol Tab" ) )
+        .Tooltip( _( "Close the active symbol tab" ) ) );
 
 TOOL_ACTION SCH_ACTIONS::showLibFieldsTable( TOOL_ACTION_ARGS()
         .Name( "eeschema.SymbolLibraryControl.showLibraryFieldsTable" )
@@ -736,6 +795,71 @@ TOOL_ACTION SCH_ACTIONS::drawArc( TOOL_ACTION_ARGS()
         .Flags( AF_ACTIVATE )
         .Parameter( SHAPE_T::ARC ) );
 
+TOOL_ACTION SCH_ACTIONS::drawArcCenter( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InteractiveDrawing.drawArcCenter" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Draw Arc: Center, Start, End" ) )
+        .Tooltip( _( "Draw arcs by clicking the center, the start point, then the end point" ) )
+        .ToolbarState( TOOLBAR_STATE::TOGGLE )
+        .Icon( BITMAPS::add_arc_center )
+        .Flags( AF_ACTIVATE )
+        .Parameter( ARC_DRAW_MODE::CENTER_START_END ) );
+
+TOOL_ACTION SCH_ACTIONS::drawArcStartEndMid( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InteractiveDrawing.drawArcStartEndMid" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Draw Arc: Start, End, Midpoint" ) )
+        .Tooltip( _( "Draw arcs by clicking the start point, the end point, then a point on the arc" ) )
+        .ToolbarState( TOOLBAR_STATE::TOGGLE )
+        .Icon( BITMAPS::add_arc_start_end_mid )
+        .Flags( AF_ACTIVATE )
+        .Parameter( ARC_DRAW_MODE::START_END_MID ) );
+
+TOOL_ACTION SCH_ACTIONS::drawArcStartEndCenter( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InteractiveDrawing.drawArcStartEndCenter" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Draw Arc: Start, End, Center" ) )
+        .Tooltip( _( "Draw arcs by clicking the start point, the end point, then the center" ) )
+        .ToolbarState( TOOLBAR_STATE::TOGGLE )
+        .Icon( BITMAPS::add_arc_start_end_center )
+        .Flags( AF_ACTIVATE )
+        .Parameter( ARC_DRAW_MODE::START_END_CENTER ) );
+
+TOOL_ACTION SCH_ACTIONS::drawArcTangent( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InteractiveDrawing.drawArcTangent" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Draw Arc: Tangent" ) )
+        .Tooltip( _( "Draw arcs tangent to the previous arc or to the line or arc ending at the start point" ) )
+        .ToolbarState( TOOLBAR_STATE::TOGGLE )
+        .Icon( BITMAPS::add_arc_tangent )
+        .Flags( AF_ACTIVATE )
+        .Parameter( ARC_DRAW_MODE::TANGENT ) );
+
+TOOL_ACTION SCH_ACTIONS::drawArcStartDirEnd( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InteractiveDrawing.drawArcStartDirEnd" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Draw Arc: Start, Direction, End" ) )
+        .Tooltip( _( "Draw arcs by clicking the start point, a point giving the start direction, then the end point" ) )
+        .ToolbarState( TOOLBAR_STATE::TOGGLE )
+        .Icon( BITMAPS::add_arc_start_dir_end )
+        .Flags( AF_ACTIVATE )
+        .Parameter( ARC_DRAW_MODE::START_DIR_END ) );
+
+const TOOL_ACTION& SCH_ACTIONS::DrawArcForMode( ARC_DRAW_MODE aMode )
+{
+    switch( aMode )
+    {
+    case ARC_DRAW_MODE::CENTER_START_END: return drawArcCenter;
+    case ARC_DRAW_MODE::START_END_MID:    return drawArcStartEndMid;
+    case ARC_DRAW_MODE::START_END_CENTER: return drawArcStartEndCenter;
+    case ARC_DRAW_MODE::TANGENT:          return drawArcTangent;
+    case ARC_DRAW_MODE::START_DIR_END:    return drawArcStartDirEnd;
+    }
+
+    return drawArcCenter;
+}
+
+
 TOOL_ACTION SCH_ACTIONS::drawBezier( TOOL_ACTION_ARGS()
         .Name( "eeschema.InteractiveDrawing.drawBezier" )
         .Scope( AS_GLOBAL )
@@ -744,6 +868,15 @@ TOOL_ACTION SCH_ACTIONS::drawBezier( TOOL_ACTION_ARGS()
         .Icon( BITMAPS::add_bezier )
         .Flags( AF_ACTIVATE )
         .Parameter( SHAPE_T::BEZIER ) );
+
+TOOL_ACTION SCH_ACTIONS::drawPolygon( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InteractiveDrawing.drawPolygon" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Draw Polygons" ) )
+        .ToolbarState( TOOLBAR_STATE::TOGGLE )
+        .Icon( BITMAPS::add_graphical_polygon )
+        .Flags( AF_ACTIVATE )
+        .Parameter( SHAPE_T::POLY ) );
 
 TOOL_ACTION SCH_ACTIONS::placeImage( TOOL_ACTION_ARGS()
         .Name( "eeschema.InteractiveDrawing.placeImage" )
@@ -754,6 +887,13 @@ TOOL_ACTION SCH_ACTIONS::placeImage( TOOL_ACTION_ARGS()
         .Flags( AF_ACTIVATE )
         .Parameter<SCH_BITMAP*>( nullptr ) );
 
+TOOL_ACTION SCH_ACTIONS::convertImageToOutlines( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InteractiveDrawing.convertImageToOutlines" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Convert to Outlines..." ) )
+        .Tooltip( _( "Trace the image into schematic graphics" ) )
+        .Icon( BITMAPS::image ) );
+
 TOOL_ACTION SCH_ACTIONS::drawRuleArea( TOOL_ACTION_ARGS()
         .Name( "eeschema.InteractiveDrawing.drawRuleArea" )
         .Scope( AS_GLOBAL )
@@ -762,13 +902,6 @@ TOOL_ACTION SCH_ACTIONS::drawRuleArea( TOOL_ACTION_ARGS()
         .Icon( BITMAPS::add_keepout_area )
         .Flags( AF_ACTIVATE )
         .Parameter( SHAPE_T::RECTANGLE ) );
-
-TOOL_ACTION SCH_ACTIONS::deleteLastPoint( TOOL_ACTION_ARGS()
-        .Name( "eeschema.InteractiveDrawing.deleteLastPoint" )
-        .Scope( AS_CONTEXT )
-        .FriendlyName( _( "Delete Last Point" ) )
-        .Tooltip( _( "Delete the last point added to the current item" ) )
-        .Icon( BITMAPS::undo ) );
 
 TOOL_ACTION SCH_ACTIONS::closeOutline( TOOL_ACTION_ARGS()
         .Name( "eeschema.InteractiveDrawing.closeOutline" )
@@ -945,12 +1078,33 @@ TOOL_ACTION SCH_ACTIONS::updateSymbol( TOOL_ACTION_ARGS()
         .Tooltip( _( "Update symbol to include any changes from the library" ) )
         .Icon( BITMAPS::refresh ) );
 
+TOOL_ACTION SCH_ACTIONS::setVariantSymbol( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InteractiveEdit.setVariantSymbol" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Set Variant Symbol..." ) )
+        .Tooltip( _( "Assign an alternate library symbol for this design variant" ) )
+        .Icon( BITMAPS::exchange ) );
+
+TOOL_ACTION SCH_ACTIONS::clearVariantSymbol( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InteractiveEdit.clearVariantSymbol" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Clear Variant Symbol" ) )
+        .Tooltip( _( "Remove the variant symbol override and revert to the base symbol" ) )
+        .Icon( BITMAPS::cancel ) );
+
 TOOL_ACTION SCH_ACTIONS::assignNetclass( TOOL_ACTION_ARGS()
         .Name( "eeschema.InteractiveEdit.assignNetclass" )
         .Scope( AS_GLOBAL )
         .FriendlyName( _( "Assign Netclass..." ) )
         .Tooltip( _( "Assign a netclass to nets matching a pattern" ) )
         .Icon( BITMAPS::netlist ) );
+
+TOOL_ACTION SCH_ACTIONS::createBusAlias( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InteractiveEdit.createBusAlias" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Create Bus Alias..." ) )
+        .Tooltip( _( "Create a bus alias from the selected nets" ) )
+        .Icon( BITMAPS::add_bus ) );
 
 TOOL_ACTION SCH_ACTIONS::findNetInInspector( TOOL_ACTION_ARGS()
         .Name( "eeschema.InteractiveEdit.findNetInInspector" )
@@ -1039,6 +1193,13 @@ TOOL_ACTION SCH_ACTIONS::symbolProperties( TOOL_ACTION_ARGS()
         .Scope( AS_GLOBAL )
         .FriendlyName( _( "Symbol Properties..." ) )
         .Icon( BITMAPS::part_properties ) );
+
+TOOL_ACTION SCH_ACTIONS::editSymbolPinMaps( TOOL_ACTION_ARGS()
+        .Name( "eeschema.InteractiveEdit.editSymbolPinMaps" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Symbol Pin Maps..." ) )
+        .Tooltip( _( "Edit the symbol's pin-to-pad maps and associated footprints" ) )
+        .Icon( BITMAPS::pin_table ) );
 
 TOOL_ACTION SCH_ACTIONS::pinTable( TOOL_ACTION_ARGS()
         .Name( "eeschema.InteractiveEdit.pinTable" )
@@ -1178,6 +1339,12 @@ TOOL_ACTION SCH_ACTIONS::setExcludeFromBoard( TOOL_ACTION_ARGS()
         .FriendlyName( _( "Exclude from Board" ) )
         .Tooltip( _( "Set the exclude from board attribute" ) ) );
 
+TOOL_ACTION SCH_ACTIONS::setExcludeFromPosFiles( TOOL_ACTION_ARGS()
+        .Name( "eeschema.EditorControl.setExcludeFromPosFiles" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Exclude from Position Files" ) )
+        .Tooltip( _( "Set the exclude from position files attribute" ) ) );
+
 TOOL_ACTION SCH_ACTIONS::setDNP( TOOL_ACTION_ARGS()
         .Name( "eeschema.EditorControl.setDNP" )
         .Scope( AS_GLOBAL )
@@ -1199,12 +1366,18 @@ TOOL_ACTION SCH_ACTIONS::editSymbolFields( TOOL_ACTION_ARGS()
         .Tooltip( _( "Edit a table of fields from all symbols in the schematic" ) )
         .Icon( BITMAPS::spreadsheet ) );
 
+TOOL_ACTION SCH_ACTIONS::mdwAssignPart( TOOL_ACTION_ARGS()
+        .Name( "eeschema.MdwPartTool.assignPart" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Assign Part..." ) )
+        .Tooltip( _( "Link the selected symbol to a workspace part that uses it" ) ) );
+
 TOOL_ACTION SCH_ACTIONS::editSymbolLibraryLinks( TOOL_ACTION_ARGS()
         .Name( "eeschema.EditorControl.editSymbolLibraryLinks" )
         .Scope( AS_GLOBAL )
         .FriendlyName( _( "Bulk Edit Symbol Library Links..." ) )
         .Tooltip( _( "Edit a table of links between schematic and library symbols" ) )
-        .Icon( BITMAPS::edit_cmp_symb_links ) );
+        .Icon( BITMAPS::link ) );
 
 TOOL_ACTION SCH_ACTIONS::assignFootprints( TOOL_ACTION_ARGS()
         .Name( "eeschema.EditorControl.assignFootprints" )
@@ -1577,7 +1750,11 @@ TOOL_ACTION SCH_ACTIONS::navigateNext( TOOL_ACTION_ARGS()
 TOOL_ACTION SCH_ACTIONS::showHierarchy( TOOL_ACTION_ARGS()
         .Name( "eeschema.EditorTool.showHierarchy" )
         .Scope( AS_GLOBAL )
+#if defined( __WXMAC__ )
+        .DefaultHotkey( MD_ALT + 'H' )
+#else
         .DefaultHotkey( MD_CTRL + 'H' )
+#endif
         .FriendlyName( _( "Hierarchy Navigator" ) )
         .Tooltip( _( "Show/hide the schematic sheet hierarchy navigator" ) )
         .ToolbarState( TOOLBAR_STATE::TOGGLE )
@@ -1830,11 +2007,24 @@ TOOL_ACTION SCH_ACTIONS::toggleDottedSecondary( TOOL_ACTION_ARGS()
         .FriendlyName( _( "Dotted Current/Phase" ) )
         .Tooltip( _( "Draw secondary signal trace (current or phase) with a dotted line" ) ) );
 
+TOOL_ACTION SCH_ACTIONS::toggleSmithChart( TOOL_ACTION_ARGS()
+        .Name( "eeschema.Simulator.toggleSmithChart" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Smith Chart" ) )
+        .Tooltip( _( "Show S-parameter results on a Smith chart" ) ) );
+
 TOOL_ACTION SCH_ACTIONS::toggleDarkModePlots( TOOL_ACTION_ARGS()
         .Name( "eeschema.Simulator.toggleDarkModePlots" )
         .Scope( AS_GLOBAL )
         .FriendlyName( _( "Dark Mode Plots" ) )
         .Tooltip( _( "Draw plots with a black background" ) ) );
+
+TOOL_ACTION SCH_ACTIONS::toggleTrackCursor( TOOL_ACTION_ARGS()
+        .Name( "eeschema.Simulator.toggleTrackCursor" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Track Cursor" ) )
+        .Tooltip( _( "Show a crosshair that follows the mouse and reads out every signal's "
+                      "value" ) ) );
 
 TOOL_ACTION SCH_ACTIONS::simAnalysisProperties( TOOL_ACTION_ARGS()
         .Name( "eeschema.Simulation.simAnalysisProperties" )
@@ -1902,5 +2092,17 @@ TOOL_ACTION SCH_ACTIONS::editVariantDescription( TOOL_ACTION_ARGS()
         .Scope( AS_GLOBAL )
         .FriendlyName( _( "Edit Variant Description..." ) )
         .Tooltip( _( "Edit the description of an existing design variant." ) ) );
+
+TOOL_ACTION SCH_ACTIONS::renameVariant( TOOL_ACTION_ARGS()
+        .Name( "eeschema.EditorControl.renameVariant" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Rename Design Variant..." ) )
+        .Tooltip( _( "Rename an existing design variant." ) ) );
+
+TOOL_ACTION SCH_ACTIONS::copyVariant( TOOL_ACTION_ARGS()
+        .Name( "eeschema.EditorControl.copyVariant" )
+        .Scope( AS_GLOBAL )
+        .FriendlyName( _( "Copy Design Variant..." ) )
+        .Tooltip( _( "Create a copy of an existing design variant." ) ) );
 
 // clang-format on

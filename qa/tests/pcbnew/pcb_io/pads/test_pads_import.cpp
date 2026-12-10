@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <pcbnew_utils/board_test_utils.h>
@@ -26,6 +22,8 @@
 #include <qa_utils/wx_utils/unit_test_utils.h>
 
 #include <pcb_io/pads/pcb_io_pads.h>
+#include <pcb_io/pads/pads_parser.h>
+#include <base_units.h>
 #include <layer_ids.h>
 #include <padstack.h>
 #include <board.h>
@@ -39,7 +37,9 @@
 #include <board_design_settings.h>
 #include <pcb_dimension.h>
 #include <project/net_settings.h>
+#include <settings/settings_manager.h>
 #include <board_stackup_manager/board_stackup.h>
+#include <map>
 #include <set>
 
 
@@ -79,25 +79,22 @@ static std::unique_ptr<BOARD> LoadAndVerify( const PADS_BOARD_INFO& aBoard )
 
     wxString filename = GetBoardPath( aBoard );
 
-    BOOST_CHECK_MESSAGE( plugin.CanReadBoard( filename ),
-            aBoard.dir << " should be a readable PADS file" );
+    BOOST_CHECK_MESSAGE( plugin.CanReadBoard( filename ), aBoard.dir << " should be a readable PADS file" );
 
     std::unique_ptr<BOARD> board;
 
     try
     {
-        board.reset( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+        board = plugin.LoadBoard( filename, nullptr, nullptr );
     }
     catch( const std::exception& e )
     {
-        BOOST_WARN_MESSAGE( false,
-                aBoard.dir << " threw exception during load: " << e.what() );
+        BOOST_WARN_MESSAGE( false, aBoard.dir << " threw exception during load: " << e.what() );
         return board;
     }
 
     BOOST_REQUIRE_MESSAGE( board != nullptr, aBoard.dir << " failed to load" );
-    BOOST_CHECK_MESSAGE( board->Footprints().size() > 0,
-            aBoard.dir << " should have footprints" );
+    BOOST_CHECK_MESSAGE( board->Footprints().size() > 0, aBoard.dir << " should have footprints" );
 
     return board;
 }
@@ -118,7 +115,7 @@ static void RunStructuralChecks( const PADS_BOARD_INFO& aBoard )
         return;
 
     BOOST_WARN_MESSAGE( board->Tracks().size() > 0,
-            aBoard.dir << " has no tracks (parser may not support this format version)" );
+                        aBoard.dir << " has no tracks (parser may not support this format version)" );
 
     if( board->Tracks().size() > 0 && board->Footprints().size() > 0 )
     {
@@ -135,7 +132,7 @@ static void RunStructuralChecks( const PADS_BOARD_INFO& aBoard )
             trackBbox.Merge( trk->GetBoundingBox() );
 
         BOOST_CHECK_MESSAGE( fpBbox.Intersects( trackBbox ),
-                aBoard.dir << " footprint and track bounding boxes should overlap" );
+                             aBoard.dir << " footprint and track bounding boxes should overlap" );
     }
 
     // No duplicate through-hole vias at the same position
@@ -160,8 +157,7 @@ static void RunStructuralChecks( const PADS_BOARD_INFO& aBoard )
         viaPositions.insert( key );
     }
 
-    BOOST_CHECK_MESSAGE( !hasDuplicate,
-            aBoard.dir << " should have no duplicate through-hole vias" );
+    BOOST_CHECK_MESSAGE( !hasDuplicate, aBoard.dir << " should have no duplicate through-hole vias" );
 
     // All imported tracks must be on copper layers
     for( PCB_TRACK* trk : board->Tracks() )
@@ -169,7 +165,7 @@ static void RunStructuralChecks( const PADS_BOARD_INFO& aBoard )
         if( trk->Type() == PCB_TRACE_T || trk->Type() == PCB_ARC_T )
         {
             BOOST_CHECK_MESSAGE( IsCopperLayer( trk->GetLayer() ),
-                    aBoard.dir << " track on non-copper layer " << trk->GetLayer() );
+                                 aBoard.dir << " track on non-copper layer " << trk->GetLayer() );
         }
     }
 
@@ -180,7 +176,7 @@ static void RunStructuralChecks( const PADS_BOARD_INFO& aBoard )
         {
             BOOST_WARN_MESSAGE( pad->GetSize( PADSTACK::ALL_LAYERS ).x > 0
                                         && pad->GetSize( PADSTACK::ALL_LAYERS ).y > 0,
-                    aBoard.dir << " " << fp->GetReference() << " pad has zero size" );
+                                aBoard.dir << " " << fp->GetReference() << " pad has zero size" );
         }
     }
 
@@ -188,14 +184,13 @@ static void RunStructuralChecks( const PADS_BOARD_INFO& aBoard )
     for( ZONE* zone : board->Zones() )
     {
         const SHAPE_POLY_SET* outline = zone->Outline();
-        BOOST_REQUIRE_MESSAGE( outline != nullptr,
-                aBoard.dir << " zone has null outline" );
+        BOOST_REQUIRE_MESSAGE( outline != nullptr, aBoard.dir << " zone has null outline" );
 
         for( int ii = 0; ii < outline->OutlineCount(); ++ii )
         {
             BOOST_CHECK_MESSAGE( outline->COutline( ii ).PointCount() >= 3,
-                    aBoard.dir << " zone outline " << ii << " has "
-                               << outline->COutline( ii ).PointCount() << " points" );
+                                 aBoard.dir << " zone outline " << ii << " has "
+                                 << outline->COutline( ii ).PointCount() << " points" );
         }
     }
 }
@@ -234,7 +229,7 @@ BOOST_AUTO_TEST_CASE( ClaySight_MK1_ElementCounts )
 
     BOOST_CHECK_EQUAL( totalPads, 140 );
 
-    // Tracks: routed signal segments from 32 *SIGNAL* sections
+    // Tracks: unique routed signal segments from 32 *SIGNAL* sections
     int traceCount = 0;
     int viaCount = 0;
 
@@ -246,7 +241,7 @@ BOOST_AUTO_TEST_CASE( ClaySight_MK1_ElementCounts )
             viaCount++;
     }
 
-    BOOST_CHECK_EQUAL( traceCount, 247 );
+    BOOST_CHECK_EQUAL( traceCount, 184 );
 
     // No vias on this 2-layer board (empty *VIA* section)
     BOOST_CHECK_EQUAL( viaCount, 0 );
@@ -298,8 +293,7 @@ BOOST_AUTO_TEST_CASE( ClaySight_MK1_ElementCounts )
         if( trk->Type() == PCB_TRACE_T )
         {
             PCB_LAYER_ID layer = trk->GetLayer();
-            BOOST_CHECK_MESSAGE( layer == F_Cu || layer == B_Cu,
-                    "trace on unexpected layer " << layer );
+            BOOST_CHECK_MESSAGE( layer == F_Cu || layer == B_Cu, "trace on unexpected layer " << layer );
         }
     }
 }
@@ -360,7 +354,7 @@ BOOST_AUTO_TEST_CASE( ImportNonCopperTrackSkipped )
 
     wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/synthetic_noncopper_track.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -386,7 +380,7 @@ BOOST_AUTO_TEST_CASE( ImportTextOnUnmappedLayer )
 
     wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/synthetic_unmapped_text_layer.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -458,8 +452,8 @@ BOOST_AUTO_TEST_CASE( ClaySight_MK2_ElementCounts )
             viaCount++;
     }
 
-    // 138 track segments from 2 *SIGNAL* route sections only
-    BOOST_CHECK_EQUAL( traceCount, 138 );
+    // 72 unique track segments from 2 *SIGNAL* route sections only
+    BOOST_CHECK_EQUAL( traceCount, 72 );
     BOOST_CHECK_EQUAL( viaCount, 0 );
 
     // 2 nets from *SIGNAL* routes: N$12982 and N$12975
@@ -479,10 +473,7 @@ BOOST_AUTO_TEST_CASE( ClaySight_MK2_ElementCounts )
     for( PCB_TRACK* trk : board->Tracks() )
     {
         if( trk->Type() == PCB_TRACE_T )
-        {
-            BOOST_CHECK_MESSAGE( IsCopperLayer( trk->GetLayer() ),
-                    "trace on non-copper layer " << trk->GetLayer() );
-        }
+            BOOST_CHECK_MESSAGE( IsCopperLayer( trk->GetLayer() ), "trace on non-copper layer " << trk->GetLayer() );
     }
 
     // 72 COPPER items on layer 126 become silkscreen graphics. 64 of these
@@ -610,10 +601,9 @@ BOOST_AUTO_TEST_CASE( ImportDegeneratePourSkipped )
 {
     PCB_IO_PADS plugin;
 
-    wxString filename = KI_TEST::GetPcbnewTestDataDir()
-                        + "plugins/pads/synthetic_degenerate_pour.asc";
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/synthetic_degenerate_pour.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -644,10 +634,9 @@ BOOST_AUTO_TEST_CASE( ImportFilledCopperSingleOutline )
 {
     PCB_IO_PADS plugin;
 
-    wxString filename = KI_TEST::GetPcbnewTestDataDir()
-                        + "plugins/pads/synthetic_filled_copper.asc";
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/synthetic_filled_copper.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
     BOOST_REQUIRE_EQUAL( board->Zones().size(), 1 );
@@ -673,7 +662,7 @@ BOOST_AUTO_TEST_CASE( Importer_SpecificFixes )
 
     wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/Importer.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -692,8 +681,7 @@ BOOST_AUTO_TEST_CASE( Importer_SpecificFixes )
         }
     }
 
-    BOOST_CHECK_MESSAGE( dwgsUserCount > 0,
-            "graphics on PADS layer 18 (drill drawing) should map to Dwgs_User" );
+    BOOST_CHECK_MESSAGE( dwgsUserCount > 0, "graphics on PADS layer 18 (drill drawing) should map to Dwgs_User" );
 
     // Bug 3: U1 pads should be oval (OF shape), not circular (RT thermal).
     // U1 has part type DIO_RECT_3PH_1600V_100A with DIOB_D100JHT160V decal.
@@ -743,9 +731,7 @@ BOOST_AUTO_TEST_CASE( Importer_SpecificFixes )
         }
     }
 
-    BOOST_CHECK_MESSAGE( pourZoneCount <= 13,
-            "should not have duplicate zones from HATOUT; got " << pourZoneCount );
-
+    BOOST_CHECK_MESSAGE( pourZoneCount <= 13, "should not have duplicate zones from HATOUT; got " << pourZoneCount );
     BOOST_CHECK_MESSAGE( filledZoneCount > 0, "HATOUT records should produce filled zones" );
 
     // Bug 4: Dimension line should not be skewed.
@@ -763,8 +749,8 @@ BOOST_AUTO_TEST_CASE( Importer_SpecificFixes )
             VECTOR2I end = dim->GetEnd();
 
             BOOST_CHECK_MESSAGE( start.y == end.y,
-                    "horizontal dimension endpoints should have equal Y coordinates; "
-                    "start.y=" << start.y << " end.y=" << end.y );
+                                 "horizontal dimension endpoints should have equal Y coordinates; "
+                                 "start.y=" << start.y << " end.y=" << end.y );
         }
     }
 
@@ -790,7 +776,7 @@ BOOST_AUTO_TEST_CASE( Peka_ViaImport )
 
     wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/peka.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -829,15 +815,15 @@ BOOST_AUTO_TEST_CASE( Peka_ViaImport )
 
     // All vias in this 4-layer board span top-to-bottom, so none should be blind
     BOOST_CHECK_MESSAGE( blindCount == 0,
-            "no vias should be blind; STANDARDVIA spans all copper layers; got "
-            << blindCount << " blind vias" );
+                         "no vias should be blind; STANDARDVIA spans all copper layers; got "
+                         << blindCount << " blind vias" );
 
     BOOST_CHECK_MESSAGE( throughCount > 0, "should have through-hole vias" );
 
     // No via should use the soldermask opening as its pad size
     BOOST_CHECK_MESSAGE( oversizedViaCount == 0,
-            "via size should use copper pad, not soldermask opening; got "
-            << oversizedViaCount << " oversized vias" );
+                         "via size should use copper pad, not soldermask opening; got "
+                         << oversizedViaCount << " oversized vias" );
 
     // No duplicate vias at the same position
     int duplicateCount = 0;
@@ -849,8 +835,8 @@ BOOST_AUTO_TEST_CASE( Peka_ViaImport )
     }
 
     BOOST_CHECK_MESSAGE( duplicateCount == 0,
-            "should not have duplicate vias at the same position; got "
-            << duplicateCount << " positions with duplicates" );
+                         "should not have duplicate vias at the same position; got "
+                         << duplicateCount << " positions with duplicates" );
 
     // STANDARDVIA has a layer 25 (front mask) entry but no layer 28 (back mask),
     // so the back should be tented. JMPVIA has no mask layers at all.
@@ -872,8 +858,8 @@ BOOST_AUTO_TEST_CASE( Peka_ViaImport )
     }
 
     BOOST_CHECK_MESSAGE( backTentedCount == totalVias,
-            "vias without soldermask opening should be tented; "
-            << backTentedCount << " of " << totalVias << " back-tented" );
+                         "vias without soldermask opening should be tented; "
+                         << backTentedCount << " of " << totalVias << " back-tented" );
 }
 
 
@@ -891,7 +877,7 @@ BOOST_AUTO_TEST_CASE( Importer_OvalDrillHits )
 
     wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/Importer.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -925,27 +911,24 @@ BOOST_AUTO_TEST_CASE( Importer_OvalDrillHits )
             || padNum == "4" || padNum == "5" )
         {
             BOOST_CHECK_MESSAGE( pad->GetDrillShape() == PAD_DRILL_SHAPE::OBLONG,
-                    "pad " << padNum << " should have oblong drill" );
+                                 "pad " << padNum << " should have oblong drill" );
 
             VECTOR2I drillSize = pad->GetDrillSize();
             int major = std::max( drillSize.x, drillSize.y );
             int minor = std::min( drillSize.x, drillSize.y );
 
             BOOST_CHECK_MESSAGE( std::abs( major - expectedMajor ) < tolerance,
-                    "pad " << padNum << " drill major axis " << major
-                    << " should be ~" << expectedMajor );
+                                 "pad " << padNum << " drill major axis " << major << " should be ~" << expectedMajor );
 
             BOOST_CHECK_MESSAGE( std::abs( minor - expectedMinor ) < tolerance,
-                    "pad " << padNum << " drill minor axis " << minor
-                    << " should be ~" << expectedMinor );
+                                 "pad " << padNum << " drill minor axis " << minor << " should be ~" << expectedMinor );
 
             if( pad->GetDrillShape() == PAD_DRILL_SHAPE::OBLONG )
                 oblongCount++;
         }
     }
 
-    BOOST_CHECK_MESSAGE( oblongCount == 5,
-            "expected 5 pads with oblong drill, got " << oblongCount );
+    BOOST_CHECK_MESSAGE( oblongCount == 5, "expected 5 pads with oblong drill, got " << oblongCount );
 }
 
 
@@ -963,7 +946,7 @@ BOOST_AUTO_TEST_CASE( Peka_AlternateDecalDrill )
 
     wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/peka.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -986,27 +969,23 @@ BOOST_AUTO_TEST_CASE( Peka_AlternateDecalDrill )
     const int expectedDrill = 3175000;
     const int tolerance = 10000;
 
-    BOOST_REQUIRE_MESSAGE( m4->Pads().size() == 1,
-            "MTHOLEAAAB has 1 terminal; got " << m4->Pads().size() );
+    BOOST_REQUIRE_MESSAGE( m4->Pads().size() == 1, "MTHOLEAAAB has 1 terminal; got " << m4->Pads().size() );
 
     PAD* pad = m4->Pads().front();
 
-    BOOST_CHECK_MESSAGE( pad->GetDrillShape() == PAD_DRILL_SHAPE::CIRCLE,
-            "M4 pad 1 drill should be circular" );
+    BOOST_CHECK_MESSAGE( pad->GetDrillShape() == PAD_DRILL_SHAPE::CIRCLE, "M4 pad 1 drill should be circular" );
 
     VECTOR2I padSize = pad->GetSize( F_Cu );
     int padDim = std::max( padSize.x, padSize.y );
 
     BOOST_CHECK_MESSAGE( std::abs( padDim - expectedPadSize ) < tolerance,
-            "M4 pad size " << padDim << " should be ~" << expectedPadSize
-            << " (250 mil)" );
+                         "M4 pad size " << padDim << " should be ~" << expectedPadSize << " (250 mil)" );
 
     VECTOR2I drillSize = pad->GetDrillSize();
     int drillDim = std::max( drillSize.x, drillSize.y );
 
     BOOST_CHECK_MESSAGE( std::abs( drillDim - expectedDrill ) < tolerance,
-            "M4 drill size " << drillDim << " should be ~" << expectedDrill
-            << " (125 mil)" );
+                         "M4 drill size " << drillDim << " should be ~" << expectedDrill << " (125 mil)" );
 }
 
 
@@ -1024,7 +1003,7 @@ BOOST_AUTO_TEST_CASE( Peka_ZoneFillNoSelfIntersection )
 
     wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/peka.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -1032,32 +1011,33 @@ BOOST_AUTO_TEST_CASE( Peka_ZoneFillNoSelfIntersection )
     // cross. Clipper2 BooleanSubtract can produce bridge edges where
     // non-adjacent segments share endpoints at T-junctions. These are
     // valid geometry, not real crossings.
-    auto hasTrueCrossing = []( const SHAPE_POLY_SET& aPoly, int aIdx ) -> bool
-    {
-        std::vector<SEG> segs;
-
-        for( auto it = aPoly.CIterateSegmentsWithHoles( aIdx ); it; it++ )
-            segs.emplace_back( *it );
-
-        for( size_t i = 0; i < segs.size(); i++ )
-        {
-            for( size_t j = i + 1; j < segs.size(); j++ )
+    auto hasTrueCrossing =
+            []( const SHAPE_POLY_SET& aPoly, int aIdx ) -> bool
             {
-                // Segments sharing any endpoint are either adjacent in the
-                // contour or bridge junctions from Clipper2.
-                if( segs[i].A == segs[j].A || segs[i].A == segs[j].B
-                    || segs[i].B == segs[j].A || segs[i].B == segs[j].B )
+                std::vector<SEG> segs;
+
+                for( auto it = aPoly.CIterateSegmentsWithHoles( aIdx ); it; it++ )
+                    segs.emplace_back( *it );
+
+                for( size_t i = 0; i < segs.size(); i++ )
                 {
-                    continue;
+                    for( size_t j = i + 1; j < segs.size(); j++ )
+                    {
+                        // Segments sharing any endpoint are either adjacent in the
+                        // contour or bridge junctions from Clipper2.
+                        if( segs[i].A == segs[j].A || segs[i].A == segs[j].B
+                            || segs[i].B == segs[j].A || segs[i].B == segs[j].B )
+                        {
+                            continue;
+                        }
+
+                        if( segs[i].Intersects( segs[j] ) )
+                            return true;
+                    }
                 }
 
-                if( segs[i].Intersects( segs[j] ) )
-                    return true;
-            }
-        }
-
-        return false;
-    };
+                return false;
+            };
 
     int zonesChecked = 0;
 
@@ -1115,21 +1095,24 @@ BOOST_AUTO_TEST_CASE( ImportMaskPasteLayers )
 {
     PCB_IO_PADS plugin;
 
-    wxString filename =
-            KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/synthetic_mask_paste.asc";
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/synthetic_mask_paste.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
     BOOST_REQUIRE_EQUAL( board->Footprints().size(), 5 );
 
-    auto findFP = [&]( const wxString& aRef ) -> FOOTPRINT*
-    {
-        for( FOOTPRINT* fp : board->Footprints() )
-            if( fp->GetReference() == aRef )
-                return fp;
-        return nullptr;
-    };
+    auto findFP =
+            [&]( const wxString& aRef ) -> FOOTPRINT*
+            {
+                for( FOOTPRINT* fp : board->Footprints() )
+                {
+                    if( fp->GetReference() == aRef )
+                        return fp;
+                }
+
+                return nullptr;
+            };
 
     // U1: explicit F.Mask (layer 21) and F.Paste (layer 23) in pad stack
     {
@@ -1210,10 +1193,9 @@ BOOST_AUTO_TEST_CASE( ImportMaskPasteLayersIssue23254 )
 {
     PCB_IO_PADS plugin;
 
-    wxString filename =
-            KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue23254/issue23254.asc";
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue23254/issue23254.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -1223,8 +1205,9 @@ BOOST_AUTO_TEST_CASE( ImportMaskPasteLayersIssue23254 )
     {
         for( PAD* pad : fp->Pads() )
         {
-            if( pad->GetAttribute() == PAD_ATTRIB::SMD && pad->IsOnLayer( F_Mask )
-                && pad->IsOnLayer( F_Paste ) )
+            if( pad->GetAttribute() == PAD_ATTRIB::SMD
+                    && pad->IsOnLayer( F_Mask )
+                    && pad->IsOnLayer( F_Paste ) )
             {
                 foundSmdWithMask = true;
                 break;
@@ -1235,8 +1218,7 @@ BOOST_AUTO_TEST_CASE( ImportMaskPasteLayersIssue23254 )
             break;
     }
 
-    BOOST_CHECK_MESSAGE( foundSmdWithMask,
-                         "At least one SMD pad in issue23254.asc should have F.Mask and F.Paste" );
+    BOOST_CHECK_MESSAGE( foundSmdWithMask, "At least one SMD pad in issue23254.asc should have F.Mask and F.Paste" );
 }
 
 
@@ -1250,7 +1232,7 @@ BOOST_AUTO_TEST_CASE( ImportIssue23352 )
     wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue23352.asc";
 
     std::unique_ptr<BOARD> board;
-    board.reset( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    board = plugin.LoadBoard( filename, nullptr, nullptr );
     BOOST_REQUIRE( board != nullptr );
 
     // Issue 1: Square pads should be imported as RECTANGLE, not CIRCLE.
@@ -1272,8 +1254,7 @@ BOOST_AUTO_TEST_CASE( ImportIssue23352 )
             break;
     }
 
-    BOOST_CHECK_MESSAGE( foundSquarePad,
-                         "At least one pad should have RECTANGLE shape (square pad import)" );
+    BOOST_CHECK_MESSAGE( foundSquarePad, "At least one pad should have RECTANGLE shape (square pad import)" );
 
     // Issue 2: Zone connection should default to FULL (solid), not THERMAL.
     // Pads with RT/ST entries should have per-pad THERMAL override.
@@ -1290,14 +1271,13 @@ BOOST_AUTO_TEST_CASE( ImportIssue23352 )
         }
     }
 
-    BOOST_CHECK_MESSAGE( foundZoneWithFull,
-                         "Zones should default to FULL (solid) connection" );
+    BOOST_CHECK_MESSAGE( foundZoneWithFull, "Zones should default to FULL (solid) connection" );
 
     for( FOOTPRINT* fp : board->Footprints() )
     {
         for( PAD* pad : fp->Pads() )
         {
-            if( pad->GetLocalZoneConnection() == ZONE_CONNECTION::THERMAL )
+            if( pad->GetLocalZoneConnection( PADSTACK::ALL_LAYERS ) == ZONE_CONNECTION::THERMAL )
                 foundPadWithThermal = true;
             else
                 foundPadWithoutThermal = true;
@@ -1321,16 +1301,13 @@ BOOST_AUTO_TEST_CASE( ImportIssue23352 )
 
     if( nc1It != netclasses.end() )
     {
-        BOOST_CHECK_MESSAGE( nc1It->second->HasTrackWidth(),
-                             "NETTCLASS1 should have a track width rule" );
+        BOOST_CHECK_MESSAGE( nc1It->second->HasTrackWidth(), "NETTCLASS1 should have a track width rule" );
     }
 
     if( nc2It != netclasses.end() )
     {
-        BOOST_CHECK_MESSAGE( nc2It->second->HasTrackWidth(),
-                             "NETTCLASS2 should have a track width rule" );
-        BOOST_CHECK_MESSAGE( nc2It->second->HasClearance(),
-                             "NETTCLASS2 should have a clearance rule" );
+        BOOST_CHECK_MESSAGE( nc2It->second->HasTrackWidth(), "NETTCLASS2 should have a track width rule" );
+        BOOST_CHECK_MESSAGE( nc2It->second->HasClearance(), "NETTCLASS2 should have a clearance rule" );
     }
 
     // Verify net-to-class assignments from the NET_CLASS DATA block
@@ -1372,7 +1349,7 @@ BOOST_AUTO_TEST_CASE( Issue23393_NetClassImport )
     PCB_IO_PADS plugin;
     wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue23393/demo.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
     BOOST_REQUIRE( board != nullptr );
 
     const BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
@@ -1413,24 +1390,28 @@ BOOST_AUTO_TEST_CASE( Issue23393_NetClassImport )
 
 
 /**
- * Verify that route arcs (CW/CCW) from PADS are imported as proper semicircles.
+ * Verify that a PADS route arc (CW/CCW) is imported as one arc spanning the two
+ * neighbouring corners, with no straight remnant.
  *
- * Issue #23540: route arcs specified with only CW/CCW direction (no explicit
- * center/radius) were imported with degenerate geometry because the arc
- * midpoint was computed from zero center and zero radius.
+ * Issues #23540 / #23612: a route arc is stored as three corners where the middle
+ * corner is the arc center. The arc begins on the preceding corner and ends on the
+ * following one. Treating the center corner as an ordinary vertex produced a
+ * half-length arc to the center plus a straight track from the center to the pad,
+ * so the curved track rendered as two straight lines to the pad.
  */
-BOOST_AUTO_TEST_CASE( Issue23540_RouteArcSemicircle )
+BOOST_AUTO_TEST_CASE( Issue23612_RouteArcSpansNeighbours )
 {
     PCB_IO_PADS plugin;
 
     wxString filename = KI_TEST::GetPcbnewTestDataDir()
                         + "plugins/pads/issue23540/test_import.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
-    int arcCount = 0;
+    int      arcCount = 0;
+    PCB_ARC* routeArc = nullptr;
 
     for( PCB_TRACK* trk : board->Tracks() )
     {
@@ -1439,6 +1420,7 @@ BOOST_AUTO_TEST_CASE( Issue23540_RouteArcSemicircle )
 
         PCB_ARC* arc = static_cast<PCB_ARC*>( trk );
         arcCount++;
+        routeArc = arc;
 
         EDA_ANGLE angle = arc->GetAngle();
         double absDeg = std::abs( angle.AsDegrees() );
@@ -1452,7 +1434,6 @@ BOOST_AUTO_TEST_CASE( Issue23540_RouteArcSemicircle )
 
         // In PADS the CW arc from left to right goes upward. After the Y-axis
         // flip to KiCad coordinates, "upward on screen" means smaller Y values.
-        // The arc midpoint Y must be less than both endpoint Y values.
         int chordY = ( start.y + end.y ) / 2;
 
         BOOST_CHECK_MESSAGE( mid.y < chordY,
@@ -1460,8 +1441,22 @@ BOOST_AUTO_TEST_CASE( Issue23540_RouteArcSemicircle )
                 "chord center Y=" << chordY );
     }
 
-    BOOST_CHECK_MESSAGE( arcCount >= 1,
-            "expected at least 1 PCB_ARC from route CW/CCW arc, got " << arcCount );
+    BOOST_REQUIRE_MESSAGE( arcCount == 1,
+            "expected exactly 1 PCB_ARC from route CW/CCW arc, got " << arcCount );
+
+    // The arc's net carries only the arc: treating the center corner as a vertex
+    // leaves a straight track from the center to the pad on the same net.
+    int straightOnArcNet = 0;
+
+    for( PCB_TRACK* trk : board->Tracks() )
+    {
+        if( trk->Type() == PCB_TRACE_T && trk->GetNetCode() == routeArc->GetNetCode() )
+            straightOnArcNet++;
+    }
+
+    BOOST_CHECK_MESSAGE( straightOnArcNet == 0,
+            "route arc net should contain no straight track remnant, got "
+            << straightOnArcNet );
 }
 
 
@@ -1487,7 +1482,7 @@ BOOST_AUTO_TEST_CASE( ImportFingerPadOffsetIssue23425 )
     wxString filename = KI_TEST::GetPcbnewTestDataDir()
                         + "plugins/pads/issue23425/controlCARDDockingStation.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -1521,21 +1516,19 @@ BOOST_AUTO_TEST_CASE( ImportFingerPadOffsetIssue23425 )
 
         // Stored unrotated in pad-local space: all magnitude on X, none on Y.
         BOOST_CHECK_MESSAGE( offset.y == 0,
-                "J3 pad " << pad->GetNumber()
-                << " offset Y should be 0 (unrotated pad-local), got " << offset.y );
+                             "J3 pad " << pad->GetNumber()
+                             << " offset Y should be 0 (unrotated pad-local), got " << offset.y );
 
         BOOST_CHECK_MESSAGE( std::abs( std::abs( offset.x ) - expectedOffset ) < tolerance,
-                "J3 pad " << pad->GetNumber()
-                << " offset X magnitude " << std::abs( offset.x )
-                << " should be ~" << expectedOffset );
+                             "J3 pad " << pad->GetNumber() << " offset X magnitude " << std::abs( offset.x )
+                             << " should be ~" << expectedOffset );
     }
 
     // The connector's signal fingers all carry the offset; before the fix none of
     // them satisfied the checks above. Require a substantial number so a parser
     // change that stops applying the offset entirely cannot pass silently.
     BOOST_CHECK_MESSAGE( offsetPadCount >= 90,
-            "expected the HSEC8 finger pads to carry a finger offset; got "
-            << offsetPadCount );
+                         "expected the HSEC8 finger pads to carry a finger offset; got " << offsetPadCount );
 }
 
 
@@ -1556,7 +1549,7 @@ BOOST_AUTO_TEST_CASE( ImportIssue23391 )
 
     wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue23391.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -1590,52 +1583,42 @@ BOOST_AUTO_TEST_CASE( ImportIssue23391 )
     BOOST_REQUIRE_MESSAGE( conn_bot_pin1, "X2 pin 1 (bottom connector square pad) not found" );
 
     // Same-shape / different-size padstack must remain in NORMAL mode.
-    BOOST_CHECK_MESSAGE(
-            mtg_top_pad->Padstack().Mode() == PADSTACK::MODE::NORMAL,
-            "Mounting hole with same shape but different sizes should use NORMAL padstack mode" );
+    BOOST_CHECK_MESSAGE( mtg_top_pad->Padstack().Mode() == PADSTACK::MODE::NORMAL,
+                         "Mounting hole with same shape but different sizes should use NORMAL padstack mode" );
 
-    BOOST_CHECK_MESSAGE(
-            mtg_bot_pad->Padstack().Mode() == PADSTACK::MODE::NORMAL,
-            "Bottom-placed mounting hole should also use NORMAL padstack mode" );
+    BOOST_CHECK_MESSAGE( mtg_bot_pad->Padstack().Mode() == PADSTACK::MODE::NORMAL,
+                         "Bottom-placed mounting hole should also use NORMAL padstack mode" );
 
     // Both instances of the same footprint must have identical pad sizes.
     VECTOR2I top_size = mtg_top_pad->GetSize( F_Cu );
     VECTOR2I bot_size = mtg_bot_pad->GetSize( F_Cu );
 
-    BOOST_CHECK_MESSAGE(
-            top_size == bot_size,
-            "Top and bottom mounting holes should have equal pad size on F_Cu; "
-            "top=" << top_size.x << " bot=" << bot_size.x );
+    BOOST_CHECK_MESSAGE( top_size == bot_size,
+                         "Top and bottom mounting holes should have equal pad size on F_Cu; top="
+                         << top_size.x << " bot=" << bot_size.x );
 
     // The primary (layer -2) size must be used, not the secondary (layer -1) size.
     // In the test file layer -2 = 200 mils and layer -1 = 150 mils.
     // At 1 mil = 25400 nm, 200 mils = 5080000 nm.
-    BOOST_CHECK_MESSAGE(
-            top_size.x > 0,
-            "Mounting hole pad size must be non-zero" );
+    BOOST_CHECK_MESSAGE( top_size.x > 0, "Mounting hole pad size must be non-zero" );
 
     // Different-shape padstack (square vs round) must still use FRONT_INNER_BACK.
-    BOOST_CHECK_MESSAGE(
-            conn_top_pin1->Padstack().Mode() == PADSTACK::MODE::FRONT_INNER_BACK,
-            "Connector pin-1 with square-on-top / round-on-bottom must use FRONT_INNER_BACK" );
+    BOOST_CHECK_MESSAGE( conn_top_pin1->Padstack().Mode() == PADSTACK::MODE::FRONT_INNER_BACK,
+                         "Connector pin-1 with square-on-top / round-on-bottom must use FRONT_INNER_BACK" );
 
     // Square (RECTANGLE) shape must appear on F_Cu for the top-placed connector.
-    BOOST_CHECK_MESSAGE(
-            conn_top_pin1->GetShape( F_Cu ) == PAD_SHAPE::RECTANGLE,
-            "Top connector pin-1 must have RECTANGLE shape on F_Cu" );
+    BOOST_CHECK_MESSAGE( conn_top_pin1->GetShape( F_Cu ) == PAD_SHAPE::RECTANGLE,
+                         "Top connector pin-1 must have RECTANGLE shape on F_Cu" );
 
-    BOOST_CHECK_MESSAGE(
-            conn_top_pin1->GetShape( B_Cu ) == PAD_SHAPE::CIRCLE,
-            "Top connector pin-1 must have CIRCLE shape on B_Cu" );
+    BOOST_CHECK_MESSAGE( conn_top_pin1->GetShape( B_Cu ) == PAD_SHAPE::CIRCLE,
+                         "Top connector pin-1 must have CIRCLE shape on B_Cu" );
 
     // After Flip, the bottom-placed connector pin-1 must have the shapes swapped.
-    BOOST_CHECK_MESSAGE(
-            conn_bot_pin1->GetShape( F_Cu ) == PAD_SHAPE::CIRCLE,
-            "Bottom connector pin-1 must have CIRCLE shape on F_Cu after flip" );
+    BOOST_CHECK_MESSAGE( conn_bot_pin1->GetShape( F_Cu ) == PAD_SHAPE::CIRCLE,
+                         "Bottom connector pin-1 must have CIRCLE shape on F_Cu after flip" );
 
-    BOOST_CHECK_MESSAGE(
-            conn_bot_pin1->GetShape( B_Cu ) == PAD_SHAPE::RECTANGLE,
-            "Bottom connector pin-1 must have RECTANGLE shape on B_Cu after flip" );
+    BOOST_CHECK_MESSAGE( conn_bot_pin1->GetShape( B_Cu ) == PAD_SHAPE::RECTANGLE,
+                         "Bottom connector pin-1 must have RECTANGLE shape on B_Cu after flip" );
 }
 
 
@@ -1659,10 +1642,9 @@ BOOST_AUTO_TEST_CASE( InCircuitTestPointImport )
 {
     PCB_IO_PADS plugin;
 
-    wxString filename =
-            KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/synthetic_testpoint.asc";
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/synthetic_testpoint.asc";
 
-    std::unique_ptr<BOARD> board( plugin.LoadBoard( filename, nullptr, nullptr, nullptr ) );
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
 
     BOOST_REQUIRE( board != nullptr );
 
@@ -1687,10 +1669,8 @@ BOOST_AUTO_TEST_CASE( InCircuitTestPointImport )
     if( tpBottom->Pads().size() == 1 )
     {
         PAD* pad = tpBottom->Pads().front();
-        BOOST_CHECK_MESSAGE( pad->IsOnLayer( B_Cu ),
-                             "TP_BOTTOM_SMD pad should be on B.Cu" );
-        BOOST_CHECK_MESSAGE( !pad->IsOnLayer( F_Cu ),
-                             "TP_BOTTOM_SMD pad should not be on F.Cu" );
+        BOOST_CHECK_MESSAGE( pad->IsOnLayer( B_Cu ), "TP_BOTTOM_SMD pad should be on B.Cu" );
+        BOOST_CHECK_MESSAGE( !pad->IsOnLayer( F_Cu ), "TP_BOTTOM_SMD pad should not be on F.Cu" );
 
         // Pad size: 1200000 BASIC * 2/3 = 800000 nm (0.8mm).  Allow 5% tolerance.
         int padSize = pad->GetSize( PADSTACK::ALL_LAYERS ).x;
@@ -1705,10 +1685,8 @@ BOOST_AUTO_TEST_CASE( InCircuitTestPointImport )
     if( tpTop->Pads().size() == 1 )
     {
         PAD* pad = tpTop->Pads().front();
-        BOOST_CHECK_MESSAGE( pad->IsOnLayer( F_Cu ),
-                             "TP_TOP_SMD pad should be on F.Cu" );
-        BOOST_CHECK_MESSAGE( !pad->IsOnLayer( B_Cu ),
-                             "TP_TOP_SMD pad should not be on B.Cu" );
+        BOOST_CHECK_MESSAGE( pad->IsOnLayer( F_Cu ), "TP_TOP_SMD pad should be on F.Cu" );
+        BOOST_CHECK_MESSAGE( !pad->IsOnLayer( B_Cu ), "TP_TOP_SMD pad should not be on B.Cu" );
 
         int padSize = pad->GetSize( PADSTACK::ALL_LAYERS ).x;
         BOOST_CHECK_MESSAGE( padSize > 700000 && padSize < 900000,
@@ -1736,11 +1714,480 @@ BOOST_AUTO_TEST_CASE( InCircuitTestPointImport )
 
         VECTOR2I pos = via->GetPosition();
 
-        BOOST_CHECK_MESSAGE( pos != tpBottomPos,
-                             "TP_BOTTOM_SMD position should not have a bare PCB_VIA" );
-        BOOST_CHECK_MESSAGE( pos != tpTopPos,
-                             "TP_TOP_SMD position should not have a bare PCB_VIA" );
+        BOOST_CHECK_MESSAGE( pos != tpBottomPos, "TP_BOTTOM_SMD position should not have a bare PCB_VIA" );
+        BOOST_CHECK_MESSAGE( pos != tpTopPos, "TP_TOP_SMD position should not have a bare PCB_VIA" );
     }
+}
+
+
+/**
+ * Issue #23856: PADS PCB import got text and pad details wrong.
+ *
+ *   1. Free text containing non-ASCII bytes (e.g. the copyright sign) was
+ *      dropped entirely because the raw ISO-8859-1 content was treated as UTF-8.
+ *   2. Finger pad orientation (PADS FINORI) was reset to zero by a later round
+ *      pad-stack layer entry, so oval/rectangular fingers were not rotated.
+ *   3. Free text on the back of the board ignored the PADS mirror flag, so it
+ *      read left-to-right instead of mirrored.
+ */
+BOOST_AUTO_TEST_CASE( Issue23856_TextAndPadOrientation )
+{
+    PCB_IO_PADS plugin;
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue23856.asc";
+
+    std::unique_ptr<BOARD> board;
+    board = plugin.LoadBoard( filename, nullptr, nullptr );
+    BOOST_REQUIRE( board != nullptr );
+
+    // Issue 1 + 3: free text with the copyright character must survive import,
+    // and back-side text must be mirrored.
+    int copyrightCount = 0;
+    bool frontCopyrightNotMirrored = false;
+    bool backCopyrightMirrored = false;
+
+    for( BOARD_ITEM* item : board->Drawings() )
+    {
+        PCB_TEXT* t = dynamic_cast<PCB_TEXT*>( item );
+
+        if( !t )
+            continue;
+
+        // No imported free text should be empty (empty == dropped on decode).
+        BOOST_CHECK_MESSAGE( !t->GetText().IsEmpty(), "imported free text should not be empty" );
+
+        if( t->GetText().Contains( wxT( "TEXMATE" ) ) )
+        {
+            copyrightCount++;
+
+            // Copyright sign previously broke the UTF-8 decode.
+            BOOST_CHECK_MESSAGE( t->GetText().Contains( wxString::FromUTF8( "©" ) ),
+                                 "copyright text should retain the (c) character" );
+
+            if( t->GetLayer() == F_SilkS )
+            {
+                BOOST_CHECK_MESSAGE( !t->IsMirrored(), "front silkscreen text should not be mirrored" );
+                frontCopyrightNotMirrored = true;
+            }
+            else if( IsBackLayer( t->GetLayer() ) )
+            {
+                BOOST_CHECK_MESSAGE( t->IsMirrored(), "back-side text should be mirrored" );
+                backCopyrightMirrored = true;
+            }
+        }
+    }
+
+    BOOST_CHECK_MESSAGE( copyrightCount >= 2,
+                         "expected the copyright text on both front and back, got " << copyrightCount );
+    BOOST_CHECK( frontCopyrightNotMirrored );
+    BOOST_CHECK( backCopyrightMirrored );
+
+    // Issue 2: CN1 finger pads use FINORI 90, which must not be reset to zero by
+    // the back-side round entry of the through-hole stack.
+    bool foundCN1 = false;
+
+    for( FOOTPRINT* fp : board->Footprints() )
+    {
+        if( fp->GetReference() != wxT( "CN1" ) )
+            continue;
+
+        foundCN1 = true;
+
+        BOOST_CHECK_MESSAGE( fp->Pads().size() >= 10,
+                             "CN1 should have at least 10 pads, got " << fp->Pads().size() );
+
+        for( PAD* pad : fp->Pads() )
+        {
+            // Oval/rectangle finger pads must carry the 90 degree finger rotation.
+            if( pad->GetShape( F_Cu ) == PAD_SHAPE::OVAL
+                || pad->GetShape( F_Cu ) == PAD_SHAPE::RECTANGLE )
+            {
+                BOOST_CHECK_MESSAGE( pad->GetOrientation() == EDA_ANGLE( 90, DEGREES_T ),
+                                     "CN1 finger pad " << pad->GetNumber().ToStdString()
+                                     << " should be oriented 90 degrees, got " << pad->GetOrientation().AsDegrees() );
+            }
+        }
+    }
+
+    BOOST_CHECK_MESSAGE( foundCN1, "CN1 footprint should be imported" );
+}
+
+
+/**
+ * Verify that RT/ST thermal relief pad-stack entries map the PADS thermal-relief
+ * geometry onto KiCad pad overrides (issue #23392): a THERMAL zone connection, a
+ * spoke-width override, and, when the relief outer diameter exceeds the pad size, a
+ * thermal-gap override derived as (outer - pad_size) / 2. Reliefs whose outer diameter
+ * equals the pad size carry no gap and must leave the gap override unset.
+ */
+BOOST_AUTO_TEST_CASE( Issue23392_ThermalReliefGap )
+{
+    PCB_IO_PADS plugin;
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue23393/demo.asc";
+
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
+    BOOST_REQUIRE( board != nullptr );
+
+    auto findFP =
+            [&]( const wxString& aRef ) -> FOOTPRINT*
+            {
+                for( FOOTPRINT* fp : board->Footprints() )
+                {
+                    if( fp->GetReference() == aRef )
+                        return fp;
+                }
+
+                return nullptr;
+            };
+
+    const int tolerance = 5000;  // 5 um
+
+    // L1 carries an RT relief whose outer diameter (4110000) exceeds the pad size
+    // (3750000), so every pad gets a THERMAL connection, a spoke-width override, and a
+    // gap override of (4110000 - 3750000) / 2 scaled to internal units.
+    {
+        FOOTPRINT* l1 = findFP( "L1" );
+        BOOST_REQUIRE_MESSAGE( l1, "L1 footprint should be imported" );
+        BOOST_REQUIRE( !l1->Pads().empty() );
+
+        for( PAD* pad : l1->Pads() )
+        {
+            BOOST_CHECK_MESSAGE( pad->GetLocalZoneConnection( PADSTACK::ALL_LAYERS ) == ZONE_CONNECTION::THERMAL,
+                                 "L1 pad " << pad->GetNumber().ToStdString()
+                                 << " should have THERMAL zone connection" );
+
+            std::optional<int> spoke = pad->GetLocalThermalSpokeWidthOverride( PADSTACK::ALL_LAYERS );
+            BOOST_REQUIRE_MESSAGE( spoke.has_value(),
+                                   "L1 pad " << pad->GetNumber().ToStdString()
+                                   << " should have a spoke-width override" );
+            BOOST_CHECK_MESSAGE( std::abs( spoke.value() - 1000000 ) < tolerance,
+                                 "L1 pad " << pad->GetNumber().ToStdString() << " spoke width "
+                                 << spoke.value() << " should be ~1000000 nm" );
+
+            std::optional<int> gap = pad->GetLocalThermalGapOverride( PADSTACK::ALL_LAYERS );
+            BOOST_REQUIRE_MESSAGE( gap.has_value(),
+                                   "L1 pad " << pad->GetNumber().ToStdString()
+                                   << " should have a thermal gap override" );
+            BOOST_CHECK_MESSAGE( std::abs( gap.value() - 120000 ) < tolerance,
+                                 "L1 pad " << pad->GetNumber().ToStdString() << " thermal gap "
+                                 << gap.value() << " should be ~120000 nm" );
+        }
+    }
+
+    // E1 carries an RT relief whose outer diameter equals the pad size, so it must have a
+    // THERMAL connection but NO gap override.
+    {
+        FOOTPRINT* e1 = findFP( "E1" );
+        BOOST_REQUIRE_MESSAGE( e1, "E1 footprint should be imported" );
+        BOOST_REQUIRE( !e1->Pads().empty() );
+
+        PAD* pad = e1->Pads().front();
+        BOOST_CHECK_MESSAGE( pad->GetLocalZoneConnection( PADSTACK::ALL_LAYERS ) == ZONE_CONNECTION::THERMAL,
+                             "E1 pad should have THERMAL zone connection" );
+        BOOST_CHECK_MESSAGE( !pad->GetLocalThermalGapOverride( PADSTACK::ALL_LAYERS ).has_value(),
+                             "E1 pad should NOT have a thermal gap override (outer == pad size)" );
+    }
+}
+
+
+/**
+ * Issue 23241: PADS V5.0 part import drops every other part.
+ *
+ * V5.0 text/label entries use 2 lines (value + name) while V9+ uses 3 lines
+ * (value + font + name). Reading 3 lines per label in V5.0 format consumes
+ * the next part's header line, causing alternating parts to be dropped.
+ */
+BOOST_AUTO_TEST_CASE( Issue23241_V5Parts )
+{
+    PCB_IO_PADS plugin;
+
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue23241/partsandattr.asc";
+
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
+
+    BOOST_REQUIRE( board != nullptr );
+
+    // The file contains parts on both layers. Verify the specific parts mentioned
+    // in the bug report are present.
+    std::set<wxString> refDes;
+
+    for( FOOTPRINT* fp : board->Footprints() )
+        refDes.insert( fp->GetReference() );
+
+    BOOST_CHECK_MESSAGE( refDes.count( wxT( "J1" ) ), "J1 should be present" );
+    BOOST_CHECK_MESSAGE( refDes.count( wxT( "J2" ) ), "J2 should be present" );
+    BOOST_CHECK_MESSAGE( refDes.count( wxT( "J3" ) ), "J3 should be present" );
+    BOOST_CHECK_MESSAGE( refDes.count( wxT( "J4" ) ), "J4 should be present" );
+    BOOST_CHECK_MESSAGE( refDes.count( wxT( "J5" ) ), "J5 should be present" );
+    BOOST_CHECK_MESSAGE( refDes.count( wxT( "U1" ) ), "U1 should be present" );
+    BOOST_CHECK_MESSAGE( refDes.count( wxT( "U2" ) ), "U2 should be present" );
+    BOOST_CHECK_MESSAGE( refDes.count( wxT( "U3" ) ), "U3 should be present" );
+    BOOST_CHECK_MESSAGE( refDes.count( wxT( "U4" ) ), "U4 should be present" );
+}
+
+
+/**
+ * Issue 23241: verify the V5.0 parser reads decal terminals correctly.
+ *
+ * V5.0 terminal lines have no pin number (4 tokens), while V9+ has
+ * a pin number (5 tokens). Both formats must produce valid terminals.
+ */
+BOOST_AUTO_TEST_CASE( Issue23241_V5DecalTerminals )
+{
+    PADS_IO::PARSER parser;
+
+    wxString filename =
+            KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue23241/partsandattr.asc";
+
+    parser.Parse( filename );
+
+    const auto& decals = parser.GetPartDecals();
+
+    auto it = decals.find( "104130-6" );
+    BOOST_REQUIRE_MESSAGE( it != decals.end(), "104130-6 decal should exist" );
+    BOOST_REQUIRE_EQUAL( it->second.terminals.size(), 34u );
+
+    auto sop_it = decals.find( "SOP16" );
+    BOOST_REQUIRE_MESSAGE( sop_it != decals.end(), "SOP16 decal should exist" );
+    BOOST_REQUIRE_EQUAL( sop_it->second.terminals.size(), 16u );
+
+    // V5.0 terminals carry no pin number, so the parser synthesizes sequential
+    // names 1..N. Empty or duplicate names would break pad-to-net mapping, which
+    // a bare count check cannot catch.
+    BOOST_CHECK_EQUAL( it->second.terminals.front().name, "1" );
+    BOOST_CHECK_EQUAL( it->second.terminals.back().name, "34" );
+    BOOST_CHECK_EQUAL( sop_it->second.terminals.front().name, "1" );
+    BOOST_CHECK_EQUAL( sop_it->second.terminals.back().name, "16" );
+}
+
+
+/**
+ * Verify RF (rectangular finger) pads carrying a PADS corner radius import as
+ * roundrect rather than plain rectangle (issue 23297).
+ *
+ * R1 (RESC1005X40N) uses "RF 0.000 900000 0 105000": 900000-unit finger, so the
+ * roundrect ratio is 105000 / 900000 = 0.1167.  D1 (SOT95P280X100-6N) uses
+ * "RF 0.000 1650000 0 225000" over an 825000 height, so the ratio is the radius
+ * over the shorter side, 225000 / 825000 = 0.2727.  Scaling is linear so the
+ * ratios are unit-independent.
+ */
+BOOST_AUTO_TEST_CASE( Issue23297_RfPadCornerRadius )
+{
+    PCB_IO_PADS plugin;
+
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue23297.asc";
+
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
+
+    BOOST_REQUIRE( board != nullptr );
+
+    const double tolerance = 0.005;
+
+    struct EXPECTED
+    {
+        int    padCount;
+        double ratio;
+    };
+
+    const std::map<wxString, EXPECTED> expected = {
+        { wxT( "R1" ), { 2, 105000.0 / 900000.0 } },
+        { wxT( "D1" ), { 6, 225000.0 / 825000.0 } },
+    };
+
+    int checkedRefs = 0;
+
+    for( FOOTPRINT* fp : board->Footprints() )
+    {
+        auto it = expected.find( fp->GetReference() );
+
+        if( it == expected.end() )
+            continue;
+
+        checkedRefs++;
+
+        int roundRectCount = 0;
+
+        for( PAD* pad : fp->Pads() )
+        {
+            BOOST_CHECK_MESSAGE( pad->GetShape( F_Cu ) == PAD_SHAPE::ROUNDRECT,
+                    fp->GetReference() << " pad " << pad->GetNumber()
+                        << " should import as roundrect" );
+
+            if( pad->GetShape( F_Cu ) != PAD_SHAPE::ROUNDRECT )
+                continue;
+
+            BOOST_CHECK_MESSAGE(
+                    std::abs( pad->GetRoundRectRadiusRatio( F_Cu ) - it->second.ratio ) < tolerance,
+                    fp->GetReference() << " pad " << pad->GetNumber() << " ratio "
+                        << pad->GetRoundRectRadiusRatio( F_Cu ) << " should be ~" << it->second.ratio );
+
+            roundRectCount++;
+        }
+
+        BOOST_CHECK_MESSAGE( roundRectCount == it->second.padCount,
+                fp->GetReference() << " should have " << it->second.padCount
+                    << " roundrect pads, got " << roundRectCount );
+    }
+
+    BOOST_CHECK_MESSAGE( checkedRefs == (int) expected.size(),
+            "expected R1 and D1 footprints to be imported, found " << checkedRefs );
+}
+
+
+/**
+ * Issue 25274: a part type whose name contains dots (QUARZ_32.768KHZ_12.5PF_1.2X1) must still
+ * be registered so its decal can be resolved.
+ *
+ * The section holds 34 records, and a header read as pin data takes the gate and pin lines
+ * behind it with it.
+ */
+BOOST_AUTO_TEST_CASE( Issue25274_DottedPartTypeName )
+{
+    PADS_IO::PARSER parser;
+
+    parser.Parse( KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue25274.asc" );
+
+    const auto& partTypes = parser.GetPartTypes();
+
+    BOOST_CHECK_EQUAL( partTypes.size(), 34u );
+
+    auto it = partTypes.find( "QUARZ_32.768KHZ_12.5PF_1.2X1" );
+
+    BOOST_REQUIRE_MESSAGE( it != partTypes.end(), "dotted part type name should be registered" );
+    BOOST_CHECK_EQUAL( it->second.decal_name, "QUARZ_1.2X1" );
+
+    // The part type ahead of it in the file owns exactly its own gate, not the swallowed one
+    auto prev = partTypes.find( "LT3481" );
+
+    BOOST_REQUIRE( prev != partTypes.end() );
+    BOOST_CHECK_EQUAL( prev->second.gates.size(), 1u );
+}
+
+
+/**
+ * Issue 25274: X1 reaches its decal indirectly, through a part type whose name carries dots.
+ *
+ * The QUARZ_1.2X1 decal holds 2 closed outlines and 4 terminals at +/-615000, +/-502500 basic
+ * units, which is +/-0.41, +/-0.335 mm at the 1500000 basic units per mm of a metric file.
+ */
+BOOST_AUTO_TEST_CASE( Issue25274_IndirectDecalGeometry )
+{
+    PCB_IO_PADS plugin;
+
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue25274.asc";
+
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
+
+    BOOST_REQUIRE( board != nullptr );
+
+    FOOTPRINT* quartz = nullptr;
+
+    for( FOOTPRINT* fp : board->Footprints() )
+    {
+        if( fp->GetReference() == wxT( "X1" ) )
+            quartz = fp;
+    }
+
+    BOOST_REQUIRE_MESSAGE( quartz != nullptr, "X1 should be imported" );
+
+    BOOST_CHECK_EQUAL( std::string( quartz->GetFPID().GetLibItemName() ), std::string( "QUARZ_1.2X1" ) );
+    BOOST_REQUIRE_EQUAL( quartz->Pads().size(), 4u );
+    BOOST_CHECK_GE( quartz->GraphicalItems().size(), 2u );
+
+    std::set<VECTOR2I> padOffsets;
+
+    for( PAD* pad : quartz->Pads() )
+        padOffsets.insert( pad->GetPosition() - quartz->GetPosition() );
+
+    BOOST_CHECK_MESSAGE( padOffsets.size() == 4, "pads should sit on 4 distinct positions" );
+
+    const int tolerance = pcbIUScale.mmToIU( 0.01 );
+
+    for( const VECTOR2I& offset : padOffsets )
+    {
+        BOOST_CHECK_SMALL( std::abs( std::abs( offset.x ) - pcbIUScale.mmToIU( 0.41 ) ), tolerance );
+        BOOST_CHECK_SMALL( std::abs( std::abs( offset.y ) - pcbIUScale.mmToIU( 0.335 ) ), tolerance );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( Issue25616_BoardDesignRules )
+{
+    PCB_IO_PADS plugin;
+
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue25616/260806.asc";
+
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
+
+    BOOST_REQUIRE( board != nullptr );
+
+    SETTINGS_MANAGER settingsManager;
+    settingsManager.LoadProject( "" );
+    board->SetProject( &settingsManager.Prj() );
+
+    BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
+    std::shared_ptr<NETCLASS> defaultNc = bds.m_NetSettings->GetDefaultNetclass();
+
+    BOOST_REQUIRE( defaultNc != nullptr );
+
+    // Rule set 1 of the file is 228600 and 225000 BASIC units, i.e. 6 mil and 0.15 mm
+    BOOST_CHECK_EQUAL( defaultNc->GetClearance(), 152400 );
+    BOOST_CHECK_EQUAL( defaultNc->GetTrackWidth(), 150000 );
+    BOOST_CHECK_EQUAL( bds.m_TrackMinWidth, 150000 );
+    BOOST_CHECK_EQUAL( bds.m_HoleToHoleMin, 152400 );
+    BOOST_CHECK_EQUAL( bds.m_CopperEdgeClearance, 152400 );
+
+    // The file declares no minimum via rules so KiCad's own values must stand
+    BOARD defaults;
+    BOOST_CHECK_EQUAL( bds.m_ViasMinSize, defaults.GetDesignSettings().m_ViasMinSize );
+    BOOST_CHECK_EQUAL( bds.m_MinThroughDrill, defaults.GetDesignSettings().m_MinThroughDrill );
+}
+
+
+// Pulsonix abbreviates the route signal header to *SIG* and restates shared trunks per pin pair
+BOOST_AUTO_TEST_CASE( Issue25511_PulsonixSigHeaderRoutes )
+{
+    PCB_IO_PADS plugin;
+
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue25511_pulsonix.asc";
+
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
+
+    BOOST_REQUIRE( board != nullptr );
+
+    int tracks = 0;
+    int vias = 0;
+
+    for( PCB_TRACK* track : board->Tracks() )
+    {
+        if( track->Type() == PCB_VIA_T )
+            vias++;
+        else
+            tracks++;
+    }
+
+    BOOST_CHECK_EQUAL( tracks, 726 );
+    BOOST_CHECK_EQUAL( vias, 121 );
+}
+
+
+// A test point via with copper on both outer layers stays a via
+BOOST_AUTO_TEST_CASE( Issue26036_TestPointViaKept )
+{
+    PCB_IO_PADS plugin;
+
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue26036.asc";
+
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
+
+    BOOST_REQUIRE( board != nullptr );
+
+    int vias = std::ranges::count_if( board->Tracks(),
+                                      []( PCB_TRACK* aTrack )
+                                      {
+                                          return aTrack->Type() == PCB_VIA_T;
+                                      } );
+
+    BOOST_CHECK_EQUAL( vias, 3 );
 }
 
 

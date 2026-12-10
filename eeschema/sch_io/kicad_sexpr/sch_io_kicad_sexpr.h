@@ -16,14 +16,16 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef SCH_IO_KICAD_SEXPR_H_
 #define SCH_IO_KICAD_SEXPR_H_
 
+#include <atomic>
 #include <memory>
+#include <optional>
 #include <sch_io/sch_io.h>
 #include <sch_io/sch_io_mgr.h>
 #include <sch_file_versions.h>
@@ -122,7 +124,7 @@ public:
                              const std::map<std::string, UTF8>*         aProperties = nullptr ) override;
     LIB_SYMBOL* LoadSymbol( const wxString& aLibraryPath, const wxString& aAliasName,
                             const std::map<std::string, UTF8>* aProperties = nullptr ) override;
-    void SaveSymbol( const wxString& aLibraryPath, const LIB_SYMBOL* aSymbol,
+    void SaveSymbol( const wxString& aLibraryPath, std::unique_ptr<LIB_SYMBOL> aSymbol,
                      const std::map<std::string, UTF8>* aProperties = nullptr ) override;
     void DeleteSymbol( const wxString& aLibraryPath, const wxString& aSymbolName,
                        const std::map<std::string, UTF8>* aProperties = nullptr ) override;
@@ -136,6 +138,13 @@ public:
     bool CanReadLibrary( const wxString& aLibraryPath ) const override;
 
     bool IsLibraryWritable( const wxString& aLibraryPath ) override;
+
+    void LeakCacheAtExit() override { m_leakCacheAtExit = true; }
+
+    /// Stops a symbol folder load between files, and drops what it had read so the next load reads it all
+    void CancelLoad() override { m_loadCancelled.store( true ); }
+
+    void ResumeLoad() noexcept override { m_loadCancelled.store( false ); }
 
     void GetAvailableSymbolFields( std::vector<wxString>& aNames ) override;
     void GetDefaultSymbolFields( std::vector<wxString>& aNames ) override;
@@ -152,7 +161,8 @@ private:
     void loadFile( const wxString& aFileName, SCH_SHEET* aSheet );
 
     void saveSymbol( SCH_SYMBOL* aSymbol, const SCHEMATIC& aSchematic,
-                     const SCH_SHEET_LIST& aSheetList, bool aForClipboard,
+                     const SCH_SHEET_LIST& aSheetList,
+                     const std::optional<SCH_SHEET_PATH>& aOrdinalPath, bool aForClipboard,
                      const SCH_SHEET_PATH* aRelativePath = nullptr );
     void saveField( SCH_FIELD* aField );
     void saveBitmap( const SCH_BITMAP& aBitmap );
@@ -162,7 +172,8 @@ private:
     void saveBusEntry( SCH_BUS_ENTRY_BASE* aBusEntry );
     void saveLine( SCH_LINE* aLine );
     void saveShape( SCH_SHAPE* aShape );
-    void saveRuleArea( SCH_RULE_AREA* aRuleArea );
+    void saveRuleArea( SCH_RULE_AREA* aRuleArea, const SCHEMATIC& aSchematic, const SCH_SHEET_LIST& aSheetList,
+                       bool aForClipboard, const SCH_SHEET_PATH* aRelativePath = nullptr );
     void saveText( SCH_TEXT* aText );
     void saveTextBox( SCH_TEXTBOX* aText );
     void saveTable( SCH_TABLE* aTable );
@@ -175,6 +186,7 @@ private:
 protected:
     int                     m_version;          ///< Version of file being loaded.
     bool                    m_appending;        ///< Schematic load append status.
+    bool                    m_sheetLoad;        ///< Loading a sheet into an open schematic.
     wxString                m_error;            ///< For throwing exceptions or errors on partial
                                                 ///<  loads.
 
@@ -185,9 +197,11 @@ protected:
                                                 ///< calls, enabling screen reuse across top-level
                                                 ///< sheets that share sub-sheet files.
     SCH_SHEET_PATH          m_currentSheetPath;
-    SCHEMATIC*              m_schematic;
+    SCHEMATIC*              m_schematic = nullptr;  ///< init() reads this before assigning it.
     OUTPUTFORMATTER*        m_out;              ///< The formatter for saving SCH_SCREEN objects.
     SCH_IO_KICAD_SEXPR_LIB_CACHE* m_cache;
+    bool                    m_leakCacheAtExit = false;
+    std::atomic<bool>       m_loadCancelled = false;
 
     /// initialize PLUGIN like a constructor would.
     void init( SCHEMATIC* aSchematic, const std::map<std::string, UTF8>* aProperties = nullptr );

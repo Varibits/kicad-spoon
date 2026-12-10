@@ -15,17 +15,13 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
 #include <unordered_map>
 
 #include <wx/gauge.h>
-#include <wx/frame.h>
 #include <wx/panel.h>
 #include <wx/settings.h>
 #include <wx/scrolwin.h>
@@ -35,6 +31,7 @@
 
 #include <background_jobs_monitor.h>
 #include <widgets/kistatusbar.h>
+#include <widgets/kistatusbar_popup.h>
 
 
 class BACKGROUND_JOB_PANEL : public wxPanel
@@ -59,7 +56,7 @@ public:
                                    wxEmptyString ) );
         mainSizer->Add( m_stName, 0, wxALL | wxEXPAND, 1 );
 
-        m_stStatus = new wxStaticText( this, wxID_ANY, aJob->m_status, wxDefaultPosition,
+        m_stStatus = new wxStaticText( this, wxID_ANY, aJob->GetStatus(), wxDefaultPosition,
                                        wxDefaultSize, 0 );
         m_stStatus->Wrap( -1 );
         mainSizer->Add( m_stStatus, 0, wxALL | wxEXPAND, 1 );
@@ -78,7 +75,7 @@ public:
 
     void UpdateFromJob()
     {
-        m_stStatus->SetLabelText( m_job->m_status );
+        m_stStatus->SetLabelText( m_job->GetStatus() );
         m_progress->SetValue( m_job->m_currentProgress );
         m_progress->SetRange( m_job->m_maxProgress );
     }
@@ -91,16 +88,13 @@ private:
 };
 
 
-class BACKGROUND_JOB_LIST : public wxFrame
+class BACKGROUND_JOB_LIST : public KISTATUSBAR_POPUP
 {
 public:
-    BACKGROUND_JOB_LIST( wxWindow* parent, const wxPoint& pos ) :
-            wxFrame( parent, wxID_ANY, _( "Background Jobs" ), pos, wxSize( 300, 150 ),
-                     wxFRAME_NO_TASKBAR | wxBORDER_SIMPLE )
+    BACKGROUND_JOB_LIST( wxWindow* parent ) :
+            KISTATUSBAR_POPUP( parent )
     {
-        SetSizeHints( wxDefaultSize, wxDefaultSize );
-
-	    wxBoxSizer* bSizer1;
+        wxBoxSizer* bSizer1;
         bSizer1 = new wxBoxSizer( wxVERTICAL );
 
         m_scrolledWindow = new wxScrolledWindow( this, wxID_ANY, wxDefaultPosition,
@@ -113,18 +107,8 @@ public:
         m_contentSizer->Fit( m_scrolledWindow );
         bSizer1->Add( m_scrolledWindow, 1, wxEXPAND | wxALL, 0 );
 
-        Bind( wxEVT_KILL_FOCUS, &BACKGROUND_JOB_LIST::onFocusLoss, this );
-
-	    SetSizer( bSizer1 );
+        SetSizer( bSizer1 );
         Layout();
-
-        SetFocus();
-    }
-
-    void onFocusLoss( wxFocusEvent& aEvent )
-    {
-        Close( true );
-        aEvent.Skip();
     }
 
 
@@ -190,33 +174,53 @@ bool BACKGROUND_JOB_REPORTER::updateUI()
 
 void BACKGROUND_JOB_REPORTER::Report( const wxString& aMessage )
 {
-    m_job->m_status = aMessage;
-    m_monitor->jobUpdated( m_job );
+    std::shared_ptr<BACKGROUND_JOB> job = m_job.lock();
+
+    if( !job )
+        return;
+
+    job->SetStatus( aMessage );
+    m_monitor->jobUpdated( job );
 }
 
 
 void BACKGROUND_JOB_REPORTER::SetNumPhases( int aNumPhases )
 {
     PROGRESS_REPORTER_BASE::SetNumPhases( aNumPhases );
-    m_job->m_maxProgress.store( m_numPhases.load() );
-    m_monitor->jobUpdated( m_job );
+    std::shared_ptr<BACKGROUND_JOB> job = m_job.lock();
+
+    if( !job )
+        return;
+
+    job->m_maxProgress.store( m_numPhases.load() );
+    m_monitor->jobUpdated( job );
 }
 
 
 void BACKGROUND_JOB_REPORTER::AdvancePhase()
 {
     PROGRESS_REPORTER_BASE::AdvancePhase();
-    m_job->m_currentProgress.store( m_phase.load() );
-    m_monitor->jobUpdated( m_job );
+    std::shared_ptr<BACKGROUND_JOB> job = m_job.lock();
+
+    if( !job )
+        return;
+
+    job->m_currentProgress.store( m_phase.load() );
+    m_monitor->jobUpdated( job );
 }
 
 
 void BACKGROUND_JOB_REPORTER::SetCurrentProgress( double aProgress )
 {
     PROGRESS_REPORTER_BASE::SetCurrentProgress( aProgress );
-    m_job->m_maxProgress.store( 1000 );
-    m_job->m_currentProgress.store( static_cast<int>( 1000 * aProgress ) );
-    m_monitor->jobUpdated( m_job );
+    std::shared_ptr<BACKGROUND_JOB> job = m_job.lock();
+
+    if( !job )
+        return;
+
+    job->m_maxProgress.store( 1000 );
+    job->m_currentProgress.store( static_cast<int>( 1000 * aProgress ) );
+    m_monitor->jobUpdated( job );
 }
 
 
@@ -236,17 +240,14 @@ std::shared_ptr<BACKGROUND_JOB> BACKGROUND_JOBS_MONITOR::Create( const wxString&
     std::lock_guard<std::shared_mutex> lock( m_mutex );
     m_jobs.push_back( job );
 
-    if( m_shownDialogs.size() > 0 )
+    // Keep the lock during CallAfter or a dialog can close and free the pointer
+    for( BACKGROUND_JOB_LIST* list : m_shownDialogs )
     {
-        // update dialogs
-        for( BACKGROUND_JOB_LIST* list : m_shownDialogs )
-        {
-            list->CallAfter(
-                    [=]()
-                    {
-                        list->Add( job );
-                    } );
-        }
+        list->CallAfter(
+                [=]()
+                {
+                    list->Add( job );
+                } );
     }
 
     return job;
@@ -255,9 +256,12 @@ std::shared_ptr<BACKGROUND_JOB> BACKGROUND_JOBS_MONITOR::Create( const wxString&
 
 void BACKGROUND_JOBS_MONITOR::Remove( std::shared_ptr<BACKGROUND_JOB> aJob )
 {
-    if( m_shownDialogs.size() > 0 )
+    std::shared_ptr<BACKGROUND_JOB> frontJob;
+
     {
-        // update dialogs
+        std::lock_guard<std::shared_mutex> lock( m_mutex );
+
+        m_jobs.erase( std::remove( m_jobs.begin(), m_jobs.end(), aJob ), m_jobs.end() );
 
         for( BACKGROUND_JOB_LIST* list : m_shownDialogs )
         {
@@ -267,97 +271,80 @@ void BACKGROUND_JOBS_MONITOR::Remove( std::shared_ptr<BACKGROUND_JOB> aJob )
                         list->Remove( aJob );
                     } );
         }
-    }
 
-    std::lock_guard<std::shared_mutex> lock( m_mutex );
-    m_jobs.erase( std::remove_if( m_jobs.begin(), m_jobs.end(),
-                                  [&]( std::shared_ptr<BACKGROUND_JOB> job )
-                                  {
-                                      return job == aJob;
-                                  } ) );
-
-    if( m_jobs.size() > 0 )
-    {
-        jobUpdated( m_jobs.front() );
-    }
-    else
-    {
-        for( KISTATUSBAR* statusBar : m_statusBars )
+        // Hidden by the coalesced refresh, since a separate hide could run after it showed a newer job
+        if( m_jobs.empty() )
         {
-            statusBar->CallAfter(
-                    [=]()
-                    {
-                        statusBar->HideBackgroundProgressBar();
-                        statusBar->SetBackgroundStatusText( wxT( "" ) );
-                    } );
+            for( KISTATUSBAR* statusBar : m_statusBars )
+                queueStatusBarUpdate( statusBar );
+        }
+        else
+        {
+            frontJob = m_jobs.front();
         }
     }
+
+    // jobUpdated takes the mutex so call it after we release ours
+    if( frontJob )
+        jobUpdated( frontJob );
 }
 
 
-void BACKGROUND_JOBS_MONITOR::onListWindowClosed( wxCloseEvent& aEvent )
+void BACKGROUND_JOBS_MONITOR::onListWindowDestroyed( wxWindowDestroyEvent& aEvent )
 {
-    BACKGROUND_JOB_LIST* evtWindow = dynamic_cast<BACKGROUND_JOB_LIST*>( aEvent.GetEventObject() );
-
-    m_shownDialogs.erase( std::remove_if( m_shownDialogs.begin(), m_shownDialogs.end(),
-                                          [&]( BACKGROUND_JOB_LIST* dialog )
-                                          {
-                                              return dialog == evtWindow;
-                                          } ) );
+    removeShownDialog( aEvent.GetEventObject() );
 
     aEvent.Skip();
 }
 
 
+void BACKGROUND_JOBS_MONITOR::removeShownDialog( wxObject* aWindow )
+{
+    std::lock_guard<std::shared_mutex> lock( m_mutex );
+
+    // dynamic_cast fails during base destruction so compare the upcast address
+    m_shownDialogs.erase( std::remove_if( m_shownDialogs.begin(), m_shownDialogs.end(),
+                                          [&]( BACKGROUND_JOB_LIST* dialog )
+                                          {
+                                              return static_cast<wxObject*>( dialog ) == aWindow;
+                                          } ),
+                          m_shownDialogs.end() );
+}
+
+
 void BACKGROUND_JOBS_MONITOR::ShowList( wxWindow* aParent, wxPoint aPos )
 {
-    BACKGROUND_JOB_LIST* list = new BACKGROUND_JOB_LIST( aParent, aPos );
+    if( KISTATUSBAR_POPUP::IsDismissingClick( typeid( BACKGROUND_JOB_LIST ) ) )
+        return;
 
-    std::shared_lock<std::shared_mutex> lock( m_mutex, std::try_to_lock );
+    BACKGROUND_JOB_LIST* list = new BACKGROUND_JOB_LIST( aParent );
 
-    for( const std::shared_ptr<BACKGROUND_JOB>& job : m_jobs )
-        list->Add( job );
+    {
+        std::lock_guard<std::shared_mutex> lock( m_mutex );
 
-    lock.unlock();
+        for( const std::shared_ptr<BACKGROUND_JOB>& job : m_jobs )
+            list->Add( job );
 
-    m_shownDialogs.push_back( list );
+        m_shownDialogs.push_back( list );
+    }
 
-    list->Bind( wxEVT_CLOSE_WINDOW, &BACKGROUND_JOBS_MONITOR::onListWindowClosed, this );
-
-    // correct the position
-    wxSize windowSize = list->GetSize();
-    list->SetPosition( aPos - windowSize );
-
-    list->Show();
+    list->Bind( wxEVT_DESTROY, &BACKGROUND_JOBS_MONITOR::onListWindowDestroyed, this );
+    list->PopupAt( aPos );
 }
 
 
 void BACKGROUND_JOBS_MONITOR::jobUpdated( std::shared_ptr<BACKGROUND_JOB> aJob )
 {
-    std::shared_lock<std::shared_mutex> lock( m_mutex, std::try_to_lock );
+    // Reporters call this from other threads so all UI work goes through CallAfter
+    // Keep the lock during those calls or a status bar can close and free the pointer
+    std::shared_lock<std::shared_mutex> lock( m_mutex );
 
-    // this method is called from the reporters from potentially other threads
-    // we have to guard ui calls with CallAfter
-    if( m_jobs.size() > 0 )
+    //for now, we go and update the status bar if its the first job in the vector
+    if( !m_jobs.empty() && m_jobs.front() == aJob )
     {
-        //for now, we go and update the status bar if its the first job in the vector
-        if( m_jobs.front() == aJob )
-        {
-            // update all status bar entries
-            for( KISTATUSBAR* statusBar : m_statusBars )
-            {
-                statusBar->CallAfter(
-                        [=]()
-                        {
-                            statusBar->ShowBackgroundProgressBar();
-                            statusBar->SetBackgroundProgressMax( aJob->m_maxProgress );
-                            statusBar->SetBackgroundProgress( aJob->m_currentProgress );
-                            statusBar->SetBackgroundStatusText( aJob->m_status );
-                        } );
-            }
-        }
+        for( KISTATUSBAR* statusBar : m_statusBars )
+            queueStatusBarUpdate( statusBar );
     }
-
 
     for( BACKGROUND_JOB_LIST* list : m_shownDialogs )
     {
@@ -370,22 +357,61 @@ void BACKGROUND_JOBS_MONITOR::jobUpdated( std::shared_ptr<BACKGROUND_JOB> aJob )
 }
 
 
-void BACKGROUND_JOBS_MONITOR::RegisterStatusBar( KISTATUSBAR* aStatusBar )
+void BACKGROUND_JOBS_MONITOR::queueStatusBarUpdate( KISTATUSBAR* aStatusBar )
 {
-    std::shared_ptr<BACKGROUND_JOB> frontJob;
-
     {
-        std::lock_guard<std::shared_mutex> lock( m_mutex );
-        m_statusBars.push_back( aStatusBar );
+        std::lock_guard<std::mutex> lock( m_pendingMutex );
 
-        // Capture front job while holding lock
-        if( !m_jobs.empty() )
-            frontJob = m_jobs.front();
+        // The queued refresh reads the job when it runs, so it already covers this update
+        if( !m_pendingStatusBars.insert( aStatusBar ).second )
+            return;
     }
 
+    aStatusBar->CallAfter(
+            [this, aStatusBar]()
+            {
+                // Cleared before reading, so an update arriving now queues a fresh refresh
+                {
+                    std::lock_guard<std::mutex> lock( m_pendingMutex );
+                    m_pendingStatusBars.erase( aStatusBar );
+                }
+
+                std::shared_ptr<BACKGROUND_JOB> job;
+
+                {
+                    std::shared_lock<std::shared_mutex> lock( m_mutex );
+
+                    if( !m_jobs.empty() )
+                        job = m_jobs.front();
+                }
+
+                if( !job )
+                {
+                    aStatusBar->HideBackgroundProgressBar();
+                    aStatusBar->SetBackgroundStatusText( wxEmptyString );
+                    return;
+                }
+
+                aStatusBar->ShowBackgroundProgressBar();
+                aStatusBar->SetBackgroundProgressMax( job->m_maxProgress );
+                aStatusBar->SetBackgroundProgress( job->m_currentProgress );
+                aStatusBar->SetBackgroundStatusText( job->GetStatus() );
+            } );
+}
+
+
+void BACKGROUND_JOBS_MONITOR::RegisterStatusBar( KISTATUSBAR* aStatusBar )
+{
+    // Frames without a status bar (e.g. the symbol chooser) pass nullptr
+    if( !aStatusBar )
+        return;
+
+    std::lock_guard<std::shared_mutex> lock( m_mutex );
+    m_statusBars.push_back( aStatusBar );
+
     // Make sure the newly-registered bar gets the active job, if any
-    if( frontJob )
-        jobUpdated( frontJob );
+    if( !m_jobs.empty() )
+        queueStatusBarUpdate( aStatusBar );
 }
 
 
@@ -398,4 +424,8 @@ void BACKGROUND_JOBS_MONITOR::UnregisterStatusBar( KISTATUSBAR* aStatusBar )
                                             return statusBar == aStatusBar;
                                         } ),
                         m_statusBars.end() );
+
+    // A later status bar can reuse the address, and its first refresh must not look queued
+    std::lock_guard<std::mutex> pendingLock( m_pendingMutex );
+    m_pendingStatusBars.erase( aStatusBar );
 }

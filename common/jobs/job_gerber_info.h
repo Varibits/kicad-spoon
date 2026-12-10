@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef JOB_GERBER_INFO_H
@@ -33,9 +33,6 @@ class KICOMMON_API JOB_GERBER_INFO : public JOB
 {
 public:
     JOB_GERBER_INFO();
-
-    wxString GetDefaultDescription() const override;
-    wxString GetSettingsDialogTitle() const override;
 
     enum class OUTPUT_FORMAT
     {

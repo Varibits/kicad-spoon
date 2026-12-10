@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "command_gerber_diff.h"
@@ -70,7 +70,8 @@ CLI::GERBER_DIFF_COMMAND::GERBER_DIFF_COMMAND() :
             .flag();
 
     m_argParser.add_argument( ARG_TRANSPARENT )
-            .help( UTF8STDSTR( _( "Use transparent background for PNG output" ) ) )
+            .default_value( true )
+            .help( UTF8STDSTR( _( "Use transparent background for PNG output (default)" ) ) )
             .flag();
 
     m_argParser.add_argument( ARG_EXIT_CODE_ONLY )

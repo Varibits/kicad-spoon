@@ -15,13 +15,10 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <common.h>
 #include <confirm.h>
 
 #include <functional>
@@ -31,6 +28,8 @@
 #include <wx/msgdlg.h>
 #include <wx/choicdlg.h>
 #include <wx/crt.h>
+#include <wx/filename.h>
+
 /**
  * Flag to enable confirmation dialog debugging output.
  *
@@ -147,10 +146,10 @@ bool ConfirmRevertDialog( wxWindow* parent, const wxString& aMessage )
 
 static int g_lastUnsavedChangesResult = -1;
 
-bool HandleUnsavedChanges( wxWindow* aParent, const wxString& aMessage,
-                           const std::function<bool()>& aSaveFunction )
+bool HandleUnsavedChanges( wxWindow* aParent, const wxString& aMessage, const std::function<bool()>& aSaveFunction )
 {
     g_lastUnsavedChangesResult = UnsavedChangesDialog( aParent, aMessage );
+
     switch( g_lastUnsavedChangesResult )
     {
     case wxID_YES:    return aSaveFunction();
@@ -167,8 +166,8 @@ int GetLastUnsavedChangesResponse()
 
 
 int OKOrCancelDialog( wxWindow* aParent, const wxString& aWarning, const wxString& aMessage,
-                      const wxString& aDetailedMessage, const wxString& aOKLabel,
-                      const wxString& aCancelLabel, bool* aApplyToAll )
+                      const wxString& aDetailedMessage, const wxString& aOKLabel, const wxString& aCancelLabel,
+                      bool* aApplyToAll )
 {
     KICAD_RICH_MESSAGE_DIALOG_BASE dlg( aParent, aMessage, aWarning,
                                         wxOK | wxCANCEL | wxOK_DEFAULT | wxICON_WARNING | wxCENTER );
@@ -203,7 +202,7 @@ void DisplayError( wxWindow* aParent, const wxString& aText )
 
     if( !wxTheApp->IsGUI() )
     {
-        wxFprintf( stderr, aText );
+        wxFprintf( stderr, wxS( "%s" ), aText );
         return;
     }
 
@@ -228,7 +227,7 @@ void DisplayErrorMessage( wxWindow* aParent, const wxString& aText, const wxStri
 
     if( !wxTheApp->IsGUI() )
     {
-        wxFprintf( stderr, aText );
+        wxFprintf( stderr, wxS( "%s" ), aText );
         return;
     }
 
@@ -300,6 +299,23 @@ bool IsOK( wxWindow* aParent, const wxString& aMessage )
 }
 
 
+bool ConfirmAddedExtensionOverwrite( wxWindow* aParent, const wxString& aDialogPath, const wxString& aSavePath )
+{
+    if( !AddedExtensionOverwritesFile( aDialogPath, aSavePath ) )
+        return true;
+
+    wxString msg = wxString::Format( _( "The file '%s' already exists. Overwrite it?" ), aSavePath );
+
+    // OK/Cancel relabelled as in IsOK, since a Yes/No dialog maps Escape to Yes
+    KICAD_MESSAGE_DIALOG dlg( aParent, msg, _( "Confirmation" ),
+                              wxOK | wxCANCEL | wxCANCEL_DEFAULT | wxCENTRE | wxICON_WARNING | wxSTAY_ON_TOP );
+
+    dlg.SetOKCancelLabels( _( "&Yes" ), _( "&No" ) );
+
+    return dlg.ShowModal() == wxID_OK;
+}
+
+
 int SelectSingleOption( wxWindow* aParent, const wxString& aTitle,
                         const wxString& aMessage, const wxArrayString& aOptions )
 {
@@ -310,4 +326,3 @@ int SelectSingleOption( wxWindow* aParent, const wxString& aTitle,
 
     return dlg.GetSelection();
 }
-

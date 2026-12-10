@@ -32,6 +32,7 @@
 #endif
 
 #include <libeval_compiler/libeval_compiler.h>
+#include <libeval/numeric_evaluator.h>
 
 /* The (generated) lemon parser is written in C.
  * In order to keep its symbol from the global namespace include the parser code with
@@ -177,6 +178,14 @@ wxString UOP::Format() const
 
     case TR_OP_FUNC_CALL:
         str = wxString::Format( "FCALL" );
+        break;
+
+    case TR_OP_JZ:
+        str = wxString::Format( "JZ -> %d", m_jumpTarget );
+        break;
+
+    case TR_OP_JNZ:
+        str = wxString::Format( "JNZ -> %d", m_jumpTarget );
         break;
 
     default:
@@ -337,6 +346,7 @@ bool COMPILER::Compile( const wxString& aString, UCODE* aCode, CONTEXT* aPreflig
 
     m_tree = nullptr;
     m_parseFinished = false;
+    m_errorStatus.pendingError = false;
     T_TOKEN tok( defaultToken );
 
     libeval_dbg(0, "str: '%s' empty: %d\n", aString.c_str(), !!aString.empty() );
@@ -448,7 +458,6 @@ bool COMPILER::lexDefault( T_TOKEN& aToken )
     T_TOKEN  retval;
     wxString current;
     int      convertFrom;
-    wxString msg;
 
     retval.value.str = nullptr;
     retval.value.num = 0.0;
@@ -461,18 +470,26 @@ bool COMPILER::lexDefault( T_TOKEN& aToken )
         return true;
     }
 
-    auto isDecimalSeparator =
-            [&]( wxUniChar ch ) -> bool
-            {
-                return ( ch == m_localeDecimalSeparator || ch == '.' || ch == ',' );
-            };
-
     // Lambda: get value as string, store into clToken.token and update current index.
     auto extractNumber =
             [&]()
             {
                 bool      haveSeparator = false;
+                bool      haveDigit = false;
                 wxUniChar ch = m_tokenizer.GetChar();
+
+                auto isDecimalSeparator =
+                        [&]( wxUniChar c ) -> bool
+                            {
+                                double dummy;
+
+                                if( c == m_localeDecimalSeparator || c == '.' || c == ',' )
+                                    return true;
+
+                                // Infix only between digits so 4k7 scales while 5mm and 100ps keep their units
+                                return haveDigit && wxIsdigit( m_tokenizer.GetChar( 1 ) )
+                                       && NUMERIC_EVALUATOR::IsOldSchoolDecimalSeparator( c, &dummy );
+                            };
 
                 do
                 {
@@ -483,15 +500,18 @@ bool COMPILER::lexDefault( T_TOKEN& aToken )
 
                     if( isDecimalSeparator( ch ) )
                         haveSeparator = true;
+                    else
+                        haveDigit = true;
 
                     m_tokenizer.NextChar();
                     ch = m_tokenizer.GetChar();
                 } while( isdigit( ch ) || isDecimalSeparator( ch ) );
 
-                // Ensure that the systems decimal separator is used
+                // Ensure that the systems decimal separator is used.  Keep infix for now, as we'll need it later
+                // to scale the number.
                 for( int i = current.length(); i; i-- )
                 {
-                    if( isDecimalSeparator( current[i - 1] ) )
+                    if( current[i - 1] == '.' || current[i - 1] == ',' )
                         current[i - 1] = m_localeDecimalSeparator;
                 }
             };
@@ -696,6 +716,17 @@ void CONTEXT::ReportError( const wxString& aErrorMsg )
 }
 
 
+void CONTEXT::stackOverflow()
+{
+    ReportError( _( "Expression evaluation stack overflow" ) );
+    throw STACK_OVERFLOW{};
+}
+
+#if defined( __MINGW64__ ) // needed on MINGW to avoid a link issue
+constexpr int CONTEXT::STACK_CAPACITY;
+#endif
+
+
 void COMPILER::reportError( COMPILATION_STAGE stage, const wxString& aErrorMsg, int aPos )
 {
     if( aPos == -1 )
@@ -820,6 +851,37 @@ static std::vector<TREE_NODE*> squashParamList( TREE_NODE* root )
 }
 
 
+// Flatten a pure identifier chain (e.g. "A" or "A.Parent") that forms the receiver of a
+// property or method access into a dotted variable name.  Returns false when the receiver
+// is anything else (for example the result of another method call), which is unsupported.
+// Every node consumed is marked visited so the code generator does not re-process it.
+static bool flattenVarChain( TREE_NODE* aNode, wxString& aResult )
+{
+    if( aNode->op == TR_IDENTIFIER )
+    {
+        aResult = formatNode( aNode );
+        aNode->isVisited = true;
+        return true;
+    }
+
+    if( aNode->op == TR_STRUCT_REF && aNode->leaf[0] && aNode->leaf[1]
+            && aNode->leaf[1]->op == TR_IDENTIFIER )
+    {
+        wxString base;
+
+        if( !flattenVarChain( aNode->leaf[0], base ) )
+            return false;
+
+        aResult = base + wxT( "." ) + formatNode( aNode->leaf[1] );
+        aNode->leaf[1]->isVisited = true;
+        aNode->isVisited = true;
+        return true;
+    }
+
+    return false;
+}
+
+
 bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
 {
     std::vector<TREE_NODE*> stack;
@@ -827,6 +889,10 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
     int                     numericValueCount = 0;
     wxString                missingUnitsMsg;
     int                     missingUnitsSrcPos = 0;
+
+    // Short-circuit jumps for && / || awaiting their target backpatched once the right-hand
+    // operand's microcode has been emitted.
+    std::map<TREE_NODE*, UOP*> scJumps;
 
     if( !m_tree )
     {
@@ -869,10 +935,12 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
 
         case TR_STRUCT_REF:
         {
-            // leaf[0]: object
+            // leaf[0]: object (a variable name, or a "." chain such as "A.Parent")
             // leaf[1]: field (TR_IDENTIFIER) or TR_OP_FUNC_CALL
 
-            if( node->leaf[0]->op != TR_IDENTIFIER )
+            wxString itemName;
+
+            if( !flattenVarChain( node->leaf[0], itemName ) )
             {
                 int pos = node->leaf[0]->srcPos;
 
@@ -896,7 +964,6 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
                     // leaf[0]: object
                     // leaf[1]: field
 
-                    wxString itemName = formatNode( node->leaf[0] );
                     wxString propName = formatNode( node->leaf[1] );
                     std::unique_ptr<VAR_REF> vref = aCode->CreateVarRef( itemName, propName );
 
@@ -911,7 +978,6 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
                         reportError( CST_CODEGEN, msg, node->leaf[1]->srcPos - (int) propName.length() );
                     }
 
-                    node->leaf[0]->isVisited = true;
                     node->leaf[1]->isVisited = true;
 
                     node->SetUop( TR_UOP_PUSH_VAR, std::move( vref ) );
@@ -925,7 +991,6 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
                     //    leaf[0]: function name
                     //    leaf[1]: parameter
 
-                    wxString                 itemName = formatNode( node->leaf[0] );
                     std::unique_ptr<VAR_REF> vref = aCode->CreateVarRef( itemName, "" );
 
                     if( !vref )
@@ -937,6 +1002,8 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
                     wxString functionName = formatNode( node->leaf[1]->leaf[0] );
                     auto  func = aCode->CreateFuncCall( functionName );
                     std::vector<TREE_NODE*> params = squashParamList( node->leaf[1]->leaf[1] );
+                    std::optional<size_t>   argCount = aCode->GetFuncArgCount( functionName );
+                    bool                    argCountOk = !argCount || params.size() == *argCount;
 
                     libeval_dbg( 10, "emit func call: %s\n", functionName );
 
@@ -945,19 +1012,27 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
                         msg.Printf( _( "Unrecognized function '%s'" ), functionName );
                         reportError( CST_CODEGEN, msg, node->leaf[0]->srcPos + 1 );
                     }
-
-                    if( func )
+                    else if( !argCountOk )
                     {
-                        // Preflight the function call
+                        msg.Printf( wxPLURAL( "Function '%s' takes %d argument", "Function '%s' takes %d arguments",
+                                              (int) *argCount ),
+                                    functionName, (int) *argCount );
+                        reportError( CST_CODEGEN, msg, node->leaf[0]->srcPos + 1 );
+                    }
 
-                        for( TREE_NODE* pnode : params )
-                        {
-                            VALUE*   param = aPreflightContext->AllocValue();
-                            param->Set( formatNode( pnode ) );
-                            aPreflightContext->Push( param );
-                        }
+                    // Expressions have no value until runtime; formatNode() would turn
+                    // them into empty strings and falsely report missing arguments
+                    const bool literalArgs = std::all_of( params.begin(), params.end(),
+                            []( const TREE_NODE* param )
+                            {
+                                return param->op == TR_STRING || param->op == TR_NUMBER;
+                            } );
 
-                        aPreflightContext->SetErrorCallback(
+                    if( func && argCountOk && literalArgs )
+                    {
+                        bool overflow = false;
+
+                        auto previousCallback = aPreflightContext->ExchangeErrorCallback(
                                 [&]( const wxString& aMessage, int aOffset )
                                 {
                                     size_t loc = node->leaf[1]->leaf[1]->srcPos;
@@ -966,12 +1041,31 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
 
                         try
                         {
+                            for( TREE_NODE* pnode : params )
+                            {
+                                VALUE* param = aPreflightContext->AllocValue();
+                                param->Set( formatNode( pnode ) );
+                                aPreflightContext->Push( param );
+                            }
+
                             func( aPreflightContext, vref.get() );
                             aPreflightContext->Pop();           // return value
+                        }
+                        catch( const CONTEXT::STACK_OVERFLOW& )
+                        {
+                            overflow = true;
                         }
                         catch( ... )
                         {
                         }
+
+                        // Each preflight checks one call.
+                        // Also reset the error callback, so we don't leak the local variables
+                        aPreflightContext->ClearStack();
+                        aPreflightContext->SetErrorCallback( std::move( previousCallback ) );
+
+                        if( overflow )
+                            return false;
                     }
 
                     node->leaf[0]->isVisited = true;
@@ -997,7 +1091,6 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
                     // leaf[0]: object
                     // leaf[1]: malformed syntax
 
-                    wxString itemName = formatNode( node->leaf[0] );
                     wxString propName = formatNode( node->leaf[1] );
                     std::unique_ptr<VAR_REF> vref = aCode->CreateVarRef( itemName, propName );
 
@@ -1087,6 +1180,16 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
             break;
         }
 
+        case TR_ARG_LIST:
+            // Lists consumed by a function call never reach here; a bare one would leave
+            // every operand on the evaluation stack
+            reportError( CST_CODEGEN, _( "Unexpected argument list outside a function call" ), node->srcPos );
+            node->SetUop( TR_UOP_PUSH_VALUE, 0.0, EDA_UNITS::UNSCALED );
+            node->leaf[0]->isVisited = true;
+            node->leaf[1]->isVisited = true;
+            node->isTerminal = true;
+            break;
+
         default:
             node->SetUop( node->op );
             node->isTerminal = ( !node->leaf[0] || node->leaf[0]->isVisited )
@@ -1103,6 +1206,17 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
             }
             else if( node->leaf[1] && !node->leaf[1]->isVisited )
             {
+                // The left operand's microcode is now fully emitted.  For && / || insert the
+                // short-circuit jump here, before the right operand, so the right side can be
+                // skipped at run time when the left already decides the result.
+                if( node->op == TR_OP_BOOL_AND || node->op == TR_OP_BOOL_OR )
+                {
+                    UOP* jump = new UOP( node->op == TR_OP_BOOL_AND ? TR_OP_JZ : TR_OP_JNZ );
+                    aCode->AddOp( jump );
+                    aCode->MarkHasJumps();
+                    scJumps[node] = jump;
+                }
+
                 stack.push_back( node->leaf[1] );
                 node->leaf[1]->isVisited = true;
             }
@@ -1116,10 +1230,18 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
         {
             aCode->AddOp( node->uop );
             node->uop = nullptr;
+
+            // Backpatch the matching short-circuit jump to land just past this combine op.
+            auto jumpIt = scJumps.find( node );
+
+            if( jumpIt != scJumps.end() )
+                jumpIt->second->SetJumpTarget( aCode->GetSize() );
         }
 
         stack.pop_back();
     }
+
+    bool ok = !m_errorStatus.pendingError;
 
     // Report the common error condition of a single numeric value with no units (which will result in
     // nanometers, and rarely leads to anything useful).
@@ -1134,14 +1256,44 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
 
     libeval_dbg(2,"dump: \n%s\n", aCode->Dump().c_str() );
 
-    return true;
+    return ok;
 }
 
 
-void UOP::Exec( CONTEXT* ctx )
+// Normalized boolean results pushed when && / || short-circuits, so the skipped combine op's output
+// contract (an UNSCALED numeric 1/0) is met for any enclosing operator without allocating a fresh
+// value on the hot path.  A numeric VALUE is immutable once set (only deferred values mutate on
+// read), so DRC's worker threads can share these by reference, just as numeric literals are.
+static const VALUE g_shortCircuitFalse( 0.0 );
+static const VALUE g_shortCircuitTrue( 1.0 );
+
+
+int UOP::Exec( CONTEXT* ctx )
 {
     switch( m_op )
     {
+    case TR_OP_JZ:
+        // Short-circuit && when the left side is false, then jump past the right-hand microcode.
+        if( ctx->Top()->AsDouble() == 0.0 )
+        {
+            ctx->Pop();
+            ctx->Push( const_cast<VALUE*>( &g_shortCircuitFalse ) );
+            return m_jumpTarget;
+        }
+
+        return -1;
+
+    case TR_OP_JNZ:
+        // Short-circuit || when the left side is true, then jump past the right-hand microcode.
+        if( ctx->Top()->AsDouble() != 0.0 )
+        {
+            ctx->Pop();
+            ctx->Push( const_cast<VALUE*>( &g_shortCircuitTrue ) );
+            return m_jumpTarget;
+        }
+
+        return -1;
+
     case TR_UOP_PUSH_VAR:
     {
         VALUE* value = nullptr;
@@ -1170,13 +1322,13 @@ void UOP::Exec( CONTEXT* ctx )
             ctx->Push( m_value.get() );
         }
 
-        return;
+        return -1;
 
     case TR_OP_METHOD_CALL:
         if( m_func )
             m_func( ctx, m_ref.get() );
 
-        return;
+        return -1;
 
     default:
         break;
@@ -1186,19 +1338,37 @@ void UOP::Exec( CONTEXT* ctx )
 
     if( m_op & TR_OP_BINARY_MASK )
     {
+        LIBEVAL::VALUE  autoConverted;
         LIBEVAL::VALUE* arg2 = ctx->Pop();
         LIBEVAL::VALUE* arg1 = ctx->Pop();
         double          result;
 
-        if( ctx->HasErrorCallback() )
+        if( arg1 && arg1->GetType() == VT_STRING && arg2 && arg2->GetType() == VT_NUMERIC )
         {
-            if( arg1 && arg1->GetType() == VT_STRING && arg2 && arg2->GetType() == VT_NUMERIC )
+            double doubleVal;
+
+            if( !arg1->StringIsLiteral() && QuacksLikeADuck( arg1->AsString(), &doubleVal ) )
+            {
+                autoConverted = LIBEVAL::VALUE( doubleVal );
+                arg1 = &autoConverted;
+            }
+            else if( ctx->HasErrorCallback() )
             {
                 ctx->ReportError( wxString::Format( _( "Type mismatch between '%s' and %lf" ),
                                                     arg1->AsString(),
                                                     arg2->AsDouble() ) );
             }
-            else if( arg1 && arg1->GetType() == VT_NUMERIC && arg2 && arg2->GetType() == VT_STRING )
+        }
+        else if( arg1 && arg1->GetType() == VT_NUMERIC && arg2 && arg2->GetType() == VT_STRING )
+        {
+            double doubleVal;
+
+            if( !arg2->StringIsLiteral() && QuacksLikeADuck( arg2->AsString(), &doubleVal ) )
+            {
+                autoConverted = LIBEVAL::VALUE( doubleVal );
+                arg2 = &autoConverted;
+            }
+            else if( ctx->HasErrorCallback() )
             {
                 ctx->ReportError( wxString::Format( _( "Type mismatch between %lf and '%s'" ),
                                                     arg1->AsDouble(),
@@ -1299,7 +1469,7 @@ void UOP::Exec( CONTEXT* ctx )
         rp->Set( result );
         rp->SetUnits( resultUnits );
         ctx->Push( rp );
-        return;
+        return -1;
     }
     else if( m_op & TR_OP_UNARY_MASK )
     {
@@ -1322,8 +1492,10 @@ void UOP::Exec( CONTEXT* ctx )
         rp->Set( result );
         rp->SetUnits( resultUnits );
         ctx->Push( rp );
-        return;
+        return -1;
     }
+
+    return -1;
 }
 
 
@@ -1331,11 +1503,28 @@ VALUE* UCODE::Run( CONTEXT* ctx )
 {
     try
     {
-        for( UOP* op : m_ucode )
-            op->Exec( ctx );
+        if( m_hasJumps )
+        {
+            for( std::size_t ip = 0; ip < m_ucode.size(); )
+            {
+                int next = m_ucode[ip]->Exec( ctx );
+
+                // Backpatched jump targets are always forward, past the combine op; a non-forward
+                // or stale target would spin or read out of range, so reject it.
+                wxASSERT( next < 0 || static_cast<std::size_t>( next ) > ip );
+
+                ip = ( next < 0 ) ? ip + 1 : static_cast<std::size_t>( next );
+            }
+        }
+        else
+        {
+            for( UOP* op : m_ucode )
+                op->Exec( ctx );
+        }
     }
-    catch(...)
+    catch( ... )
     {
+        ctx->ClearStack();
         // rules which fail outright should not be fired; return 0/false
         return ctx->StoreValue( new VALUE( 0 ) );
     }
@@ -1344,17 +1533,22 @@ VALUE* UCODE::Run( CONTEXT* ctx )
     {
         return ctx->Pop();
     }
-    else
-    {
-        // If stack is corrupted after execution it suggests a problem with the compiler, not
-        // the rule....
 
-        // do not use "assert"; it crashes outright on OSX
-        wxASSERT( ctx->SP() == 1 );
+    // Extra function arguments can leave values on the stack even without an overflow.
+    ctx->ClearStack();
+    ctx->ReportError( _( "Malformed expression" ) );
+    return ctx->StoreValue( new VALUE( 0 ) );
+}
 
-        // non-well-formed rules should not be fired on a release build
-        return ctx->StoreValue( new VALUE( 0 ) );
-    }
+
+std::optional<wxString> EscapeStringLiteral( const wxString& aText )
+{
+    if( aText.EndsWith( wxS( "\\" ) ) )
+        return std::nullopt;
+
+    wxString escaped = aText;
+    escaped.Replace( wxS( "'" ), wxS( "\\'" ) );
+    return escaped;
 }
 
 

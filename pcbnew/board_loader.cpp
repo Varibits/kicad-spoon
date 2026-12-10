@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <board_loader.h>
@@ -23,6 +23,7 @@
 #include <base_screen.h>
 #include <board.h>
 #include <board_design_settings.h>
+#include <board_tables/generated_table_refresh.h>
 #include <drawing_sheet/ds_data_model.h>
 #include <drc/drc_engine.h>
 #include <filename_resolver.h>
@@ -39,10 +40,8 @@
 #include <wx/log.h>
 
 
-std::unique_ptr<BOARD> BOARD_LOADER::Load( const wxString& aFileName,
-                                           PCB_IO_MGR::PCB_FILE_T aFormat,
-                                           PROJECT* aProject,
-                                           const OPTIONS& aOptions )
+std::unique_ptr<BOARD> BOARD_LOADER::Load( const wxString& aFileName, PCB_IO_MGR::PCB_FILE_T aFormat,
+                                           PROJECT* aProject, const OPTIONS& aOptions )
 {
     if( !aProject || aFormat == PCB_IO_MGR::FILE_TYPE_NONE )
         return nullptr;
@@ -50,9 +49,9 @@ std::unique_ptr<BOARD> BOARD_LOADER::Load( const wxString& aFileName,
     // TODO(JE) need to factor out for MDI
     BASE_SCREEN::m_DrawingSheetFileName = aProject->GetProjectFile().m_BoardDrawingSheetFile;
 
-    BOARD* loaded = nullptr;
+    std::unique_ptr<BOARD> board;
 
-    if( aOptions.plugin_configurator || aOptions.reporter )
+    if( aOptions.plugin_configurator || aOptions.reporter || aOptions.post_load_hook )
     {
         IO_RELEASER<PCB_IO> pi( PCB_IO_MGR::FindPlugin( aFormat ) );
 
@@ -66,15 +65,18 @@ std::unique_ptr<BOARD> BOARD_LOADER::Load( const wxString& aFileName,
             pi->SetReporter( aOptions.reporter );
 
         pi->SetProgressReporter( aOptions.progress_reporter );
-        loaded = pi->LoadBoard( aFileName, nullptr, aOptions.properties, aProject );
+
+        // own the board first so a throwing hook can't leak it
+        board = pi->LoadBoard( aFileName, aOptions.properties, aProject );
+
+        // grab cached lib footprints while the plugin is alive
+        if( board && aOptions.post_load_hook )
+            aOptions.post_load_hook( *pi );
     }
     else
     {
-        loaded = PCB_IO_MGR::Load( aFormat, aFileName, nullptr, aOptions.properties,
-                                   aProject, aOptions.progress_reporter );
+        board = PCB_IO_MGR::Load( aFormat, aFileName, aOptions.properties, aProject, aOptions.progress_reporter );
     }
-
-    std::unique_ptr<BOARD> board( loaded );
 
     if( !board )
         return nullptr;
@@ -171,14 +173,20 @@ std::unique_ptr<BOARD> BOARD_LOADER::CreateEmptyBoard( PROJECT* aProject )
 {
     std::unique_ptr<BOARD> brd = std::make_unique<BOARD>();
     brd->SetProject( aProject );
+
+    BOARD_DESIGN_SETTINGS& bds = brd->GetDesignSettings();
+    bds.m_DRCEngine = std::make_shared<DRC_ENGINE>( brd.get(), &bds );
+
     return brd;
 }
 
 
-bool BOARD_LOADER::SaveBoard( wxString& aFileName, BOARD* aBoard, PCB_IO_MGR::PCB_FILE_T aFormat )
+bool BOARD_LOADER::SaveBoard( wxString& aFileName, BOARD& aBoard, PCB_IO_MGR::PCB_FILE_T aFormat )
 {
-    aBoard->BuildConnectivity();
-    aBoard->SynchronizeNetsAndNetClasses( false );
+    aBoard.BuildConnectivity();
+    aBoard.SynchronizeNetsAndNetClasses( false );
+    aBoard.SynchronizeProperties();
+    RefreshGeneratedTables( aBoard );
 
     try
     {
@@ -201,7 +209,7 @@ bool BOARD_LOADER::SaveBoard( wxString& aFileName, BOARD* aBoard, PCB_IO_MGR::PC
 }
 
 
-bool BOARD_LOADER::SaveBoard( wxString& aFileName, BOARD* aBoard )
+bool BOARD_LOADER::SaveBoard( wxString& aFileName, BOARD& aBoard )
 {
     return SaveBoard( aFileName, aBoard, PCB_IO_MGR::KICAD_SEXP );
 }

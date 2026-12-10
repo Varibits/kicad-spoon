@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "widgets/symbol_diff_widget.h"
@@ -97,7 +97,7 @@ void SYMBOL_DIFF_WIDGET::DisplayDiff( LIB_SYMBOL* aSchSymbol, LIB_SYMBOL* aLibSy
         delete m_previewItem;
         m_previewItem = nullptr;
 
-        wxASSERT( m_libraryItem );
+        wxCHECK2( m_libraryItem, return );
 
         view->Remove( m_libraryItem );
         delete m_libraryItem;

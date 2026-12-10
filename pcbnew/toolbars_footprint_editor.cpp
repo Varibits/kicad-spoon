@@ -16,9 +16,11 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+
+#include <set>
 
 #include <tool/actions.h>
 #include <tool/action_menu.h>
@@ -35,8 +37,40 @@
 #include <wx/choice.h>
 #include <wx/wupdlock.h>
 #include <advanced_config.h>
+#include <api/api_plugin_manager.h>
+#include <api/api_utils.h>
+#include <pgm_base.h>
+#include <settings/common_settings.h>
+#include <wx/log.h>
 
 #include <toolbars_footprint_editor.h>
+
+void FOOTPRINT_EDIT_TOOLBAR_SETTINGS::Load()
+{
+    TOOLBAR_SETTINGS::Load();
+
+    // Older custom toolbars can still reference these retired actions.
+    static const std::set<std::string> retiredActions = {
+        "pcbnew.PadTool.defaultPadProperties",
+    };
+
+    auto isRetiredAction = []( const TOOLBAR_ITEM& aItem )
+    {
+        return aItem.m_Type == TOOLBAR_ITEM_TYPE::TOOL && retiredActions.contains( aItem.m_ActionName );
+    };
+
+    for( auto& [loc, config] : m_toolbars )
+    {
+        std::erase_if( config.m_toolbarItems, isRetiredAction );
+
+        for( TOOLBAR_ITEM& item : config.m_toolbarItems )
+        {
+            if( item.m_Type == TOOLBAR_ITEM_TYPE::TB_GROUP )
+                std::erase_if( item.m_GroupItems, isRetiredAction );
+        }
+    }
+}
+
 
 std::optional<TOOLBAR_CONFIGURATION> FOOTPRINT_EDIT_TOOLBAR_SETTINGS::DefaultToolbarConfig( TOOLBAR_LOC aToolbar )
 {
@@ -75,7 +109,8 @@ std::optional<TOOLBAR_CONFIGURATION> FOOTPRINT_EDIT_TOOLBAR_SETTINGS::DefaultToo
               .AppendGroup( TOOLBAR_GROUP_CONFIG( _( "Line modes" ) )
                             .AddAction( PCB_ACTIONS::lineModeFree )
                             .AddAction( PCB_ACTIONS::lineMode90 )
-                            .AddAction( PCB_ACTIONS::lineMode45 ) );
+                            .AddAction( PCB_ACTIONS::lineMode45 ) )
+              .AppendAction( PCB_ACTIONS::toggleAutoConstraints );
 
         config.AppendSeparator()
               .AppendAction( PCB_ACTIONS::padDisplayMode )
@@ -98,13 +133,22 @@ std::optional<TOOLBAR_CONFIGURATION> FOOTPRINT_EDIT_TOOLBAR_SETTINGS::DefaultToo
               .AddAction( ACTIONS::selectSetLasso ) );
 
         config.AppendSeparator()
-              .AppendAction( PCB_ACTIONS::placePad )
+              .AppendGroup( TOOLBAR_GROUP_CONFIG( _( "Pads" ) )
+                            .AddAction( PCB_ACTIONS::placePad )
+                            .AddAction( PCB_ACTIONS::placeThtPad )
+                            .AddAction( PCB_ACTIONS::placeSmdPad )
+                            .AddAction( PCB_ACTIONS::placeNpthPad )
+                            .AddAction( PCB_ACTIONS::placePasteAperturePad ) )
               .AppendAction( PCB_ACTIONS::drawRuleArea );
 
         config.AppendSeparator()
               .AppendAction( PCB_ACTIONS::drawLine )
               .AppendGroup( TOOLBAR_GROUP_CONFIG( _( "Arc" ) )
-                            .AddAction( PCB_ACTIONS::drawArc )
+                            .AddAction( PCB_ACTIONS::drawArcCenter )
+                            .AddAction( PCB_ACTIONS::drawArcStartEndMid )
+                            .AddAction( PCB_ACTIONS::drawArcStartEndCenter )
+                            .AddAction( PCB_ACTIONS::drawArcTangent )
+                            .AddAction( PCB_ACTIONS::drawArcStartDirEnd )
                             .AddAction( PCB_ACTIONS::drawEllipseArc )
                             .AddContextMenu(
                                     []( TOOL_MANAGER* aToolMgr )
@@ -120,11 +164,31 @@ std::optional<TOOLBAR_CONFIGURATION> FOOTPRINT_EDIT_TOOLBAR_SETTINGS::DefaultToo
               .AppendGroup( TOOLBAR_GROUP_CONFIG( _( "Circle" ) )
                             .AddAction( PCB_ACTIONS::drawCircle )
                             .AddAction( PCB_ACTIONS::drawEllipse ) )
+              .AppendGroup( TOOLBAR_GROUP_CONFIG( _( "Constraints" ) )
+                            .AddAction( PCB_ACTIONS::addConstraintCoincident )
+                            .AddAction( PCB_ACTIONS::addConstraintPointOnLine )
+                            .AddAction( PCB_ACTIONS::addConstraintMidpoint )
+                            .AddAction( PCB_ACTIONS::addConstraintSymmetric )
+                            .AddAction( PCB_ACTIONS::addConstraintFixedPosition )
+                            .AddAction( PCB_ACTIONS::addConstraintParallel )
+                            .AddAction( PCB_ACTIONS::addConstraintPerpendicular )
+                            .AddAction( PCB_ACTIONS::addConstraintCollinear )
+                            .AddAction( PCB_ACTIONS::addConstraintHorizontal )
+                            .AddAction( PCB_ACTIONS::addConstraintVertical )
+                            .AddAction( PCB_ACTIONS::addConstraintTangent )
+                            .AddAction( PCB_ACTIONS::addConstraintEqualLength )
+                            .AddAction( PCB_ACTIONS::addConstraintEqualRadius )
+                            .AddAction( PCB_ACTIONS::addConstraintConcentric )
+                            .AddAction( PCB_ACTIONS::addConstraintFixedLength )
+                            .AddAction( PCB_ACTIONS::addConstraintFixedRadius )
+                            .AddAction( PCB_ACTIONS::addConstraintArcAngle )
+                            .AddAction( PCB_ACTIONS::addConstraintAngular ) )
               .AppendAction( PCB_ACTIONS::drawPolygon )
               .AppendAction( PCB_ACTIONS::drawBezier )
               .AppendAction( PCB_ACTIONS::placeReferenceImage )
-              .AppendAction( PCB_ACTIONS::placeText )
-              .AppendAction( PCB_ACTIONS::drawTextBox )
+              .AppendGroup( TOOLBAR_GROUP_CONFIG( _( "Text objects" ) )
+                            .AddAction( PCB_ACTIONS::placeText )
+                            .AddAction( PCB_ACTIONS::drawTextBox ) )
               .AppendAction( PCB_ACTIONS::drawTable )
               .AppendGroup( TOOLBAR_GROUP_CONFIG( _( "Dimension objects" ) )
                             .AddAction( PCB_ACTIONS::drawOrthogonalDimension )
@@ -172,7 +236,6 @@ std::optional<TOOLBAR_CONFIGURATION> FOOTPRINT_EDIT_TOOLBAR_SETTINGS::DefaultToo
         config.AppendSeparator()
               .AppendAction( PCB_ACTIONS::footprintProperties )
               .AppendAction( PCB_ACTIONS::padTable )
-              .AppendAction( PCB_ACTIONS::defaultPadProperties )
               .AppendAction( ACTIONS::showDatasheet )
               .AppendAction( PCB_ACTIONS::checkFootprint );
 
@@ -188,6 +251,9 @@ std::optional<TOOLBAR_CONFIGURATION> FOOTPRINT_EDIT_TOOLBAR_SETTINGS::DefaultToo
 
         config.AppendSeparator()
               .AppendControl( ACTION_TOOLBAR_CONTROLS::layerSelector );
+
+        config.AppendSeparator()
+              .AppendControl( ACTION_TOOLBAR_CONTROLS::ipcScripting );
         break;
     }
 
@@ -206,4 +272,36 @@ void FOOTPRINT_EDIT_FRAME::ReCreateLayerBox( bool aForceResizeToolbar )
 
     if( aForceResizeToolbar )
         UpdateToolbarControlSizes();
+}
+
+void FOOTPRINT_EDIT_FRAME::configureToolbars()
+{
+    PCB_BASE_EDIT_FRAME::configureToolbars();
+
+    // IPC/Scripting plugin control
+    // TODO (ISM): Clean this up to make IPC actions just normal tool actions to get rid of this
+    // entire control
+    auto pluginControlFactory =
+            [this]( ACTION_TOOLBAR* aToolbar )
+            {
+                bool haveApiPlugins = Pgm().GetCommonSettings()->m_Api.enable_server
+                                        && !Pgm().GetPluginManager().GetActionsForScope( PluginActionScope() ).empty();
+
+                if( haveApiPlugins )
+                {
+                    aToolbar->AddScaledSeparator( aToolbar->GetParent() );
+                    AddApiPluginTools( aToolbar );
+                }
+            };
+
+    RegisterCustomToolbarControlFactory( ACTION_TOOLBAR_CONTROLS::ipcScripting, pluginControlFactory );
+}
+
+
+void FOOTPRINT_EDIT_FRAME::onPluginAvailabilityChanged( wxCommandEvent& aEvt )
+{
+    wxLogTrace( traceApi, "Footprint editor frame: EDA_EVT_PLUGIN_AVAILABILITY_CHANGED" );
+    RecreateToolbars();
+    ReCreateMenuBar();
+    aEvt.Skip();
 }

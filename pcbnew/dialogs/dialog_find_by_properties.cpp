@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "dialog_find_by_properties.h"
@@ -27,6 +23,7 @@
 #include <board.h>
 #include <footprint.h>
 #include <pad.h>
+#include <pcb_group.h>
 #include <pcb_track.h>
 #include <pcb_shape.h>
 #include <pcb_text.h>
@@ -147,6 +144,11 @@ wxVariant DIALOG_FIND_BY_PROPERTIES::anyToVariant( const wxAny& aValue )
     else if( aValue.CheckType<wxString>() )
         return wxVariant( aValue.As<wxString>() );
 
+    wxVariant variant;
+
+    if( aValue.GetAs( &variant ) )
+        return variant;
+
     wxString strVal;
 
     if( aValue.GetAs( &strVal ) )
@@ -173,6 +175,8 @@ wxVariant DIALOG_FIND_BY_PROPERTIES::getVariantAwareValue( EDA_ITEM* aItem, PROP
                 return wxVariant( footprint->GetDNPForVariant( variantName ) );
             else if( propName == _HKI( "Exclude From Bill of Materials" ) )
                 return wxVariant( footprint->GetExcludedFromBOMForVariant( variantName ) );
+            else if( propName == _HKI( "Exclude From Simulation" ) )
+                return wxVariant( footprint->GetExcludedFromSimForVariant( variantName ) );
             else if( propName == _HKI( "Exclude From Position Files" ) )
                 return wxVariant( footprint->GetExcludedFromPosFilesForVariant( variantName ) );
         }
@@ -230,7 +234,7 @@ std::set<wxString> getCommonFootprintFieldNames( const PCB_SELECTION& aSelection
         for( PCB_FIELD* field : footprint->GetFields() )
         {
             if( field )
-                fieldNames.insert( field->GetCanonicalName() );
+                fieldNames.insert( field->GetUntranslatedName() );
         }
 
         if( firstFootprint )
@@ -293,7 +297,7 @@ wxString formatFindByPropertiesDisplayValue( PCB_EDIT_FRAME* aFrame, PROPERTY_BA
 
     if( pgProperty )
     {
-        wxString formatted = pgProperty->ValueToString( valueCopy, 0 );
+        wxString formatted = pgProperty->ValueToString( valueCopy );
         delete pgProperty;
 
         if( !formatted.IsEmpty() )
@@ -338,8 +342,9 @@ bool isExprIdentChar( wxChar aCh )
 
 std::set<wxString> getQueryableFootprintFieldNames( const std::vector<PROPERTY_ROW_DATA>& aRows )
 {
-    std::set<wxString> fieldNames = { _HKI( "Reference" ), _HKI( "Value" ), _HKI( "Datasheet" ),
-                                      _HKI( "Description" ) };
+    // Mandatory fields are properties and must stay property lookups so A.Value still matches R1's pads.
+    // getField() only answers on the footprint itself.
+    std::set<wxString> fieldNames;
 
     for( const PROPERTY_ROW_DATA& row : aRows )
     {
@@ -369,6 +374,9 @@ bool matchAliasAt( const wxString& aExpression, size_t aPos, const wxString& aAl
 
     return true;
 }
+
+
+} // namespace
 
 
 wxString normalizeQueryFieldAliases( const wxString& aExpression, const std::vector<PROPERTY_ROW_DATA>& aRows )
@@ -441,6 +449,9 @@ wxString normalizeQueryFieldAliases( const wxString& aExpression, const std::vec
 }
 
 
+namespace
+{
+
 bool queryUsesUnsupportedPairwiseSyntax( const wxString& aExpression )
 {
     bool inString = false;
@@ -489,6 +500,8 @@ void DIALOG_FIND_BY_PROPERTIES::rebuildPropertyGrid()
 
     if( selection.Empty() )
     {
+        m_propertyRows.clear();
+        m_selectedTypes.clear();
         m_statusLabel->SetLabel( _( "No items selected" ) );
         m_createQueryBtn->Enable( false );
         return;
@@ -562,7 +575,7 @@ void DIALOG_FIND_BY_PROPERTIES::rebuildPropertyGrid()
 
         for( EDA_ITEM* item : selection )
         {
-            PROPERTY_BASE* itemProp = propMgr.GetProperty( TYPE_HASH( *item ), name );
+            PROPERTY_BASE* itemProp = propMgr.GetProperty( item, name );
 
             if( !itemProp )
             {
@@ -828,6 +841,9 @@ std::vector<BOARD_ITEM*> DIALOG_FIND_BY_PROPERTIES::collectAllBoardItems()
     for( ZONE* zone : m_board->Zones() )
         items.push_back( zone );
 
+    for( PCB_GROUP* group : m_board->Groups() )
+        items.push_back( group );
+
     return items;
 }
 
@@ -858,7 +874,7 @@ bool DIALOG_FIND_BY_PROPERTIES::itemMatchesPropertyCriteria( BOARD_ITEM* aItem )
         }
         else
         {
-            PROPERTY_BASE* prop = propMgr.GetProperty( TYPE_HASH( *aItem ), row.propertyName );
+            PROPERTY_BASE* prop = propMgr.GetProperty( aItem, row.propertyName );
 
             if( !prop )
                 return false;
@@ -994,6 +1010,12 @@ wxString DIALOG_FIND_BY_PROPERTIES::propNameToExprField( const wxString& aPropNa
 {
     wxString result = aPropName;
     result.Replace( wxT( " " ), wxT( "_" ) );
+
+    // We store netcodes internally for performance, but compares need to be done against the string
+    // (which is represented by the property "NetName").
+    if( result.CmpNoCase( wxS( "Net" ) ) == 0 )
+        result = wxS( "NetName" );
+
     return result;
 }
 
@@ -1039,7 +1061,7 @@ wxString DIALOG_FIND_BY_PROPERTIES::formatValueForExpression( PROPERTY_BASE* aPr
 }
 
 
-wxString DIALOG_FIND_BY_PROPERTIES::generateExpressionFromProperties()
+wxString DIALOG_FIND_BY_PROPERTIES::generateExpressionFromProperties( wxArrayString* aSkippedRows )
 {
     wxArrayString conditions;
 
@@ -1064,6 +1086,15 @@ wxString DIALOG_FIND_BY_PROPERTIES::generateExpressionFromProperties()
         }
 
         wxString value = formatValueForExpression( row.property, row.rawValue );
+
+        if( value.IsEmpty() )
+        {
+            if( aSkippedRows )
+                aSkippedRows->Add( wxGetTranslation( row.propertyName ) );
+
+            continue;
+        }
+
         wxString op = ( row.matchMode == PROPERTY_MATCH_MODE::MATCHING ) ? wxT( "==" ) : wxT( "!=" );
 
         conditions.Add( wxString::Format( wxT( "%s %s %s" ), lhs, op, value ) );
@@ -1085,12 +1116,20 @@ wxString DIALOG_FIND_BY_PROPERTIES::generateExpressionFromProperties()
 
 void DIALOG_FIND_BY_PROPERTIES::onCreateQueryClick( wxCommandEvent& event )
 {
-    wxString expr = generateExpressionFromProperties();
+    wxArrayString skipped;
+    wxString      expr = generateExpressionFromProperties( &skipped );
 
-    if( !expr.IsEmpty() )
+    if( !expr.IsEmpty() || !skipped.empty() )
     {
         m_queryEditor->SetText( expr );
         m_notebook->SetSelection( 1 );
+
+        if( skipped.empty() )
+            m_queryStatusLabel->SetLabel( wxEmptyString );
+        else if( skipped.size() == 1 )
+            m_queryStatusLabel->SetLabel( wxString::Format( _( "No value to match: %s" ), skipped[0] ) );
+        else
+            m_queryStatusLabel->SetLabel( wxString::Format( _( "%zu rows have no value to match" ), skipped.size() ) );
     }
 }
 

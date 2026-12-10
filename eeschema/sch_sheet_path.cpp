@@ -16,12 +16,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+
+#include <optional>
+#include <set>
+#include <tuple>
 
 #include <refdes_utils.h>
 #include <hash.h>
@@ -29,6 +29,7 @@
 #include <sch_marker.h>
 #include <sch_label.h>
 #include <sch_shape.h>
+#include <sch_rule_area.h>
 #include <sch_sheet_path.h>
 #include <sch_symbol.h>
 #include <sch_sheet.h>
@@ -103,6 +104,19 @@ void SCH_SYMBOL_VARIANT::InitializeAttributes( const SCH_SYMBOL& aSymbol )
     m_ExcludedFromSim = aSymbol.GetExcludedFromSim();
     m_ExcludedFromBoard = aSymbol.GetExcludedFromBoard();
     m_ExcludedFromPosFiles = aSymbol.GetExcludedFromPosFiles();
+
+    // Snapshot the base pin-map override so a variant created for an unrelated attribute does not
+    // mask the base override on read (issue #2282).
+    m_PinMapOverride = aSymbol.GetPinMapOverride();
+}
+
+
+bool SCH_SYMBOL_VARIANT::HasDifferentials( const SCH_SYMBOL& aSymbol ) const
+{
+    return m_DNP != aSymbol.GetDNP() || m_ExcludedFromBOM != aSymbol.GetExcludedFromBOM()
+           || m_ExcludedFromSim != aSymbol.GetExcludedFromSim() || m_ExcludedFromBoard != aSymbol.GetExcludedFromBoard()
+           || m_ExcludedFromPosFiles != aSymbol.GetExcludedFromPosFiles() || !m_Fields.empty()
+           || !m_PinMapOverride.IsDefault() || m_SymbolOverride.has_value();
 }
 
 
@@ -116,12 +130,32 @@ void SCH_SHEET_VARIANT::InitializeAttributes( const SCH_SHEET& aSheet )
 }
 
 
+bool SCH_SHEET_VARIANT::HasDifferentials( const SCH_SHEET& aSheet ) const
+{
+    return m_DNP != aSheet.GetDNP() || m_ExcludedFromBOM != aSheet.GetExcludedFromBOM()
+           || m_ExcludedFromSim != aSheet.GetExcludedFromSim() || !m_Fields.empty();
+}
+
+
 namespace std
 {
     size_t hash<SCH_SHEET_PATH>::operator()( const SCH_SHEET_PATH& path ) const
     {
         return path.GetCurrentHash();
     }
+}
+
+
+static bool stripRefSuffix( wxString& aRef, const wxString& aSuffix )
+{
+    if( aSuffix.IsEmpty() || aRef.length() <= aSuffix.length() || !aRef.EndsWith( aSuffix )
+        || aRef.EndsWith( wxS( "?" ) ) )
+    {
+        return false;
+    }
+
+    aRef.RemoveLast( aSuffix.length() );
+    return true;
 }
 
 
@@ -153,10 +187,22 @@ SCH_SHEET_PATH& SCH_SHEET_PATH::operator=( SCH_SHEET_PATH&& aOther )
     m_virtualPageNumber  = aOther.m_virtualPageNumber;
     m_current_hash       = aOther.m_current_hash;
     m_cached_page_number = aOther.m_cached_page_number;
+    m_path               = std::move( aOther.m_path );
 
     m_recursion_test_cache = std::move( aOther.m_recursion_test_cache );
 
     return *this;
+}
+
+
+void SCH_SHEET_PATH::Swap( SCH_SHEET_PATH& aOther ) noexcept
+{
+    m_sheets.swap( aOther.m_sheets );
+    std::swap( m_virtualPageNumber, aOther.m_virtualPageNumber );
+    std::swap( m_current_hash, aOther.m_current_hash );
+    m_cached_page_number.swap( aOther.m_cached_page_number );
+    m_path.swap( aOther.m_path );
+    m_recursion_test_cache.swap( aOther.m_recursion_test_cache );
 }
 
 
@@ -179,18 +225,51 @@ void SCH_SHEET_PATH::initFromOther( const SCH_SHEET_PATH& aOther )
     m_virtualPageNumber  = aOther.m_virtualPageNumber;
     m_current_hash       = aOther.m_current_hash;
     m_cached_page_number = aOther.m_cached_page_number;
+    m_path               = aOther.m_path;
 
     // Note: don't copy m_recursion_test_cache as it is slow and we want std::vector<SCH_SHEET_PATH>
     // to be very fast to construct for use in the connectivity algorithm.
     m_recursion_test_cache.clear();
 }
 
+
+void SCH_SHEET_PATH::push_back( SCH_SHEET* aSheet )
+{
+    m_sheets.push_back( aSheet );
+
+    // hash_combine folds sequentially and the path only ever grows at the end, so extend both
+    // instead of walking the whole list again.  Hierarchy walks push and pop constantly.
+    hash_combine( m_current_hash, aSheet->m_Uuid.Hash() );
+
+    // A virtual root carries the nil UUID and does not belong in the path
+    if( m_sheets.size() > 1 || aSheet->m_Uuid != niluuid )
+        m_path.push_back( aSheet->m_Uuid );
+}
+
+
 void SCH_SHEET_PATH::Rehash()
 {
     m_current_hash = 0;
 
+    // Keep the path built here rather than lazily in Path().  Path() is called from the parallel
+    // connectivity workers on sheet paths they share, and a lazy fill races.  Retains capacity, so
+    // the repeated push_back/pop_back of a hierarchy walk does not reallocate.
+    m_path.clear();
+
     for( SCH_SHEET* sheet : m_sheets )
         hash_combine( m_current_hash, sheet->m_Uuid.Hash() );
+
+    if( m_sheets.empty() )
+        return;
+
+    m_path.reserve( m_sheets.size() );
+
+    // A virtual root carries the nil UUID and does not belong in the path
+    if( m_sheets[0]->m_Uuid != niluuid )
+        m_path.push_back( m_sheets[0]->m_Uuid );
+
+    for( size_t i = 1; i < m_sheets.size(); i++ )
+        m_path.push_back( m_sheets[i]->m_Uuid );
 }
 
 
@@ -296,7 +375,7 @@ bool SCH_SHEET_PATH::GetExcludedFromSim() const
 {
     for( SCH_SHEET* sheet : m_sheets )
     {
-        if( sheet->GetExcludedFromSim() )
+        if( sheet->ResolveExcludedFromSim() )
             return true;
     }
 
@@ -316,7 +395,7 @@ bool SCH_SHEET_PATH::GetExcludedFromSim( const wxString& aVariantName ) const
         SCH_SHEET* sheet = copy.Last();
         copy.pop_back();
 
-        if( sheet->GetExcludedFromSim( &copy, aVariantName ) )
+        if( sheet->ResolveExcludedFromSim( &copy, aVariantName ) )
             return true;
     }
 
@@ -328,7 +407,7 @@ bool SCH_SHEET_PATH::GetExcludedFromBOM() const
 {
     for( SCH_SHEET* sheet : m_sheets )
     {
-        if( sheet->GetExcludedFromBOM() )
+        if( sheet->ResolveExcludedFromBOM() )
             return true;
     }
 
@@ -348,7 +427,7 @@ bool SCH_SHEET_PATH::GetExcludedFromBOM( const wxString& aVariantName ) const
         SCH_SHEET* sheet = copy.Last();
         copy.pop_back();
 
-        if( sheet->GetExcludedFromBOM( &copy, aVariantName ) )
+        if( sheet->ResolveExcludedFromBOM( &copy, aVariantName ) )
             return true;
     }
 
@@ -360,7 +439,7 @@ bool SCH_SHEET_PATH::GetExcludedFromBoard() const
 {
     for( SCH_SHEET* sheet : m_sheets )
     {
-        if( sheet->GetExcludedFromBoard() )
+        if( sheet->ResolveExcludedFromBoard() )
             return true;
     }
 
@@ -380,7 +459,7 @@ bool SCH_SHEET_PATH::GetExcludedFromBoard( const wxString& aVariantName ) const
         SCH_SHEET* sheet = copy.Last();
         copy.pop_back();
 
-        if( sheet->GetExcludedFromBoard( &copy, aVariantName ) )
+        if( sheet->ResolveExcludedFromBoard( &copy, aVariantName ) )
             return true;
     }
 
@@ -392,7 +471,7 @@ bool SCH_SHEET_PATH::GetDNP() const
 {
     for( SCH_SHEET* sheet : m_sheets )
     {
-        if( sheet->GetDNP() )
+        if( sheet->ResolveDNP() )
             return true;
     }
 
@@ -412,7 +491,7 @@ bool SCH_SHEET_PATH::GetDNP( const wxString& aVariantName ) const
         SCH_SHEET* sheet = copy.Last();
         copy.pop_back();
 
-        if( sheet->GetDNP( &copy, aVariantName ) )
+        if( sheet->ResolveDNP( &copy, aVariantName ) )
             return true;
     }
 
@@ -437,27 +516,24 @@ wxString SCH_SHEET_PATH::PathAsString() const
 
 KIID_PATH SCH_SHEET_PATH::Path() const
 {
-    KIID_PATH path;
-    size_t size = m_sheets.size();
+    return m_path;
+}
 
-    if( m_sheets.empty() )
-        return path;
 
-    if( m_sheets[0]->m_Uuid != niluuid )
+wxString SCH_SHEET_PATH::ComposeRefSuffix() const
+{
+    wxString       suffix;
+    SCH_SHEET_PATH parentPath;
+
+    for( SCH_SHEET* sheet : m_sheets )
     {
-        path.reserve( size );
-        path.push_back( m_sheets[0]->m_Uuid );
-    }
-    else
-    {
-        // Skip the virtual root
-        path.reserve( size - 1 );
+        if( !sheet->IsVirtualRootSheet() )
+            suffix << sheet->GetRefSuffix( parentPath );
+
+        parentPath.push_back( sheet );
     }
 
-    for( size_t i = 1; i < size; i++ )
-        path.push_back( m_sheets[i]->m_Uuid );
-
-    return path;
+    return suffix;
 }
 
 
@@ -504,9 +580,15 @@ wxString SCH_SHEET_PATH::PathHumanReadable( bool aUseShortRootName,
             loopStart = startIdx;
     }
 
+    SCH_SHEET_PATH parentPath;
+
+    for( size_t i = 0; i < loopStart && i < size(); ++i )
+        parentPath.push_back( at( i ) );
+
     for( unsigned i = loopStart; i < size(); i++ )
     {
-        wxString sheetName = at( i )->GetField( FIELD_T::SHEET_NAME )->GetShownText( false );
+        wxString sheetName = at( i )->GetField( FIELD_T::SHEET_NAME )->GetShownText( &parentPath, FOR_GUI );
+        parentPath.push_back( at( i ) );
 
         if( aEscapeSheetNames )
             sheetName = EscapeString( sheetName, CTX_NETNAME );
@@ -534,21 +616,18 @@ void SCH_SHEET_PATH::UpdateAllScreenReferences() const
                         || aItem->Type() == SCH_SHAPE_T );
             } );
 
-    std::optional<wxString> variantName;
-    const SCHEMATIC* schematic = LastScreen()->Schematic();
-
-    if( schematic )
-        variantName = schematic->GetCurrentVariant();
-
     for( SCH_ITEM* item : items )
     {
         if( item->Type() == SCH_SYMBOL_T )
         {
             SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
 
-            symbol->GetField( FIELD_T::REFERENCE )->SetText( symbol->GetRef( this ) );
+            // GetBaseRef() and GetUnitSelection() are O(1) via the symbol's instance path index.
+            // Bypass SCH_FIELD::SetText so a display refresh does not invalidate connectivity
+            SCH_FIELD* reference = symbol->GetField( FIELD_T::REFERENCE );
+            reference->EDA_TEXT::SetText( symbol->GetBaseRef( this ).Strip( wxString::both ) );
             symbol->SetUnit( symbol->GetUnitSelection( this ) );
-            LastScreen()->Update( item, false );
+            LastScreen()->UpdateDisplayBounds( item );
         }
         else if( item->Type() == SCH_GLOBAL_LABEL_T )
         {
@@ -564,7 +643,7 @@ void SCH_SHEET_PATH::UpdateAllScreenReferences() const
                     label->AutoplaceFields( LastScreen(), AUTOPLACE_AUTO );
 
                 intersheetRefs->SetVisible( label->Schematic()->Settings().m_IntersheetRefsShow );
-                LastScreen()->Update( intersheetRefs );
+                LastScreen()->UpdateDisplayBounds( intersheetRefs );
             }
         }
         else if( item->Type() == SCH_SHAPE_T )
@@ -576,19 +655,16 @@ void SCH_SHEET_PATH::UpdateAllScreenReferences() const
 }
 
 
-static bool matchesSymbolFilter( const wxString& aReference, SYMBOL_FILTER aSymbolFilter )
+static bool matchesSymbolFilter( SCH_SYMBOL* aSymbol, const SCH_SHEET_PATH& aSheetPath, SYMBOL_FILTER aSymbolFilter )
 {
-    bool isPowerSymbol = !aReference.IsEmpty() && aReference[0] == wxT( '#' );
+    if( aSymbolFilter == SYMBOL_FILTER_ALL )
+        return true;
 
-    switch( aSymbolFilter )
-    {
-    case SYMBOL_FILTER_POWER: return isPowerSymbol;
+    // A # reference still marks virtual symbols that lack the power flag, as in legacy libraries
+    const wxString ref = aSymbol->GetRef( &aSheetPath );
+    const bool     isPseudoSymbol = aSymbol->IsPower() || ( !ref.IsEmpty() && ref[0] == wxT( '#' ) );
 
-    case SYMBOL_FILTER_ALL: return true;
-
-    case SYMBOL_FILTER_NON_POWER:
-    default: return !isPowerSymbol;
-    }
+    return aSymbolFilter == SYMBOL_FILTER_POWER ? isPseudoSymbol : !isPseudoSymbol;
 }
 
 
@@ -608,7 +684,7 @@ void SCH_SHEET_PATH::AppendSymbol( SCH_REFERENCE_LIST& aReferences, SCH_SYMBOL* 
 {
     // Skip pseudo-symbols, which have a reference starting with #.  This mainly
     // affects power symbols.
-    if( matchesSymbolFilter( aSymbol->GetRef( this ), aSymbolFilter ) )
+    if( matchesSymbolFilter( aSymbol, *this, aSymbolFilter ) )
     {
         if( aSymbol->GetLibSymbolRef() || aForceIncludeOrphanSymbols )
         {
@@ -634,9 +710,7 @@ void SCH_SHEET_PATH::GetMultiUnitSymbols( SCH_MULTI_UNIT_REFERENCE_MAP& aRefList
 void SCH_SHEET_PATH::AppendMultiUnitSymbol( SCH_MULTI_UNIT_REFERENCE_MAP& aRefList, SCH_SYMBOL* aSymbol,
                                             SYMBOL_FILTER aSymbolFilter ) const
 {
-    // Skip pseudo-symbols, which have a reference starting with #.  This mainly
-    // affects power symbols.
-    if( !matchesSymbolFilter( aSymbol->GetRef( this ), aSymbolFilter ) )
+    if( !matchesSymbolFilter( aSymbol, *this, aSymbolFilter ) )
         return;
 
     LIB_SYMBOL* symbol = aSymbol->GetLibSymbolRef().get();
@@ -651,7 +725,8 @@ void SCH_SHEET_PATH::AppendMultiUnitSymbol( SCH_MULTI_UNIT_REFERENCE_MAP& aRefLi
         if( reference_str[reference_str.Len() - 1] == '?' )
             return;
 
-        aRefList[reference_str].AddItem( schReference );
+        // Each channel of a reused sheet is its own package
+        aRefList[schReference.GetComposedRef()].AddItem( schReference );
     }
 }
 
@@ -792,8 +867,8 @@ void SCH_SHEET_PATH::SetPageNumber( const wxString& aPageNumber )
 }
 
 
-void SCH_SHEET_PATH::AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPath,
-                                            const wxString& aProjectName )
+void SCH_SHEET_PATH::AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPath, const wxString& aProjectName,
+                                            const SCH_SHEET_LIST* aSourceSheets )
 {
     wxCHECK( !aProjectName.IsEmpty(), /* void */ );
 
@@ -803,6 +878,12 @@ void SCH_SHEET_PATH::AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPa
     // Prefix the new hierarchical path.
     newSheetPath = newSheetPath + currentSheetPath;
 
+    // A loaded root takes the new sheet's UUID, so only the path below it can name a source instance
+    KIID_PATH below = Path();
+
+    if( !below.empty() )
+        below.erase( below.begin() );
+
     for( SCH_ITEM* item : LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
     {
         SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
@@ -811,9 +892,14 @@ void SCH_SHEET_PATH::AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPa
 
         SCH_SYMBOL_INSTANCE newSymbolInstance;
 
-        if( symbol->GetInstance( newSymbolInstance, Path(), true ) )
+        if( symbol->GetInstance( newSymbolInstance, Path(), true )
+                || ( !below.empty() && symbol->GetInstance( newSymbolInstance, below, true ) ) )
         {
             newSymbolInstance.m_ProjectName = aProjectName;
+
+            if( aSourceSheets )
+                stripRefSuffix( newSymbolInstance.m_Reference,
+                                aSourceSheets->SourceRefSuffix( *symbol, newSymbolInstance.m_Path ) );
 
             // Use an existing symbol instance for this path if it exists.
             newSymbolInstance.m_Path = newSheetPath.Path();
@@ -825,6 +911,11 @@ void SCH_SHEET_PATH::AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPa
 
             // Use the first symbol instance if any symbol instance data exists.
             newSymbolInstance = symbol->GetInstances()[0];
+
+            if( aSourceSheets )
+                stripRefSuffix( newSymbolInstance.m_Reference,
+                                aSourceSheets->SourceRefSuffix( *symbol, newSymbolInstance.m_Path ) );
+
             newSymbolInstance.m_Path = newSheetPath.Path();
             symbol->AddHierarchicalReference( newSymbolInstance );
         }
@@ -838,6 +929,27 @@ void SCH_SHEET_PATH::AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPa
             newSymbolInstance.m_Reference = symbol->GetField( FIELD_T::REFERENCE )->GetText();
             newSymbolInstance.m_Unit = symbol->GetUnit();
             symbol->AddHierarchicalReference( newSymbolInstance );
+        }
+    }
+
+    // Rule area instances exist only where a variant does, so an unmatched path gets none rather than another's
+    for( SCH_ITEM* item : LastScreen()->Items().OfType( SCH_RULE_AREA_T ) )
+    {
+        SCH_RULE_AREA* ruleArea = static_cast<SCH_RULE_AREA*>( item );
+
+        for( const SCH_RULE_AREA_INSTANCE& instance : ruleArea->GetInstances() )
+        {
+            bool matches = below.empty() ? instance.m_Path.size() == 1 || instance.m_Path.EndsWith( Path() )
+                                         : instance.m_Path.EndsWith( below );
+
+            if( matches )
+            {
+                SCH_RULE_AREA_INSTANCE newInstance = instance;
+                newInstance.m_Path = newSheetPath.Path();
+                newInstance.m_ProjectName = aProjectName;
+                ruleArea->AddInstance( newInstance );
+                break;
+            }
         }
     }
 }
@@ -888,15 +1000,13 @@ void SCH_SHEET_PATH::CheckForMissingSymbolInstances( const wxString& aProjectNam
 
             // Legacy schematics that are not shared do not contain separate instance data.
             // The symbol reference and unit are saved in the reference field and unit entries.
-            if( ( LastScreen()->GetRefCount() <= 1 ) &&
-                ( LastScreen()->GetFileFormatVersionAtLoad() <= 20200310 ) )
+            if( !IsSharedPath() && ( LastScreen()->GetFileFormatVersionAtLoad() <= 20200310 ) )
             {
                 SCH_FIELD* refField = symbol->GetField( FIELD_T::REFERENCE );
-                symbolInstance.m_Reference = refField->GetShownText( this, true );
+                symbolInstance.m_Reference = refField->GetText();
                 symbolInstance.m_Unit = symbol->GetUnit();
 
-                wxLogTrace( traceSchSheetPaths,
-                           "  Legacy format: Using reference '%s' from field, unit %d",
+                wxLogTrace( traceSchSheetPaths, "  Legacy format: Using reference '%s' from field, unit %d",
                            symbolInstance.m_Reference, symbolInstance.m_Unit );
             }
             else if( !symbol->GetInstances().empty() )
@@ -996,6 +1106,24 @@ void SCH_SHEET_PATH::MakeFilePathRelativeToParentSheet()
                      "\n    sheet '%s' file name '%s'." ),
                 screen->GetFileName(), parentScreen->GetFileName(), PathHumanReadable(),
                 Last()->GetFileName() );
+}
+
+
+bool SCH_SHEET_PATH::IsSharedPath() const
+{
+    SCH_SHEET_PATH tmp = *this;
+
+    while( !tmp.empty() )
+    {
+        wxCHECK2( tmp.LastScreen(), continue );
+
+        if( tmp.LastScreen()->GetRefCount() > 1 )
+            return true;
+
+        tmp.pop_back();
+    }
+
+    return false;
 }
 
 
@@ -1294,6 +1422,9 @@ SCH_ITEM* SCH_SHEET_LIST::ResolveItem( const KIID& aID, SCH_SHEET_PATH* aPathOut
 
 SCH_ITEM* SCH_SHEET_PATH::ResolveItem( const KIID& aID ) const
 {
+    if( !LastScreen() )
+        return nullptr;
+
     for( SCH_ITEM* aItem : LastScreen()->Items() )
     {
         if( aItem->m_Uuid == aID )
@@ -1317,7 +1448,7 @@ SCH_ITEM* SCH_SHEET_PATH::ResolveItem( const KIID& aID ) const
 }
 
 
-void SCH_SHEET_LIST::FillItemMap( std::map<KIID, EDA_ITEM*>& aMap )
+void SCH_SHEET_LIST::FillItemMap( std::unordered_map<KIID, EDA_ITEM*>& aMap ) const
 {
     for( const SCH_SHEET_PATH& sheet : *this )
     {
@@ -1333,78 +1464,6 @@ void SCH_SHEET_LIST::FillItemMap( std::map<KIID, EDA_ITEM*>& aMap )
                         aMap[ aChild->m_Uuid ] = aChild;
                     },
                     RECURSE_MODE::NO_RECURSE );
-        }
-    }
-}
-
-
-void SCH_SHEET_LIST::AnnotatePowerSymbols()
-{
-    // List of reference for power symbols
-    SCH_REFERENCE_LIST references;
-
-    // Map of locked symbols (not used, but needed by Annotate()
-    SCH_MULTI_UNIT_REFERENCE_MAP lockedSymbols;
-
-    // Build the list of power symbols:
-    for( SCH_SHEET_PATH& sheet : *this )
-    {
-        for( SCH_ITEM* item : sheet.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
-        {
-            SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
-            LIB_SYMBOL* libSymbol = symbol->GetLibSymbolRef().get();
-
-            if( libSymbol && libSymbol->IsPower() )
-            {
-                SCH_REFERENCE schReference( symbol, sheet );
-                references.AddItem( schReference );
-            }
-        }
-    }
-
-    // Find duplicate, and silently clear annotation of duplicate
-    std::map<wxString, int> ref_list;   // stores the existing references
-
-    for( unsigned ii = 0; ii< references.GetCount(); ++ii )
-    {
-        wxString curr_ref = references[ii].GetRef();
-
-        if( curr_ref.IsEmpty() )
-            continue;
-
-        if( ref_list.find( curr_ref ) == ref_list.end() )
-        {
-            ref_list[curr_ref] = ii;
-            continue;
-        }
-
-        // Possible duplicate, if the ref ends by a number:
-        // (a char cannot be both < '0' and > '9'; the test must be OR to mean "not a digit")
-        if( curr_ref.Last() < '0' || curr_ref.Last() > '9' )
-            continue;   // not annotated
-
-        // Duplicate: clear annotation by removing the number ending the ref
-        while( !curr_ref.IsEmpty() && curr_ref.Last() >= '0' && curr_ref.Last() <= '9' )
-            curr_ref.RemoveLast();
-
-        references[ii].SetRef( curr_ref );
-    }
-
-    // Break full symbol reference into name (prefix) and number:
-    // example: IC1 become IC, and 1
-    references.SplitReferences();
-
-    // Ensure all power symbols have the reference starting by '#'
-    // (Not sure this is really useful)
-    for( unsigned ii = 0; ii< references.GetCount(); ++ii )
-    {
-        SCH_REFERENCE& ref_unit = references[ii];
-
-        if( ref_unit.GetRef()[0] != '#' )
-        {
-            wxString new_ref = "#" + ref_unit.GetRef();
-            ref_unit.SetRef( new_ref );
-            ref_unit.SetRefNum( ii );
         }
     }
 }
@@ -1696,11 +1755,65 @@ void SCH_SHEET_LIST::SetInitialPageNumbers()
 }
 
 
-void SCH_SHEET_LIST::AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPath,
-                                            const wxString& aProjectName )
+bool SCH_SHEET_LIST::RepairPageNumbers()
+{
+    // A page number is claimed by the first sheet in the list that uses it.  Any sheet with an
+    // empty page number, or one repeating a number an earlier sheet already claimed, is reassigned
+    // to the lowest unused positive integer.  The stored string is compared as-is, so custom
+    // schemes (e.g. "A", "1.1") are preserved when unique.  Every distinct existing page number is
+    // reserved up front so a reassignment never steals a number a later, non-conflicting sheet
+    // already holds.
+    std::set<wxString> reservedPageIds;
+
+    for( const SCH_SHEET_PATH& instance : *this )
+    {
+        if( instance.Last()->IsVirtualRootSheet() )
+            continue;
+
+        const wxString pageNumber = instance.GetPageNumber();
+
+        if( !pageNumber.IsEmpty() )
+            reservedPageIds.insert( pageNumber );
+    }
+
+    std::set<wxString> assignedPageIds;
+    bool               modified = false;
+    long               nextPage = 1;
+
+    for( SCH_SHEET_PATH& instance : *this )
+    {
+        if( instance.Last()->IsVirtualRootSheet() )
+            continue;
+
+        const wxString pageNumber = instance.GetPageNumber();
+
+        // Keep the first sheet to claim a given page number.
+        if( !pageNumber.IsEmpty() && assignedPageIds.insert( pageNumber ).second )
+            continue;
+
+        wxString pageStr = wxString::Format( wxT( "%ld" ), nextPage );
+
+        while( reservedPageIds.count( pageStr ) || assignedPageIds.count( pageStr ) )
+        {
+            nextPage++;
+            pageStr = wxString::Format( wxT( "%ld" ), nextPage );
+        }
+
+        instance.SetPageNumber( pageStr );
+        assignedPageIds.insert( pageStr );
+        nextPage++;
+        modified = true;
+    }
+
+    return modified;
+}
+
+
+void SCH_SHEET_LIST::AddNewSymbolInstances( const SCH_SHEET_PATH& aPrefixSheetPath, const wxString& aProjectName,
+                                            bool aStripRefSuffixes )
 {
     for( SCH_SHEET_PATH& sheetPath : *this )
-        sheetPath.AddNewSymbolInstances( aPrefixSheetPath, aProjectName );
+        sheetPath.AddNewSymbolInstances( aPrefixSheetPath, aProjectName, aStripRefSuffixes ? this : nullptr );
 }
 
 
@@ -1781,6 +1894,223 @@ void SCH_SHEET_LIST::AddNewSheetInstances( const SCH_SHEET_PATH& aPrefixSheetPat
 }
 
 
+// Units of each package by base, library id and the suffix of the sheet owning it
+using PACKAGE_UNITS = std::map<std::tuple<wxString, wxString, wxString>, std::set<int>>;
+
+
+// Older versions store a package's lowest suffix on every unit, so only a lower suffix can own it
+static std::optional<wxString> claimPackageUnit( PACKAGE_UNITS& aPackages, const std::set<wxString>& aSuffixes,
+                                                 const wxString& aStored, const wxString& aLibId, int aUnit,
+                                                 const wxString& aOwnSuffix )
+{
+    for( const wxString& suffix : aSuffixes )
+    {
+        if( suffix >= aOwnSuffix )
+            break;
+
+        wxString base = aStored;
+
+        if( !suffix.IsEmpty() && !stripRefSuffix( base, suffix ) )
+            continue;
+
+        auto it = aPackages.find( { base, aLibId, suffix } );
+
+        if( it != aPackages.end() && it->second.insert( aUnit ).second )
+            return base;
+    }
+
+    return std::nullopt;
+}
+
+
+void SCH_SHEET_LIST::StripRefSuffixes()
+{
+    struct MULTI_UNIT
+    {
+        SCH_SYMBOL*             symbol;
+        const SCH_SHEET_PATH*   path;
+        wxString                stored;
+        wxString                suffix;
+        int                     unit;
+        std::optional<wxString> ownBase;
+    };
+
+    std::vector<MULTI_UNIT> multiUnits;
+    PACKAGE_UNITS           packages;
+    std::set<wxString>      suffixes;
+
+    for( SCH_SHEET_PATH& path : *this )
+    {
+        const wxString suffix = path.ComposeRefSuffix();
+
+        suffixes.insert( suffix );
+
+        for( SCH_ITEM* item : path.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
+        {
+            SCH_SYMBOL*         symbol = static_cast<SCH_SYMBOL*>( item );
+            SCH_SYMBOL_INSTANCE instance;
+
+            if( !symbol->GetInstance( instance, path.PathRef() ) )
+                continue;
+
+            wxString ref = instance.m_Reference;
+
+            if( symbol->GetUnitCount() > 1 )
+            {
+                std::optional<wxString> ownBase;
+
+                if( suffix.IsEmpty() || stripRefSuffix( ref, suffix ) )
+                {
+                    ownBase = ref;
+                    packages[{ ref, symbol->GetLibId().Format(), suffix }].insert( instance.m_Unit );
+                }
+
+                if( !suffix.IsEmpty() )
+                {
+                    multiUnits.push_back( { symbol, &path, instance.m_Reference, suffix, instance.m_Unit,
+                                            ownBase } );
+                }
+            }
+            else if( stripRefSuffix( ref, suffix ) )
+            {
+                symbol->SetRef( &path, ref );
+            }
+            else if( !suffix.IsEmpty() && !ref.EndsWith( wxS( "?" ) ) )
+            {
+                symbol->SetRefLacksSuffix( path.PathRef() );
+            }
+        }
+    }
+
+    // A package's own strip is only a guess, since U7 on _H2_V stores U7_H2_V on a _V unit too
+    for( const MULTI_UNIT& entry : multiUnits )
+    {
+        if( std::optional<wxString> base = claimPackageUnit( packages, suffixes, entry.stored,
+                                                             entry.symbol->GetLibId().Format(), entry.unit,
+                                                             entry.suffix ) )
+        {
+            entry.symbol->SetRef( entry.path, *base );
+        }
+        else if( entry.ownBase )
+        {
+            entry.symbol->SetRef( entry.path, *entry.ownBase );
+        }
+        else if( !entry.stored.EndsWith( wxS( "?" ) ) )
+        {
+            entry.symbol->SetRefLacksSuffix( entry.path->Path() );
+        }
+    }
+}
+
+
+void SCH_SHEET_LIST::RecoverPackageRefs()
+{
+    struct PENDING
+    {
+        SCH_SYMBOL*           symbol;
+        const SCH_SHEET_PATH* path;
+        wxString              stored;
+        wxString              suffix;
+        int                   unit;
+    };
+
+    std::vector<PENDING> pending;
+    PACKAGE_UNITS        packages;
+    std::set<wxString>   suffixes;
+
+    for( const SCH_SHEET_PATH& path : *this )
+    {
+        const wxString suffix = path.ComposeRefSuffix();
+
+        suffixes.insert( suffix );
+
+        for( SCH_ITEM* item : path.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
+        {
+            SCH_SYMBOL*         symbol = static_cast<SCH_SYMBOL*>( item );
+            SCH_SYMBOL_INSTANCE instance;
+
+            if( symbol->GetUnitCount() < 2 || !symbol->GetInstance( instance, path.PathRef() )
+                || instance.m_Reference.EndsWith( wxS( "?" ) ) )
+            {
+                continue;
+            }
+
+            if( !instance.m_RefLacksSuffix )
+                packages[{ instance.m_Reference, symbol->GetLibId().Format(), suffix }].insert( instance.m_Unit );
+
+            // A stripped unit's own suffix may only end the suffix of a package in another top level sheet
+            if( !suffix.IsEmpty() )
+            {
+                const wxString stored = instance.m_RefLacksSuffix ? instance.m_Reference
+                                                                  : instance.m_Reference + suffix;
+
+                pending.push_back( { symbol, &path, stored, suffix, instance.m_Unit } );
+            }
+        }
+    }
+
+    for( const PENDING& entry : pending )
+    {
+        if( std::optional<wxString> base = claimPackageUnit( packages, suffixes, entry.stored,
+                                                             entry.symbol->GetLibId().Format(), entry.unit,
+                                                             entry.suffix ) )
+        {
+            // A package on an unsuffixed sheet keeps the stored reference, which SetRef() sees as no change
+            entry.symbol->SetRef( entry.path, *base );
+            entry.symbol->SetRefLacksSuffix( entry.path->Path(), false );
+        }
+    }
+}
+
+
+int SCH_SHEET_LIST::ShareReusedSheetRef( SCH_SYMBOL* aSymbol, const SCH_SHEET_PATH& aSource ) const
+{
+    const wxString base = aSymbol->GetBaseRef( &aSource );
+    const int      unit = aSymbol->GetUnitSelection( &aSource );
+    int            count = 0;
+
+    for( const SCH_SHEET_PATH& path : *this )
+    {
+        if( path.LastScreen() != aSource.LastScreen() || path == aSource )
+            continue;
+
+        aSymbol->SetRef( &path, base );
+        aSymbol->SetUnitSelection( &path, unit );
+        count++;
+    }
+
+    return count;
+}
+
+
+wxString SCH_SHEET_LIST::SourceRefSuffix( const SCH_SYMBOL& aSymbol, const KIID_PATH& aInstancePath ) const
+{
+    // This project's references were stripped when it loaded
+    if( !aSymbol.Schematic() || aSymbol.Schematic()->IsInstancePathInProject( aInstancePath ) )
+        return wxEmptyString;
+
+    const SCH_SHEET_PATH* source = nullptr;
+    size_t                depth = 0;
+
+    // The loaded root takes the new sheet's UUID, so only the path below it can match the source
+    for( const SCH_SHEET_PATH& path : *this )
+    {
+        KIID_PATH below = path.Path();
+
+        if( !below.empty() )
+            below.erase( below.begin() );
+
+        if( ( !source || below.size() > depth ) && aInstancePath.EndsWith( below ) )
+        {
+            source = &path;
+            depth = below.size();
+        }
+    }
+
+    return source ? source->ComposeRefSuffix() : wxString();
+}
+
+
 void SCH_SHEET_LIST::CheckForMissingSymbolInstances( const wxString& aProjectName )
 {
     wxLogTrace( traceSchSheetPaths,
@@ -1846,11 +2176,36 @@ std::optional<SCH_SHEET_PATH> SCH_SHEET_LIST::GetOrdinalPath( const SCH_SCREEN* 
     if( !aScreen )
         return std::nullopt;
 
+    const SCH_SHEET_PATH* ordinal = nullptr;
+    wxString              ordinalPageNumber;
+
     for( const SCH_SHEET_PATH& path: *this )
     {
-        if( path.LastScreen() == aScreen )
-            return std::optional<SCH_SHEET_PATH>( path );
+        if( path.LastScreen() != aScreen )
+            continue;
+
+        wxString pageNumber = path.GetPageNumber();
+
+        if( !ordinal )
+        {
+            ordinal = &path;
+            ordinalPageNumber = pageNumber;
+            continue;
+        }
+
+        int cmp = SCH_SHEET::ComparePageNum( pageNumber, ordinalPageNumber );
+
+        // This list tie-breaks equal page numbers on the canvas position of the sheet symbols,
+        // so deferring to its order would let a move rewrite the reference designators
+        if( cmp < 0 || ( cmp == 0 && path.Path() < ordinal->Path() ) )
+        {
+            ordinal = &path;
+            ordinalPageNumber = pageNumber;
+        }
     }
+
+    if( ordinal )
+        return std::optional<SCH_SHEET_PATH>( *ordinal );
 
     return std::nullopt;
 }

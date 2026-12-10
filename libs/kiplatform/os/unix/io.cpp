@@ -14,8 +14,8 @@
 * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
 * General Public License for more details.
 *
-* You should have received a copy of the GNU General Public License along
-* with this program.  If not, see <http://www.gnu.org/licenses/>.
+* You should have received a copy of the GNU General Public License
+* along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include <kiplatform/io.h>
@@ -192,7 +192,11 @@ bool KIPLATFORM::IO::FlushToDisk( FILE* aFp )
     if( fd < 0 )
         return false;
 
-    return fsync( fd ) == 0;
+    if( fsync( fd ) == 0 )
+        return true;
+
+    // Filesystems that cannot sync (FUSE, 9p, pipes) are not a save failure
+    return errno == EINVAL || errno == ENOTSUP;
 }
 
 

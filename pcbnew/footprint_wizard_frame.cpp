@@ -17,11 +17,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "footprint_wizard_frame.h"
@@ -29,6 +25,7 @@
 #include <wx/listbox.h>
 #include <wx/numformatter.h>
 #include <wx/statline.h>
+#include <wx/textctrl.h>
 #include <wx/tokenzr.h>
 #include <wx/wupdlock.h>
 
@@ -102,14 +99,14 @@ FOOTPRINT_WIZARD_FRAME::FOOTPRINT_WIZARD_FRAME( KIWAY* aKiway, wxWindow* aParent
     SetIcon( icon );
 
     m_currentWizard = nullptr;
+    m_builtFootprint = nullptr;
     m_wizardManager = std::make_unique<FOOTPRINT_WIZARD_MANAGER>();
 
     // Create the GAL canvas.
     // Must be created before calling LoadSettings() that needs a valid GAL canvas
-    PCB_DRAW_PANEL_GAL* gal_drawPanel = new PCB_DRAW_PANEL_GAL( this, -1, wxPoint( 0, 0 ),
-                                                                m_frameSize,
+    PCB_DRAW_PANEL_GAL* gal_drawPanel = new PCB_DRAW_PANEL_GAL( this, -1, wxPoint( 0, 0 ), m_frameSize,
                                                                 GetGalDisplayOptions(),
-                                                                EDA_DRAW_PANEL_GAL::GAL_FALLBACK );
+                                                                EDA_DRAW_PANEL_GAL::GAL_TYPE_MODERN );
     SetCanvas( gal_drawPanel );
 
     SetBoard( new BOARD() );
@@ -193,7 +190,6 @@ FOOTPRINT_WIZARD_FRAME::FOOTPRINT_WIZARD_FRAME( KIWAY* aKiway, wxWindow* aParent
 
     // Switch to the canvas type set in config
     resolveCanvasType();
-    GetCanvas()->SwitchBackend( m_canvasType );
     ActivateGalCanvas();
 
     updateView();
@@ -220,10 +216,8 @@ FOOTPRINT_WIZARD_FRAME::~FOOTPRINT_WIZARD_FRAME()
     if( m_toolManager )
         m_toolManager->DeactivateTool();
 
-    EDA_3D_VIEWER_FRAME* draw3DFrame = Get3DViewerFrame();
-
-    if( draw3DFrame )
-        draw3DFrame->Destroy();
+    if( EDA_3D_VIEWER_FRAME* our3DViewer = GetOur3DViewerFrame() )
+        our3DViewer->Destroy();
 
     // Now this frame can be deleted
 }

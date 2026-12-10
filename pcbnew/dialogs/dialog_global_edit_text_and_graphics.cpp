@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <string_utils.h>
@@ -150,7 +146,7 @@ DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS( PCB_
     m_fontCtrl->RefreshFonts();
 
     m_autoTextThickness->SetIsCheckButton();
-    m_autoTextThickness->SetBitmap( KiBitmapBundle( BITMAPS::edit_cmp_symb_links ) );
+    m_autoTextThickness->SetBitmap( KiBitmapBundle( BITMAPS::link ) );
 
     m_layerFilter->SetBoardFrame( m_parent );
     m_layerFilter->SetLayersHotkeys( false );
@@ -158,7 +154,7 @@ DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS( PCB_
 
     m_LayerCtrl->SetBoardFrame( m_parent );
     m_LayerCtrl->SetLayersHotkeys( false );
-    m_LayerCtrl->SetUndefinedLayerName( INDETERMINATE_ACTION );
+    m_LayerCtrl->SetAllowsIndeterminateState( INDETERMINATE_ACTION );
     m_LayerCtrl->Resync();
 
     m_grid->SetCellHighlightPenWidth( 0 );
@@ -353,11 +349,9 @@ void DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::onTextSize( wxCommandEvent& aEvent )
     if( m_textWidth.IsIndeterminate() || m_textHeight.IsIndeterminate() )
         return;
 
-    int  size = std::min( m_textWidth.GetValue(), m_textHeight.GetValue() );
-    bool bold = ( m_bold->Get3StateValue() == wxCHK_CHECKED );
+    int size = std::min( m_textWidth.GetValue(), m_textHeight.GetValue() );
 
-    m_thickness.SetValue( bold ? GetPenSizeForBold( size )
-                                : GetPenSizeForNormal( size ) );
+    m_thickness.SetValue( GetPenSizeForNormal( size ) );
 }
 
 
@@ -374,8 +368,8 @@ void DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::processItem( BOARD_COMMIT& aCommit, B
 
     if( m_setToSpecifiedValues->GetValue() )
     {
-        if( m_LayerCtrl->GetLayerSelection() != UNDEFINED_LAYER )
-            aItem->SetLayer( ToLAYER_ID( m_LayerCtrl->GetLayerSelection() ) );
+        if( !m_LayerCtrl->IsIndeterminate() )
+            aItem->SetLayer( m_LayerCtrl->GetLayerIDSelection() );
 
         if( text )
         {
@@ -483,7 +477,7 @@ void DIALOG_GLOBAL_EDIT_TEXT_AND_GRAPHICS::visitItem( BOARD_COMMIT& aCommit, BOA
 
     if( m_layerFilterOpt->GetValue() && m_layerFilter->GetLayerSelection() != UNDEFINED_LAYER )
     {
-        if( aItem->GetLayer() != m_layerFilter->GetLayerSelection() )
+        if( aItem->GetLayer() != m_layerFilter->GetLayerIDSelection() )
             return;
     }
 

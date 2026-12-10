@@ -18,11 +18,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <core/kicad_algo.h>
@@ -60,11 +56,36 @@ COMMIT& COMMIT::Stage( EDA_ITEM* aItem, CHANGE_TYPE aChangeType, BASE_SCREEN* aS
 
     wxASSERT( changeType != CHT_MODIFY || ( flags & CHT_DONE ) == 0 );
 
+    auto removeExistingLinesMatchingType =
+        [this, aItem, aScreen]( const CHANGE_TYPE aType )
+        {
+            std::erase_if( m_entries,
+                           [&]( const COMMIT_LINE& line )
+                           {
+                               if( line.m_item == aItem && line.m_screen == aScreen
+                                   && ( line.m_type & CHT_TYPE ) == aType )
+                               {
+                                   delete line.m_copy;
+                                   return true;
+                               }
+
+                               return false;
+                           } );
+        };
+
     switch( changeType )
     {
     case CHT_ADD:
         if( m_addedItems.find( { aItem, aScreen } ) != m_addedItems.end() )
             break;
+
+        // Guard against code that removes and then re-adds items during the same commit.
+        // Tuning patterns, for example, can add and then remove the baseline segment.
+        if( m_deletedItems.erase( { aItem, aScreen } ) )
+        {
+            removeExistingLinesMatchingType( CHT_REMOVE );
+            return *this;
+        }
 
         makeEntry( aItem, CHT_ADD | flags, nullptr, aScreen );
         break;
@@ -72,6 +93,19 @@ COMMIT& COMMIT::Stage( EDA_ITEM* aItem, CHANGE_TYPE aChangeType, BASE_SCREEN* aS
     case CHT_REMOVE:
         if( m_deletedItems.find( { aItem, aScreen } ) != m_deletedItems.end() )
             break;
+
+        // Guard against code that adds and then removes items during the same commit.
+        // Tuning patterns, for example, can add and then remove the baseline segment.
+        if( m_addedItems.erase( { aItem, aScreen } ) )
+        {
+            removeExistingLinesMatchingType( CHT_ADD );
+            return *this;
+        }
+
+        // Generator children can be inserted as CHT_MODIFY but then removed by the generator
+        // itself as part of its property-changed listener.
+        if( m_changedItems.erase( { aItem, aScreen } ) )
+            removeExistingLinesMatchingType( CHT_MODIFY );
 
         makeEntry( aItem, CHT_REMOVE | flags, makeImage( aItem ), aScreen );
 
@@ -89,6 +123,9 @@ COMMIT& COMMIT::Stage( EDA_ITEM* aItem, CHANGE_TYPE aChangeType, BASE_SCREEN* aS
 
         if( m_changedItems.find( { undoItem, aScreen } ) != m_changedItems.end() )
             break;
+
+        if( m_deletedItems.erase( { aItem, aScreen } ) )
+            removeExistingLinesMatchingType( CHT_REMOVE );
 
         makeEntry( undoItem, CHT_MODIFY | flags, makeImage( undoItem ), aScreen );
         break;
@@ -145,7 +182,7 @@ void COMMIT::Unstage( EDA_ITEM* aItem, BASE_SCREEN* aScreen )
                        if( line.m_item == aItem && line.m_screen == aScreen )
                        {
                            // Only new items which have never been committed can be unstaged
-                           wxASSERT( line.m_item->IsNew() );
+                           wxASSERT( ( line.m_type & CHT_TYPE ) == CHT_ADD );
 
                            // Also drop the key from the lookup sets; otherwise the freed pointer
                            // lingers there and a later Stage() of an item reusing that address
@@ -161,6 +198,33 @@ void COMMIT::Unstage( EDA_ITEM* aItem, BASE_SCREEN* aScreen )
 
                        return false;
                    } );
+
+    // Otherwise a later item allocated at the same address is taken as already added
+    m_addedItems.erase( { aItem, aScreen } );
+}
+
+
+void COMMIT::Unmodify( EDA_ITEM* aItem, BASE_SCREEN* aScreen )
+{
+    auto changedIt = m_changedItems.find( { aItem, aScreen } );
+
+    if( changedIt == m_changedItems.end() )
+        return;
+
+    std::erase_if( m_entries,
+                   [&]( COMMIT_LINE& line )
+                   {
+                       if( line.m_item == aItem && line.m_screen == aScreen
+                           && ( line.m_type & CHT_TYPE ) == CHT_MODIFY )
+                       {
+                           delete line.m_copy;
+                           return true;
+                       }
+
+                       return false;
+                   } );
+
+    m_changedItems.erase( changedIt );
 }
 
 

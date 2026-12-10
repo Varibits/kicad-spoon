@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -270,7 +266,7 @@ struct DT_ZONE
     int cachedFillByteLen = 0; ///< Raw bytes between style block and trailer in inter-zone gap
     int cachedFillRecordCount = 0; ///< Cached-fill record count when payload is 23-byte aligned
     int boardClearance = 0; ///< Raw board-clearance field from zone trailer
-    int zoneId = -1;       ///< Raw per-zone id from zone trailer (matches DipXML CopperPour@Id)
+    int zoneId = -1;       ///< Raw per-zone id from zone trailer (matches DipXML CopperPour\@Id)
     int smdSpokeMode = -1; ///< Raw SMD_Spoke enum from zone trailer
     int smdSpokeWidth = 0; ///< Raw SMD_SpokeWidth from zone trailer
     uint8_t viaDirect = 0; ///< Raw ViaDirect flag from zone trailer

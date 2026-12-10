@@ -14,8 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * https://www.gnu.org/licenses/gpl-3.0.en.html
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <boost/test/unit_test.hpp>
@@ -40,7 +39,7 @@
 void boost_test_inject_committed_net_chain( CONNECTION_GRAPH& aGraph,
                                             std::unique_ptr<SCH_NETCHAIN> aChain )
 {
-    aGraph.m_committedNetChains.push_back( std::move( aChain ) );
+    aGraph.m_netChains->m_committedNetChains.push_back( std::move( aChain ) );
 }
 
 

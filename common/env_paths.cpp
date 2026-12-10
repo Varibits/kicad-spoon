@@ -16,8 +16,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <env_paths.h>
@@ -146,6 +146,47 @@ wxString NormalizePath( const wxFileName& aFilePath, const ENV_VAR_MAP* aEnvVars
         return NormalizePath( aFilePath, aEnvVars, aProject->GetProjectPath() );
     else
         return NormalizePath( aFilePath, aEnvVars, "" );
+}
+
+
+wxString MakeRelativePath( const wxString& aPath, const wxString& aBaseDir )
+{
+    wxFileName fn( aPath );
+    wxFileName base = wxFileName::DirName( aBaseDir );
+
+    if( aBaseDir.IsEmpty() || !fn.IsAbsolute() || !base.IsAbsolute() )
+        return aPath;
+
+    if( wxFileName::DirName( aPath ).SameAs( base ) )
+        return wxS( "." );
+
+    if( !fn.MakeRelativeTo( base.GetPath() ) )
+        return aPath;
+
+    return fn.GetFullPath( wxPATH_UNIX );
+}
+
+
+wxString NormalizePathForProject( const wxString& aPath, const ENV_VAR_MAP* aEnvVars,
+                                  const wxString& aProjectPath, bool aAllowParentDirs )
+{
+    wxFileName fn( aPath );
+
+    if( !fn.IsAbsolute() )
+        return aPath;
+
+    wxString relPath = MakeRelativePath( aPath, aProjectPath );
+
+    if( relPath != aPath && relPath != wxS( ".." ) && !relPath.StartsWith( wxS( "../" ) ) )
+        return relPath;
+
+    // A "../" path only survives moving the project together with its surroundings
+    wxString envPath = NormalizePath( fn, aEnvVars, wxEmptyString );
+
+    if( envPath != fn.GetFullPath() || !aAllowParentDirs )
+        return envPath;
+
+    return relPath;
 }
 
 

@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -30,13 +26,19 @@
 
 #include <wx/mimetype.h>
 #include <wx/dir.h>
+#include <wx/stdpaths.h>
+#include <wx/utils.h>
+
+#include <filesystem>
 
 #include <pgm_base.h>
+#include <kiplatform/io.h>
 #include <confirm.h>
 #include <core/arraydim.h>
 #include <gestfich.h>
 #include <string_utils.h>
 #include <launch_ext.h>
+#include <paths.h>
 #include "wx/tokenzr.h"
 #include <richio.h>
 #include <sexpr/sexpr.h>
@@ -45,12 +47,17 @@
 #include <wx/wfstream.h>
 #include <wx/fs_zip.h>
 #include <wx/zipstrm.h>
+#include <wx/tarstrm.h>
+#include <wx/zstream.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <system_error>
 #include <unordered_set>
+#include <vector>
 #include <core/kicad_algo.h>
+#include <paths.h>
 
 void QuoteString( wxString& string )
 {
@@ -74,7 +81,7 @@ wxString FindKicadFile( const wxString& shortname )
     if( wxFileExists( fullFileName ) )
         return fullFileName;
 
-    if( wxGetEnv( wxT( "KICAD_RUN_FROM_BUILD_DIR" ), nullptr ) )
+    if( PATHS::RunningFromBuildDir() )
     {
         wxFileName buildDir( Pgm().GetExecutablePath(), shortname );
 
@@ -131,7 +138,6 @@ wxString FindKicadFile( const wxString& shortname )
         wxT( "Contents/Applications/pcbnew.app/Contents/MacOS/" ),
         wxT( "Contents/Applications/eeschema.app/Contents/MacOS/" ),
         wxT( "Contents/Applications/gerbview.app/Contents/MacOS/" ),
-        wxT( "Contents/Applications/bitmap2component.app/Contents/MacOS/" ),
         wxT( "Contents/Applications/pcb_calculator.app/Contents/MacOS/" ),
         wxT( "Contents/Applications/pl_editor.app/Contents/MacOS/" ),
 #else
@@ -274,6 +280,105 @@ int ExecuteFile( const wxString& aEditorName, const wxString& aFileName, wxProce
     msg.Printf( _( "Command '%s' could not be found." ), fullEditorName );
     DisplayErrorMessage( nullptr, msg );
     return -1;
+}
+
+
+#ifdef __WXMSW__
+static const wxChar PATH_LIST_SEPARATOR = wxT( ';' );
+#else
+static const wxChar PATH_LIST_SEPARATOR = wxT( ':' );
+#endif
+
+
+// Windows spells it "Path", so reuse that spelling rather than hand the child two keys
+static wxString& envPathEntry( wxEnvVariableHashMap& aEnv )
+{
+#ifdef __WXMSW__
+    for( auto& [name, value] : aEnv )
+    {
+        if( name.CmpNoCase( wxS( "PATH" ) ) == 0 )
+            return value;
+    }
+#endif
+
+    return aEnv[wxS( "PATH" )];
+}
+
+
+#if !defined( __WXMSW__ ) && !defined( __WXMAC__ )
+// Symlinks are resolved so /bin and /usr/bin match on merged-usr systems
+static wxString normalizedDir( const wxString& aPath )
+{
+    std::error_code       ec;
+    std::filesystem::path resolved =
+            std::filesystem::weakly_canonical( std::filesystem::path( aPath.utf8_str().data() ), ec );
+
+    if( ec )
+        return aPath;
+
+    return wxString::FromUTF8( resolved.string().c_str() );
+}
+
+
+static bool pathListContains( const wxString& aPathList, const wxString& aDir )
+{
+    wxString          dir = normalizedDir( aDir );
+    wxStringTokenizer tokenizer( aPathList, PATH_LIST_SEPARATOR, wxTOKEN_STRTOK );
+
+    while( tokenizer.HasMoreTokens() )
+    {
+        if( normalizedDir( tokenizer.GetNextToken() ) == dir )
+            return true;
+    }
+
+    return false;
+}
+#endif
+
+
+int ExecuteCommandThroughShell( const wxString& aCommand, wxProcess* aProcess )
+{
+    wxExecuteEnv env;
+    wxGetEnvMap( &env.env );
+
+    // On Unix only add directories missing from PATH so a KiCad in /usr/bin cannot reorder the user's PATH
+    wxString&             pathList = envPathEntry( env.env );
+    std::vector<wxString> dirs = PATHS::GetToolDirectories( PATHS::GetExecutableDir() );
+
+    for( auto it = dirs.rbegin(); it != dirs.rend(); ++it )
+    {
+#if defined( __WXMSW__ ) || defined( __WXMAC__ )
+        // Bundled tools must win over anything earlier on PATH
+        pathList = pathList.IsEmpty() ? *it : *it + PATH_LIST_SEPARATOR + pathList;
+#else
+        if( !pathListContains( pathList, *it ) )
+            pathList = pathList.IsEmpty() ? *it : *it + PATH_LIST_SEPARATOR + pathList;
+#endif
+    }
+
+#ifdef __WXMSW__
+    // The array form of wxExecute is unusable with cmd.exe. wx joins the argv elements back into a
+    // single command line, wrapping any element containing spaces in double quotes and escaping
+    // embedded quotes with backslashes. cmd.exe does not understand backslash-escaped quotes and
+    // applies its own quote-stripping rules to the /c argument, which mangles absolute paths that
+    // contain spaces or quotes. Build the command line ourselves and let cmd.exe's /s rule strip
+    // exactly the outer quote pair, passing everything between through verbatim. /d disables any
+    // AutoRun registry commands so job execution is not machine-dependent.
+    wxString shellCmd = wxS( "cmd.exe /d /s /c \"" ) + aCommand + wxS( "\"" );
+
+    return static_cast<int>( wxExecute( shellCmd, wxEXEC_SYNC, aProcess, &env ) );
+#else
+    // Invoke /bin/sh -c so glob expansion, pipes, and other shell features work. The string form of
+    // wxExecute would call execvp() directly, bypassing the shell. Hold the wchar buffers in named
+    // locals so the argv pointers stay valid on wxUSE_UNICODE_UTF8 builds where wc_str() is a temp.
+    wxWCharBuffer shell = wxString( wxS( "/bin/sh" ) ).wc_str();
+    wxWCharBuffer flag = wxString( wxS( "-c" ) ).wc_str();
+    wxWCharBuffer command = aCommand.wc_str();
+
+    const wchar_t* argv[] = { shell.data(), flag.data(), command.data(), nullptr };
+
+    return static_cast<int>( wxExecute( argv, wxEXEC_SYNC, aProcess, &env ) );
+#endif
 }
 
 
@@ -687,8 +792,194 @@ bool AddDirectoryToZip( wxZipOutputStream& aZip, const wxString& aSourceDir, wxS
 
 namespace
 {
+struct ARCHIVE_SOURCE
+{
+    wxString m_path;
+    wxString m_name;
+    wxString m_key;
+    bool     m_isDirectory;
+};
 
-std::filesystem::path toFsPath( const wxString& aPath )
+
+bool collectArchiveSources( const wxString& aSourceDir, const wxString& aParent,
+                            DIR_LOOP_GUARD& aGuard, std::vector<ARCHIVE_SOURCE>& aSources )
+{
+    wxDir dir( aSourceDir );
+
+    if( !dir.IsOpened() )
+        return false;
+
+    wxString name;
+    bool     cont = dir.GetFirst( &name, wxEmptyString, wxDIR_DEFAULT );
+
+    while( cont )
+    {
+        wxString path = wxFileName( aSourceDir, name ).GetFullPath();
+        wxString relative = aParent.IsEmpty() ? name : aParent + wxS( "/" ) + name;
+        bool     isDirectory = wxDirExists( path );
+        wxString key = relative + ( isDirectory ? wxS( "/" ) : wxS( "" ) );
+        aSources.push_back( { path, relative, key, isDirectory } );
+
+        if( isDirectory )
+        {
+            if( !aGuard.ShouldDescend( path ) || !collectArchiveSources( path, relative, aGuard, aSources ) )
+                return false;
+        }
+
+        cont = dir.GetNext( &name );
+    }
+
+    return true;
+}
+
+
+bool writeArchiveContents( wxArchiveOutputStream& aArchive, const std::vector<ARCHIVE_SOURCE>& aSources )
+{
+    for( const ARCHIVE_SOURCE& source : aSources )
+    {
+        if( source.m_isDirectory )
+        {
+            if( !aArchive.PutNextDirEntry( source.m_name ) )
+                return false;
+
+            continue;
+        }
+
+        wxFFileInputStream input( source.m_path );
+        wxFileOffset       expectedLength = input.IsOk() ? input.GetLength() : wxInvalidOffset;
+
+        if( !input.IsOk() || !aArchive.PutNextEntry( source.m_name, wxDateTime::Now(), expectedLength ) )
+            return false;
+
+        input.Read( aArchive );
+
+        if( input.TellI() != expectedLength || !aArchive.IsOk() || aArchive.GetLastError() != wxSTREAM_NO_ERROR
+            || !aArchive.CloseEntry() )
+            return false;
+    }
+
+    return true;
+}
+} // namespace
+
+
+bool WriteDirectoryArchive( const wxString& aSourceDir, wxOutputStream& aOut,
+                            ARCHIVE_FORMAT aFormat, const wxString& aTopDir )
+{
+    if( !aOut.IsOk() || !wxDirExists( aSourceDir ) )
+        return false;
+
+    DIR_LOOP_GUARD               guard( aSourceDir );
+    std::vector<ARCHIVE_SOURCE> sources;
+
+    if( !guard.IsRooted() || !collectArchiveSources( aSourceDir, aTopDir, guard, sources ) )
+        return false;
+
+    std::sort( sources.begin(), sources.end(), []( const ARCHIVE_SOURCE& a, const ARCHIVE_SOURCE& b )
+    {
+        return a.m_key < b.m_key;
+    } );
+
+    if( aFormat == ARCHIVE_FORMAT::TGZ )
+    {
+        wxZlibOutputStream gzip( aOut, -1, wxZLIB_GZIP );
+        wxTarOutputStream  archive( gzip, wxTAR_PAX, wxConvUTF8 );
+        bool ok = ( aTopDir.IsEmpty() || archive.PutNextDirEntry( aTopDir ) )
+                  && writeArchiveContents( archive, sources );
+        bool archiveOk = archive.IsOk() && archive.GetLastError() == wxSTREAM_NO_ERROR;
+        bool archiveClosed = archive.Close();
+        bool gzipClosed = gzip.Close();
+        return ok && archiveOk && archiveClosed && gzipClosed && aOut.IsOk();
+    }
+
+    wxZipOutputStream archive( aOut );
+    bool ok = ( aTopDir.IsEmpty() || archive.PutNextDirEntry( aTopDir ) )
+              && writeArchiveContents( archive, sources );
+    bool archiveOk = archive.IsOk() && archive.GetLastError() == wxSTREAM_NO_ERROR;
+    bool archiveClosed = archive.Close();
+    return ok && archiveOk && archiveClosed && aOut.IsOk();
+}
+
+
+bool WriteDirectoryArchive( const wxString& aSourceDir, const wxString& aArchive,
+                            ARCHIVE_FORMAT aFormat, const wxString& aTopDir, wxString* aError,
+                            const ARCHIVE_STREAM_FACTORY& aOpen )
+{
+    wxString tempPath;
+    wxString error;
+    FILE*    fp = KIPLATFORM::IO::OpenUniqueSiblingTempFile( aArchive, wxS( "wb" ), &tempPath, &error );
+
+    if( !fp )
+    {
+        if( aError )
+            *aError = error.IsEmpty() ? _( "Cannot create temporary archive file" ) : error;
+
+        return false;
+    }
+
+    // Use a large I/O buffer for cloud-synced folders
+    // See KIPLATFORM::IO::CLOUD_SYNC_BUFFER_SIZE
+    setvbuf( fp, nullptr, _IOFBF, KIPLATFORM::IO::CLOUD_SYNC_BUFFER_SIZE );
+
+    bool ok = false;
+
+    {
+        wxFFile file( fp );
+
+        try
+        {
+            std::unique_ptr<wxOutputStream> output = aOpen ? aOpen( file )
+                                                           : std::make_unique<wxFFileOutputStream>( file );
+
+            if( output )
+                ok = WriteDirectoryArchive( aSourceDir, *output, aFormat, aTopDir );
+        }
+        catch( const std::exception& exception )
+        {
+            ok = false;
+            error = wxString::FromUTF8( exception.what() );
+        }
+
+        bool  writeOk = ok;
+        bool  streamError = file.Error();
+        FILE* raw = file.Detach();
+        bool  flushed = KIPLATFORM::IO::FlushToDisk( raw );
+        bool  closed = fclose( raw ) == 0;
+        ok = writeOk && !streamError && flushed && closed;
+
+        if( !writeOk || streamError )
+        {
+            if( error.IsEmpty() )
+                error = _( "Write error" );
+        }
+        else if( !flushed || !closed )
+        {
+            error = _( "Cannot flush or close temporary file" );
+        }
+    }
+
+    if( ok )
+    {
+        ok = KIPLATFORM::IO::CommitTempFile( tempPath, aArchive, &error );
+
+        if( !ok && error.IsEmpty() )
+            error = _( "Cannot replace archive" );
+    }
+
+    if( !ok && wxFileExists( tempPath ) )
+    {
+        if( !wxRemoveFile( tempPath ) )
+            error += _( "\nCannot remove temporary archive file" );
+    }
+
+    if( aError )
+        *aError = error;
+
+    return ok;
+}
+
+
+std::filesystem::path ToFsPath( const wxString& aPath )
 {
 #ifdef __WXMSW__
     return std::filesystem::path( std::wstring( aPath.wc_str() ) );
@@ -696,6 +987,58 @@ std::filesystem::path toFsPath( const wxString& aPath )
     return std::filesystem::path( aPath.utf8_string() );
 #endif
 }
+
+
+wxString FromFsPath( const std::filesystem::path& aPath )
+{
+#ifdef __WXMSW__
+    return wxString( aPath.wstring() );
+#else
+    std::u8string utf8 = aPath.u8string();
+    return wxString::FromUTF8( reinterpret_cast<const char*>( utf8.data() ), utf8.size() );
+#endif
+}
+
+
+SCOPED_TEMP_PATH::~SCOPED_TEMP_PATH()
+{
+    if( wxDirExists( m_path ) )
+        wxFileName::Rmdir( m_path, wxPATH_RMDIR_RECURSIVE );
+    else if( wxFileExists( m_path ) )
+        wxRemoveFile( m_path );
+}
+
+
+bool SCOPED_TEMP_PATH::MakeFile( const wxString& aPrefix )
+{
+    m_path = wxFileName::CreateTempFileName( aPrefix );
+    return !m_path.IsEmpty();
+}
+
+
+bool SCOPED_TEMP_PATH::MakeDirectory( const wxString& aPrefix, int aPermissions )
+{
+    SCOPED_TEMP_PATH tempFile;
+
+    if( !tempFile.MakeFile( aPrefix ) || !wxRemoveFile( tempFile.Path() ) )
+        return false;
+
+    wxString path = tempFile.Path();
+
+    // Stop owning the name before mkdir so a collision is never removed.
+    tempFile.m_path.clear();
+
+    // Non-recursive creation rejects an existing file, directory or symlink.
+    if( !wxFileName::Mkdir( path, aPermissions, 0 ) )
+        return false;
+
+    m_path = path;
+    return true;
+}
+
+
+namespace
+{
 
 
 // Best-effort canonicalisation.  Empty path means "couldn't resolve"
@@ -729,23 +1072,17 @@ bool isAncestorOrSame( const std::filesystem::path& aAncestor,
 }
 
 
-// Shared traverser for CollectFilesLoopSafe / CollectSubdirsLoopSafe.  Records
-// files, directories, or both into @p aOutput while deduplicating visited
-// directories by canonical path so recursive symlinks terminate.
+// records files dirs or both into aOutput loop-safe via DIR_LOOP_GUARD
 class LOOP_SAFE_COLLECTOR : public wxDirTraverser
 {
 public:
     LOOP_SAFE_COLLECTOR( wxArrayString& aOutput, const wxString& aRoot, bool aCollectFiles,
                          bool aCollectDirs ) :
             m_output( aOutput ),
-            m_root( canonicalPath( toFsPath( aRoot ) ) ),
+            m_guard( aRoot, DIR_LOOP_POLICY::BLOCK_ROOT_ESCAPE ),
             m_collectFiles( aCollectFiles ),
             m_collectDirs( aCollectDirs )
     {
-        m_visited.reserve( 256 );
-
-        if( !m_root.empty() )
-            m_visited.insert( m_root.generic_string() );
     }
 
     wxDirTraverseResult OnFile( const wxString& aFilename ) override
@@ -758,39 +1095,7 @@ public:
 
     wxDirTraverseResult OnDir( const wxString& aDirname ) override
     {
-        const std::filesystem::path raw = toFsPath( aDirname );
-
-        // Fast path: a real (non-symlink) subdir can't introduce a cycle by
-        // itself, so skip the per-component weakly_canonical and use the
-        // string-only lexically_normal as the dedup key.  Cold-cache walks
-        // of large model libraries pay one lstat per dir instead of one per
-        // path component.
-        std::error_code ec;
-        const bool isLink = std::filesystem::is_symlink( raw, ec );
-
-        std::filesystem::path key;
-
-        if( isLink && !ec )
-        {
-            const std::filesystem::path canon = canonicalPath( raw );
-
-            if( canon.empty() )
-                return wxDIR_IGNORE;
-
-            // Refuse to escape the scan tree.  Stops Wine 'dosdevices/z: -> /'
-            // and similar root-escape symlinks from walking the whole disk
-            // before the visited-set catches the eventual re-entry.
-            if( !m_root.empty() && isAncestorOrSame( canon, m_root ) )
-                return wxDIR_IGNORE;
-
-            key = canon;
-        }
-        else
-        {
-            key = raw.lexically_normal();
-        }
-
-        if( !m_visited.insert( key.generic_string() ).second )
+        if( !m_guard.ShouldDescend( aDirname ) )
             return wxDIR_IGNORE;
 
         if( m_collectDirs )
@@ -800,11 +1105,10 @@ public:
     }
 
 private:
-    wxArrayString&                  m_output;
-    std::filesystem::path           m_root;
-    bool                            m_collectFiles;
-    bool                            m_collectDirs;
-    std::unordered_set<std::string> m_visited;
+    wxArrayString& m_output;
+    DIR_LOOP_GUARD m_guard;
+    bool           m_collectFiles;
+    bool           m_collectDirs;
 };
 
 
@@ -821,6 +1125,65 @@ void traverseLoopSafe( const wxString& aRoot, wxArrayString& aOutput, bool aColl
 }
 
 }  // namespace
+
+
+DIR_LOOP_GUARD::DIR_LOOP_GUARD( const wxString& aRoot, DIR_LOOP_POLICY aPolicy ) :
+        m_root( canonicalPath( ToFsPath( aRoot ) ) ),
+        m_policy( aPolicy )
+{
+    m_visited.reserve( 256 );
+
+    if( !m_root.empty() )
+        m_visited.insert( m_root.generic_string() );
+}
+
+
+bool DIR_LOOP_GUARD::ShouldDescend( const wxString& aDir )
+{
+    const std::filesystem::path raw = ToFsPath( aDir );
+    std::filesystem::path       key;
+
+    if( m_policy == DIR_LOOP_POLICY::CONFINE_TO_ROOT )
+    {
+        // confine fears any resolution outside the subtree so resolve every candidate
+        // a symlinked ancestor could otherwise smuggle an ordinary looking child out
+        const std::filesystem::path canon = canonicalPath( raw );
+
+        if( canon.empty() )
+            return false;
+
+        if( !m_root.empty() && !isAncestorOrSame( m_root, canon ) )
+            return false;
+
+        key = canon;
+    }
+    else
+    {
+        // escape only fears an upward link a real subdir cant be an ancestor of root
+        // so skip the per-component resolve and canonicalize actual links only
+        std::error_code ec;
+        const bool      isLink = std::filesystem::is_symlink( raw, ec );
+
+        if( isLink && !ec )
+        {
+            const std::filesystem::path canon = canonicalPath( raw );
+
+            if( canon.empty() )
+                return false;
+
+            if( !m_root.empty() && isAncestorOrSame( canon, m_root ) )
+                return false;
+
+            key = canon;
+        }
+        else
+        {
+            key = raw.lexically_normal();
+        }
+    }
+
+    return m_visited.insert( key.generic_string() ).second;
+}
 
 
 void CollectFilesLoopSafe( const wxString& aRoot, wxArrayString& aFiles, const wxString& aFileSpec,

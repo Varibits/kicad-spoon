@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
@@ -26,12 +22,14 @@
 
 #include <wx/debug.h>
 
+#include <base_units.h>
 #include <settings/app_settings.h>
 #include <eda_shape.h>
 #include <tool/edit_points.h>
 #include <view/view_controls.h>
 
 class COMMIT;
+class REFERENCE_IMAGE;
 class SHAPE_POLY_SET;
 
 /**
@@ -100,6 +98,14 @@ public:
                              std::vector<EDA_ITEM*>& aUpdatedItems ) = 0;
 
     /**
+     * Whether UpdateItem() writes every point back, so one call applies all of them.
+     *
+     * A caller holding several moved points can then call it once instead of once per point.
+     * A behavior whose branches each handle one point must leave this false.
+     */
+    virtual bool UpdateItemAppliesAllPoints() const { return false; }
+
+    /**
      * Get the 45-degree constrainer for the item, when the given point is moved.
      * Return std::nullopt if not, and the caller can decide.
      *
@@ -163,6 +169,12 @@ public:
     static void UpdateOutlineFromPoints( SHAPE_POLY_SET& aOutline, const EDIT_POINT& aEditedPoint,
                                          EDIT_POINTS& aPoints );
 
+    /**
+     * Remove the zero length segments left by an edit, unless that would strip the outline
+     * down to something that is no longer a polygon.
+     */
+    static void RemoveNullSegmentsIfPolygonSurvives( SHAPE_POLY_SET& aOutline );
+
     void MakePoints( EDIT_POINTS& aPoints ) override
     {
         BuildForPolyOutline( aPoints, m_polygon );
@@ -179,6 +191,8 @@ public:
     {
         UpdateOutlineFromPoints( m_polygon, aEditedPoint, aPoints );
     }
+
+    bool UpdateItemAppliesAllPoints() const override { return true; }
 
     void FinalizeItem( EDIT_POINTS& aPoints, COMMIT& aCommit ) override;
 
@@ -210,6 +224,10 @@ public:
 
     bool UpdatePoints( EDIT_POINTS& aPoints ) override
     {
+        // Normalize can fold the polygon into a rectangle, which needs a different editor
+        if( m_shape.GetShape() != SHAPE_T::POLY )
+            return false;
+
         POLYGON_POINT_EDIT_BEHAVIOR::UpdatePointsFromOutline( m_shape.GetPolyShape(), aPoints );
         return true;
     }
@@ -221,9 +239,11 @@ public:
                 m_shape.GetPolyShape(), aEditedPoint, aPoints );
     }
 
+    bool UpdateItemAppliesAllPoints() const override { return true; }
+
     void FinalizeItem( EDIT_POINTS& aPoints, COMMIT& aCommit ) override
     {
-        m_shape.GetPolyShape().RemoveNullSegments();
+        POLYGON_POINT_EDIT_BEHAVIOR::RemoveNullSegmentsIfPolygonSurvives( m_shape.GetPolyShape() );
     }
 
 private:
@@ -340,17 +360,17 @@ private:
 };
 
 
-/**                                                                                                                   
- * Edit behavior for ELLIPSE and ELLIPSE_ARC shapes.                                                                  
- *                                                                               
- * Closed ellipse: 3 handles (center, major-axis endpoint, minor-axis endpoint).                                      
- * Elliptical arc: 5 handles (the above + arc start + arc end).                  
- *                                                                                                                    
- * Drag semantics:                             
- *  - Center: translate the whole ellipse.                                                                            
- *  - Major-end: set major radius + rotation (rotation follows the drag vector's world angle).                        
+/**
+ * Edit behavior for ELLIPSE and ELLIPSE_ARC shapes.
+ *
+ * Closed ellipse: 3 handles (center, major-axis endpoint, minor-axis endpoint).
+ * Elliptical arc: 5 handles (the above + arc start + arc end).
+ *
+ * Drag semantics:
+ *  - Center: translate the whole ellipse.
+ *  - Major-end: set major radius + rotation (rotation follows the drag vector's world angle).
  *  - Minor-end: set minor radius only (rotation preserved; drag is projected onto the minor axis).
- *  - Arc start/end: set the respective parametric angles.                                                            
+ *  - Arc start/end: set the respective parametric angles.
  */
 class EDA_ELLIPSE_POINT_EDIT_BEHAVIOR : public POINT_EDIT_BEHAVIOR
 {
@@ -389,6 +409,57 @@ private:
 
     /// Inverse: the parametric angle of a world-space point relative to this ellipse.
     EDA_ANGLE parametricAngleOf( const VECTOR2I& aWorldPt ) const;
+};
+
+
+/**
+ * "Standard" reference image editing behavior.
+ *
+ * Works over the #REFERENCE_IMAGE basis of #PCB_REFERENCE_IMAGE and #SCH_BITMAP.
+ *
+ * The corner handles sit on the image's bounding box, because the raster is stored upright and
+ * only turned when it is drawn.  A cardinal rotation puts the box corners on the image corners;
+ * any other angle leaves them on the drawn extent.
+ *
+ * Drag semantics:
+ *  - Corner handles: resize the image.
+ *  - Origin handle: move the transform origin.
+ */
+class REFERENCE_IMAGE_POINT_EDIT_BEHAVIOR : public POINT_EDIT_BEHAVIOR
+{
+    enum REFIMG_POINTS
+    {
+        REFIMG_TOP_LEFT,
+        REFIMG_TOP_RIGHT,
+        REFIMG_BOT_RIGHT,
+        REFIMG_BOT_LEFT,
+        REFIMG_ORIGIN,
+        REFIMG_ROTATION,
+
+        REFIMG_MAX_POINTS,
+    };
+
+public:
+    /**
+     * @param aImage the image to edit.
+     * @param aMinSize the smallest width and height the image may be scaled to, in IU.
+     */
+    REFERENCE_IMAGE_POINT_EDIT_BEHAVIOR( REFERENCE_IMAGE& aImage, int aMinSize ) :
+            m_image( aImage ),
+            m_minSize( aMinSize )
+    {
+    }
+
+    void MakePoints( EDIT_POINTS& aPoints ) override;
+
+    bool UpdatePoints( EDIT_POINTS& aPoints ) override;
+
+    void UpdateItem( const EDIT_POINT& aEditedPoint, EDIT_POINTS& aPoints, COMMIT& aCommit,
+                     std::vector<EDA_ITEM*>& aUpdatedItems ) override;
+
+private:
+    REFERENCE_IMAGE& m_image;
+    int              m_minSize;
 };
 
 
@@ -434,7 +505,8 @@ class EDA_ARC_POINT_EDIT_BEHAVIOR : public POINT_EDIT_BEHAVIOR
 {
 public:
     EDA_ARC_POINT_EDIT_BEHAVIOR( EDA_SHAPE& aArc, const ARC_EDIT_MODE& aArcEditMode,
-                                 KIGFX::VIEW_CONTROLS& aViewContols );
+                                 KIGFX::VIEW_CONTROLS& aViewContols,
+                                 const EDA_IU_SCALE& aIuScale );
 
     void MakePoints( EDIT_POINTS& aPoints ) override;
 
@@ -458,7 +530,31 @@ private:
     // The arc edit mode, which is injected from the editor
     const ARC_EDIT_MODE&  m_arcEditMode;
     KIGFX::VIEW_CONTROLS& m_viewControls;
+    // IU scale of the owning editor, used to derive the minimum arc radius
+    const EDA_IU_SCALE&   m_iuScale;
 };
 
 
 ARC_EDIT_MODE IncrementArcEditMode( ARC_EDIT_MODE aMode );
+
+
+namespace KI_ARC_EDIT
+{
+/**
+ * Move an arc endpoint around the existing center, pulling the opposite
+ * endpoint along to keep the radius.  The radius floor is 1 mil in
+ * @p aIuScale's units, so callers pass their own scale to avoid snapping
+ * small arcs up to the PCB minimum.  Exposed for unit testing.
+ */
+void EditArcEndpointKeepCenter( EDA_SHAPE& aArc, const VECTOR2I& aCenter, const VECTOR2I& aStart,
+                                const VECTOR2I& aMid, const VECTOR2I& aEnd, const VECTOR2I& aCursor,
+                                const EDA_IU_SCALE& aIuScale );
+
+/**
+ * Move the mid point of an arc while keeping the center, rotating the
+ * endpoints onto the new radius.  See EditArcEndpointKeepCenter for @p aIuScale.
+ */
+void EditArcMidKeepCenter( EDA_SHAPE& aArc, const VECTOR2I& aCenter, const VECTOR2I& aStart,
+                           const VECTOR2I& aMid, const VECTOR2I& aEnd, const VECTOR2I& aCursor,
+                           const EDA_IU_SCALE& aIuScale );
+} // namespace KI_ARC_EDIT

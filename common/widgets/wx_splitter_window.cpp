@@ -14,14 +14,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <widgets/wx_splitter_window.h>
+
+#include <algorithm>
 
 
 bool WX_SPLITTER_WINDOW::OnSashPositionChange( int newSashPosition )
@@ -39,6 +37,9 @@ bool WX_SPLITTER_WINDOW::OnSashPositionChange( int newSashPosition )
     if( totalSize - newSashPosition < m_minSecondPane )
         return false;
 
+    if( m_firstPaneFloor >= 0 )
+        m_firstPaneFloor = ToDIP( newSashPosition );
+
     return true;
 }
 
@@ -47,8 +48,10 @@ void WX_SPLITTER_WINDOW::OnSize( wxSizeEvent& aEvent )
 {
     wxSplitterWindow::OnSize( aEvent );
 
-    if( GetSashPosition() < m_minFirstPane )
-        SetSashPosition( m_minFirstPane );
+    int firstPaneMin = m_firstPaneFloor >= 0 ? std::max( m_minFirstPane, FromDIP( m_firstPaneFloor ) ) : m_minFirstPane;
+
+    if( GetSashPosition() < firstPaneMin )
+        SetSashPosition( firstPaneMin );
 
     int totalSize;
 

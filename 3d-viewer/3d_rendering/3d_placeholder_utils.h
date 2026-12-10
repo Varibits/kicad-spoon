@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef PLACEHOLDER_3D_UTILS_H
@@ -61,14 +57,15 @@ bool GetExtrusionOutline( const FOOTPRINT* aFootprint, SHAPE_POLY_SET& aOutline,
                           PCB_LAYER_ID aLayerOverride = UNDEFINED_LAYER );
 
 /**
- * Get the pin outline polygons for extruded THT pin rendering.
+ * Get the hole outline polygons for extruded pin rendering.
  *
  * Collects drill hole shapes from all pads with holes, shrunk to ~90% of the
- * drill diameter so pins sit inside the hole.
+ * drill diameter so pins sit inside the hole. Plated holes go to aPinPoly and
+ * NPTH holes go to aPegPoly.
  *
  * @return true if at least one hole polygon was generated.
  */
-bool GetExtrusionPinOutline( const FOOTPRINT* aFootprint, SHAPE_POLY_SET& aPinPoly );
+bool GetExtrusionPinOutlines( const FOOTPRINT* aFootprint, SHAPE_POLY_SET& aPinPoly, SHAPE_POLY_SET& aPegPoly );
 
 EXTRUSION_MATERIAL_PROPS GetMaterialProps( EXTRUSION_MATERIAL aMaterial, const SFVEC3F& aDiffuse );
 

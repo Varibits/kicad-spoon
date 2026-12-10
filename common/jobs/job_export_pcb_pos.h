@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef JOB_EXPORT_PCB_POS_H
@@ -53,6 +53,22 @@ public:
         CSV,
         GERBER
     };
+
+    /**
+     * The footprint selection filters that may be applied while generating position data.
+     */
+    enum class FILTER
+    {
+        SMD_ONLY,
+        EXCLUDE_TH,
+        EXCLUDE_DNP,
+        EXCLUDE_BOM
+    };
+
+    /**
+     * @return true if @a aFormat honours @a aFilter when choosing the footprints to export.
+     */
+    static bool FormatSupportsFilter( FORMAT aFormat, FILTER aFilter );
 
 public:
     wxString m_filename;

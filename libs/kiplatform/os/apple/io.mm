@@ -13,8 +13,8 @@
 * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
 * General Public License for more details.
 *
-* You should have received a copy of the GNU General Public License along
-* with this program.  If not, see <http://www.gnu.org/licenses/>.
+* You should have received a copy of the GNU General Public License
+* along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include <kiplatform/io.h>
@@ -223,7 +223,10 @@ bool KIPLATFORM::IO::FlushToDisk( FILE* aFp )
     if( fcntl( fd, F_FULLFSYNC ) == 0 )
         return true;
 
-    return fsync( fd ) == 0;
+    if( fsync( fd ) == 0 )
+        return true;
+
+    return errno == EINVAL || errno == ENOTSUP;
 }
 
 

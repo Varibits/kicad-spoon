@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -30,8 +26,11 @@
 #ifndef TREEPRJ_FRAME_H
 #define TREEPRJ_FRAME_H
 
+#include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <future>
@@ -41,15 +40,22 @@
 #include <wx/timer.h>
 #include <wx/treebase.h>
 
+#include <dialogs/git/git_status_entries.h>
 #include <git/kicad_git_common.h>
+#include <git/kigit_failure.h>
+#include <mdw/client/mdw_client_types.h>
+#include <mdw/client/mdw_op.h>
+#include <mdw/mdw_claim_text.h>
 #include "tree_file_type.h"
 
 
+class MDW_SOURCE;
 class KICAD_MANAGER_FRAME;
+class KIGIT_QUERY;
 class PROJECT_TREE_ITEM;
 class PROJECT_TREE;
 
-/** PROJECT_TREE_PANE
+/**
  * Window to display the tree files
  */
 class PROJECT_TREE_PANE : public wxSashLayoutWindow
@@ -78,20 +84,28 @@ public:
      */
     void EmptyTreePrj();
 
+    /**
+     * Give a running background git operation a chance to finish, asking the user
+     * to keep waiting or abandon. Call before the owning project is unloaded.
+     */
+    void WaitForGitOperations();
+
+    /// The type the tree gives aPath by its extension, UNKNOWN for one it does not list
+    static TREE_FILE_TYPE FileType( const wxString& aPath );
+
 protected:
     static wxString GetFileExt( TREE_FILE_TYPE type );
 
     /**
-     * Function GetSelectedData
-     * return the item data from item currently selected (highlighted)
-     * Note this is not necessary the "clicked" item,
-     * because when expanding, collapsing an item this item is not selected
+     * Return the item data from item currently selected (highlighted)
+     *
+     * @note This is not necessary the "clicked" item. When expanding and collapsing an item this item
+     *       is not selected.
      */
     std::vector<PROJECT_TREE_ITEM*> GetSelectedData();
 
     /**
-     * Function GetItemIdData
-     * return the item data corresponding to a wxTreeItemId identifier
+     * Return the item data corresponding to a wxTreeItemId identifier.
      * @param  aId = the wxTreeItemId identifier.
      * @return a PROJECT_TREE_ITEM pointer corresponding to item id aId
      */
@@ -113,32 +127,35 @@ private:
      */
     void onRight( wxTreeEvent& Event );
 
+    /// Resolve the selected file's workspace item, then show the context menu, waiting at most a moment
+    void resolveContextMenu();
+    void onMenuLocateTimeout( wxTimerEvent& aEvent );
+
+    void openResolvedMenu();
+
+    void showContextMenu();
+
     /**
-     * Function onOpenSelectedFileWithTextEditor
      * Call the text editor to open the selected file in the tree project
      */
     void onOpenSelectedFileWithTextEditor( wxCommandEvent& event );
 
     /**
-     * Function onDeleteFile
      * Delete the selected file or directory in the tree project
      */
     void onDeleteFile( wxCommandEvent& event );
 
     /**
-     * Function onRenameFile
      * Rename the selected file or directory in the tree project
      */
     void onRenameFile( wxCommandEvent& event );
 
     /**
-     * Function onOpenDirectory
      * Handles the right-click menu for opening a directory in the current system file browser
      */
     void onOpenDirectory( wxCommandEvent& event );
 
     /**
-     * Function onCreateNewDirectory
      * Creates a new subdirectory inside the current kicad project directory the user is
      * prompted to enter a directory name
      */
@@ -163,78 +180,58 @@ private:
 
     /**
      * Initialize a new git repository in the current project directory
-    */
+     */
     void onGitInitializeProject( wxCommandEvent& event );
 
     /**
      * Configure (or change) the default remote on an already-initialized repository
-    */
+     */
     void onGitRemoteSettings( wxCommandEvent& event );
+    void showGitRemoteSettings( const wxString& aExistingURL, const wxString& aUsername, const wxString& aPassword );
 
     /**
-     * Commit the current project saved changes to the git repository
-    */
-    void onGitCommit( wxCommandEvent& event );
-
-    /**
-     * Amend (rewrite) the last commit on the current branch
-    */
-    void onGitAmendCommit( wxCommandEvent& event );
-
-    /**
-     * Pull the latest changes from the git repository
-    */
-    void onGitPullProject( wxCommandEvent& event );
-
-    /**
-     * Push the current project changes to the git repository
-    */
-    void onGitPushProject( wxCommandEvent& event );
+     * Open the advanced Git window on its History page
+     */
+    void onGitHistory( wxCommandEvent& event );
 
     /**
      * Switch to a different branch in the git repository
-    */
+     */
     void onGitSwitchBranch( wxCommandEvent& event );
+    void switchGitBranch( std::shared_ptr<KIGIT_COMMON> aCommon, const wxString& aBranchName, bool aCreate );
+
+    void onShowInWorkspace( wxCommandEvent& aEvent );
+    void onWorkspaceEditing( wxCommandEvent& aEvent );
+
+    /// The source that owns m_menuItem, or null
+    std::shared_ptr<MDW_SOURCE> menuItemSource() const;
 
     /**
-     * Compare the current project to a different branch in the git repository
-    */
-    void onGitCompare( wxCommandEvent& event );
+     * Add the selected files to, or take them out of, the project's ignored files
+     */
+    void onGitIgnore( wxCommandEvent& event );
+
+    /**
+     * Open the project's ignore file, for rules the menu items cannot reach
+     */
+    void onGitEditIgnoreFile( wxCommandEvent& event );
+
+    /**
+     * Build the Ignore submenu for a selection, and remember what its items apply to.
+     *
+     * @param aUsable Receives false when nothing in the submenu would take effect.
+     */
+    wxMenu* buildIgnoreSubmenu( const std::vector<PROJECT_TREE_ITEM*>& aSelection, bool& aUsable );
+
+    /**
+     * Open files in the user's text editor, or explain that none is chosen
+     */
+    void openInTextEditor( const std::vector<wxString>& aFileNames );
 
     /**
      * Remove the git repository from the current project directory
-    */
+     */
     void onGitRemoveVCS( wxCommandEvent& event );
-
-    /**
-     * Add a file to the git index
-    */
-    void onGitAddToIndex( wxCommandEvent& event );
-
-    /**
-     * Remove a file from the git index
-    */
-    void onGitRemoveFromIndex( wxCommandEvent& event );
-
-    /**
-     * Sync the current project with the git repository
-    */
-    void onGitSyncProject( wxCommandEvent& event );
-
-    /**
-     * Fetch the latest changes from the git repository
-    */
-    void onGitFetch( wxCommandEvent& event );
-
-    /**
-     * Resolve conflicts in the git repository
-    */
-    void onGitResolveConflict( wxCommandEvent& event );
-
-    /**
-     * Revert the local repository to the last commit
-    */
-    void onGitRevertLocal( wxCommandEvent& event );
 
     /**
      * Run a selected jobs file
@@ -243,14 +240,14 @@ private:
 
     /**
      * Updates the icons shown in the tree project to reflect the current git status
-    */
+     */
     void updateGitStatusIcons();
 
     /**
      * This is a threaded call that will change the map of git status icons for use in
      *  the main thread
      */
-    void updateGitStatusIconMap();
+    void updateGitStatusIconMap( std::shared_ptr<KIGIT_COMMON> aGitCommon, const wxString& aProjectFullName );
 
     /**
      * Updates the map of the wxtreeitemid to the name of each file for use in the thread
@@ -258,14 +255,26 @@ private:
     void updateTreeCache();
 
     /**
-     * Returns true if the current project has any uncommitted changes
-    */
-    bool hasChangedFiles();
+     * Releases the git repository handle, deferring the free to the orphan registry while a
+     * background git operation still holds the action mutex
+     */
+    void releaseGitRepo();
+
+    /// The current project's git session, created empty on first use.
+    std::shared_ptr<KIGIT_COMMON> gitCommon() const;
+
+    /**
+     * Follow the project's git session with a refresh listener, so operations started from the
+     * version control panel or the advanced window update the tree's icons and branch label.
+     */
+    void syncGitListener();
+
+    git_repository* gitRepo() const;
 
     /**
      * Returns true if the current project has local commits that have not been pushed to the
      * remote repository
-    */
+     */
     bool hasLocalCommits();
 
     /**
@@ -275,10 +284,10 @@ private:
     void shutdownFileWatcher();
 
     /**
-     * Function addItemToProjectTree
      * @brief  Add the file or directory aName to the project tree
      * @param aName = the filename or the directory name to add in tree
      * @param aParent = the wxTreeItemId item where to add sub tree items
+     * @param aProjectNames
      * @param aRecurse = true to add file or subdir names to the current tree item
      *                   false to stop file add.
      * @return the Id for the new tree item
@@ -287,8 +296,7 @@ private:
                                        std::vector<wxString>* aProjectNames, bool aRecurse );
 
     /**
-     * Function findSubdirTreeItem
-     * searches for the item in tree project which is the node of the subdirectory aSubDir
+     * Search for the item in tree project which is the node of the subdirectory \a aSubDir.
      * @param aSubDir = the directory to find in tree
      * @return the opaque reference to the tree item; if not found, return an invalid tree item
      *         so that wxTreeItemId::IsOk() can be used to test the returned value
@@ -304,22 +312,15 @@ private:
 
     void onThemeChanged( wxSysColourChangedEvent &aEvent );
 
-    /**
-     * Returns true if the file has already been added to the repository or
-     * false if it has not been added yet.
-    */
-    bool canFileBeAddedToVCS( const wxString& aFilePath );
-
     void onGitSyncTimer( wxTimerEvent& event );
 
     void onGitStatusTimer( wxTimerEvent& event );
 
     void gitStatusTimerHandler();
 
-    /// Show a short message in the project status bar after a git operation.
-    void showGitFeedback( const wxString& aText );
-
-    void onGitFeedbackTimer( wxTimerEvent& event );
+    /// Background fetches have no window to answer, so each failure goes to the status bar's warnings once,
+    /// and a transfer that succeeds clears them.
+    void reportGitSyncResult( bool aFetched, std::optional<KIGIT_FAILURE> aKind, const wxString& aSummary );
 
 public:
     KICAD_MANAGER_FRAME*    m_Parent;
@@ -334,20 +335,43 @@ private:
     bool                    m_watcherNeedReset; // true if FileWatcherReset() must be called
                                                 // (during an idle time for instance) after
                                                 // the main loop event handler is started
-    int                     m_gitLastError;
     wxString                m_gitCurrentBranchName;
-    wxString                m_gitCurrentUpstream;
     wxTimer                 m_gitSyncTimer;
     wxTimer                 m_gitStatusTimer;
-    wxTimer                 m_gitFeedbackTimer;
     std::future<void>       m_gitSyncTask;
     std::future<void>       m_gitStatusIconTask;
+
+    std::weak_ptr<KIGIT_COMMON> m_gitListenerSession;
+
+    /// Preserve the shortcut targets while the context menu runs its event loop.
+    std::vector<wxString>          m_gitMenuBranches;
+    std::vector<GIT_IGNORE_TARGET> m_gitMenuIgnoreTargets;
+    std::weak_ptr<KIGIT_COMMON>    m_gitMenuSession;
+
+    /// The workspace item of m_menuItemPath, resolved before the context menu opens; empty when not
+    /// managed or not resolved in time.
+    MDW_OP       m_menuItemOp;
+    wxTimer      m_menuLocateWait;
+    wxString     m_menuItemPath;
+    MDW_ITEM_REF m_menuItem;
+
+    /// The claim actions the open context menu offers on m_menuItem, read from the session's lock tracker
+    std::vector<MDW_CLAIM_ACTION> m_menuClaimActions;
+
+    /// Counts right-clicks, so a menu queued for an earlier one does not open
+    unsigned m_menuGeneration = 0;
+
+    /// Owns the branch-switch preflight and suppresses callbacks when the project closes.
+    std::unique_ptr<KIGIT_QUERY> m_branchQuery;
 
     std::mutex                                       m_gitTreeCacheMutex;
     std::unordered_map<wxString, wxTreeItemId>       m_gitTreeCache;
     std::mutex                                       m_gitStatusMutex;
     std::map<wxTreeItemId, KIGIT_COMMON::GIT_STATUS> m_gitStatusIcons;
-    bool                                             m_gitIconsInitialized;
+    std::atomic<bool>                                m_gitIconsInitialized;
+
+    /// Raw status of every file in the last pass, so a change with no tree item still reaches the panels
+    std::map<wxString, unsigned int> m_gitLastStatus;
 
     DECLARE_EVENT_TABLE()
 };

@@ -14,17 +14,14 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <set>
 
 #include <wx/log.h>
 
@@ -35,6 +32,7 @@
 #include <drc/drc_rtree.h>
 #include <drc/drc_engine.h>
 #include <footprint.h>
+#include <footprint_courtyard_index.h>
 #include <lset.h>
 #include <pad.h>
 #include <pcb_track.h>
@@ -59,8 +57,32 @@ bool fromToFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     result->Set(0.0);
     aCtx->Push( result );
 
-    if(!item)
+    if( !item )
         return false;
+
+    if( !argFrom || argFrom->AsString().IsEmpty() )
+    {
+        if( aCtx->HasErrorCallback() )
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing 'from' pad argument (footprint reference designator "
+                                                    "followed by hyphen and pad number) to %s." ),
+                                                 wxT( "fromTo()" ) ) );
+        }
+
+        return false;
+    }
+
+    if( !argTo || argTo->AsString().IsEmpty() )
+    {
+        if( aCtx->HasErrorCallback() )
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing 'to' pad argument (footprint reference designator "
+                                                    "followed by hyphen and pad number) to %s." ),
+                                                 wxT( "fromTo()" ) ) );
+        }
+
+        return false;
+    }
 
     auto ftCache = item->GetBoard()->GetConnectivity()->GetFromToCache();
 
@@ -70,17 +92,12 @@ bool fromToFunc( LIBEVAL::CONTEXT* aCtx, void* self )
         return true;
     }
 
-    if( ftCache->IsOnFromToPath( static_cast<BOARD_CONNECTED_ITEM*>( item ),
-                                 argFrom->AsString(), argTo->AsString() ) )
-    {
+    if( ftCache->IsOnFromToPath( static_cast<BOARD_CONNECTED_ITEM*>( item ), argFrom->AsString(), argTo->AsString() ) )
         result->Set(1.0);
-    }
 
     return true;
 }
 
-
-#define MISSING_LAYER_ARG( f ) wxString::Format( _( "Missing layer name argument to %s." ), f )
 
 static void existsOnLayerFunc( LIBEVAL::CONTEXT* aCtx, void *self )
 {
@@ -98,7 +115,10 @@ static void existsOnLayerFunc( LIBEVAL::CONTEXT* aCtx, void *self )
     if( !arg || arg->AsString().IsEmpty() )
     {
         if( aCtx->HasErrorCallback() )
-            aCtx->ReportError( MISSING_LAYER_ARG( wxT( "existsOnLayer()" ) ) );
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing layer name argument to %s." ),
+                                                 wxT( "existsOnLayer()" ) ) );
+        }
 
         return;
     }
@@ -199,21 +219,39 @@ static void isPlatedFunc( LIBEVAL::CONTEXT* aCtx, void* self )
 bool collidesWithCourtyard( BOARD_ITEM* aItem, std::shared_ptr<SHAPE>& aItemShape,
                             PCBEXPR_CONTEXT* aCtx, FOOTPRINT* aFootprint, PCB_LAYER_ID aSide )
 {
-    SHAPE_POLY_SET footprintCourtyard;
+    const SHAPE_POLY_SET& footprintCourtyard = aFootprint->GetCourtyard( aSide );
 
-    footprintCourtyard = aFootprint->GetCourtyard( aSide );
+    if( footprintCourtyard.OutlineCount() == 0 )
+        return false;
 
-    if( !aItemShape )
+    // Broad phase before the polygon-level Collide, which dominates when a rule tests a
+    // courtyard against many items (intersectsCourtyard('*') over a full board). A bbox miss
+    // cannot collide, so the expensive shape build and Collide are skipped.
+    if( !footprintCourtyard.BBox().Intersects( aItem->GetBoundingBox() ) )
+        return false;
+
+    if( aItemShape )
     {
-        // Since rules are used for zone filling we can't rely on the filled shapes.
-        // Use the zone outline instead.
-        if( ZONE* zone = dynamic_cast<ZONE*>( aItem ) )
-            aItemShape.reset( zone->Outline()->Clone() );
-        else
-            aItemShape = aItem->GetEffectiveShape( aCtx->GetLayer() );
+        return footprintCourtyard.Collide( aItemShape.get() );
     }
+    else if( ZONE* zone = dynamic_cast<ZONE*>( aItem ) )
+    {
+        // Since rules are used for zone filling we can't rely on the filled shapes.  Use the
+        // zone  outline instead.
+        SHAPE_POLY_SET  zoneOutlineStorage;
+        SHAPE_POLY_SET* zoneOutline = &zoneOutlineStorage;
 
-    return footprintCourtyard.Collide( aItemShape.get() );
+        if( zone->GetParentFootprint() )
+            zoneOutlineStorage = zone->GetBoardOutline();
+        else
+            zoneOutline = zone->Outline();
+
+        return footprintCourtyard.Collide( zoneOutline );
+    }
+    else
+    {
+        return footprintCourtyard.Collide( aItem->GetEffectiveShape( aCtx->GetLayer() ).get() );
+    }
 };
 
 
@@ -252,30 +290,46 @@ static bool testFootprintSelector( FOOTPRINT* aFp, const wxString& aSelector )
 }
 
 
-static bool searchFootprints( BOARD* aBoard, const wxString& aArg, PCBEXPR_CONTEXT* aCtx,
-                              const std::function<bool( FOOTPRINT* )>& aFunc )
+/*
+ * Find footprints relevant to a courtyard-intersection predicate.  "A"/"B" resolve to the items
+ * under test; any other selector is matched against the footprints whose courtyard can actually
+ * reach aItem, found via the spatial index rather than a full-board scan.  A footprint the index
+ * skips would fail the same bbox test collidesWithCourtyard() applies, so the result matches a
+ * linear scan.
+ */
+static bool searchFootprintsNearItem( BOARD* aBoard, const wxString& aArg, PCBEXPR_CONTEXT* aCtx,
+                                      BOARD_ITEM* aItem, const std::function<bool( FOOTPRINT* )>& aFunc )
 {
     if( aArg == wxT( "A" ) )
     {
         FOOTPRINT* fp = dynamic_cast<FOOTPRINT*>( aCtx->GetItem( 0 ) );
-
-        if( fp && aFunc( fp ) )
-            return true;
+        return fp && aFunc( fp );
     }
     else if( aArg == wxT( "B" ) )
     {
         FOOTPRINT* fp = dynamic_cast<FOOTPRINT*>( aCtx->GetItem( 1 ) );
-
-        if( fp && aFunc( fp ) )
-            return true;
-    }
-    else for( FOOTPRINT* fp : aBoard->Footprints() )
-    {
-        if( testFootprintSelector( fp, aArg ) && aFunc( fp ) )
-            return true;
+        return fp && aFunc( fp );
     }
 
-    return false;
+    bool found = false;
+
+    // Hold the index alive for the whole query; a concurrent IncrementTimeStamp() may detach the
+    // board's copy while we iterate.
+    std::shared_ptr<const FOOTPRINT_COURTYARD_INDEX> index = aBoard->GetFootprintCourtyardIndex();
+
+    index->QueryOverlapping( aItem->GetBoundingBox(),
+            [&]( FOOTPRINT* fp ) -> bool
+            {
+                if( testFootprintSelector( fp, aArg ) && aFunc( fp ) )
+                {
+                    found = true;
+                    return false;
+                }
+
+                return true;
+            } );
+
+    return found;
 }
 
 
@@ -308,35 +362,49 @@ static void intersectsCourtyardFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     result->SetDeferredEval(
             [item, arg, context]() -> double
             {
-                BOARD*                 board = item->GetBoard();
+                BOARD*         board = item->GetBoard();
+                bool           transient = ( item->GetFlags() & ROUTER_TRANSIENT ) != 0;
+                const wxString selector = arg->AsString();
+
+                // Whole-predicate memo: the same condition repeated across many rules resolves
+                // in O(1) here instead of re-scanning every footprint.  "A"/"B" select the other
+                // item of the current pair rather than a board-wide set, so they cannot be keyed
+                // by item alone (and touch only one footprint anyway); skip the memo for those.
+                bool memoize = !transient && selector != wxT( "A" ) && selector != wxT( "B" );
+
+                ITEM_SELECTOR_LAYER_CACHE_KEY rkey{ item, selector, context->GetLayer(),
+                                                    context->GetConstraint() };
+                bool whole = false;
+
+                if( memoize && board->m_IntersectsCourtyardResultCache.Get( rkey, whole ) )
+                    return whole ? 1.0 : 0.0;
+
                 std::shared_ptr<SHAPE> itemShape;
 
-                if( searchFootprints( board, arg->AsString(), context,
+                bool res = searchFootprintsNearItem( board, selector, context, item,
                         [&]( FOOTPRINT* fp )
                         {
-                            PTR_PTR_CACHE_KEY key = { fp, item };
+                            // The item's shape depends on the layer, so a layer-less key keeps whichever
+                            // layer a worker thread evaluated first
+                            PTR_PTR_LAYER_CACHE_KEY key = { fp, item, context->GetLayer() };
+                            bool                    cached = false;
 
-                            if( ( item->GetFlags() & ROUTER_TRANSIENT ) == 0 )
-                            {
-                                std::shared_lock<std::shared_mutex> readLock( board->m_CachesMutex );
+                            if( !transient && board->m_IntersectsCourtyardCache.Get( key, cached ) )
+                                return cached;
 
-                                auto i = board->m_IntersectsCourtyardCache.find( key );
-
-                                if( i != board->m_IntersectsCourtyardCache.end() )
-                                    return i->second;
-                            }
-
-                            bool res = collidesWithCourtyard( item, itemShape, context, fp, F_Cu )
+                            bool hit = collidesWithCourtyard( item, itemShape, context, fp, F_Cu )
                                     || collidesWithCourtyard( item, itemShape, context, fp, B_Cu );
 
-                            if( ( item->GetFlags() & ROUTER_TRANSIENT ) == 0 )
-                            {
-                                std::unique_lock<std::shared_mutex> cacheLock( board->m_CachesMutex );
-                                board->m_IntersectsCourtyardCache[ key ] = res;
-                            }
+                            if( !transient )
+                                board->m_IntersectsCourtyardCache.Set( key, hit );
 
-                            return res;
-                        } ) )
+                            return hit;
+                        } );
+
+                if( memoize )
+                    board->m_IntersectsCourtyardResultCache.Set( rkey, res );
+
+                if( res )
                 {
                     return 1.0;
                 }
@@ -372,41 +440,45 @@ static void intersectsFrontCourtyardFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     result->SetDeferredEval(
             [item, arg, context]() -> double
             {
-                BOARD*                 board = item->GetBoard();
+                BOARD*         board = item->GetBoard();
+                bool           transient = ( item->GetFlags() & ROUTER_TRANSIENT ) != 0;
+                const wxString selector = arg->AsString();
+
+                // See intersectsCourtyard: "A"/"B" are pair-relative and not memoizable here.
+                bool memoize = !transient && selector != wxT( "A" ) && selector != wxT( "B" );
+
+                ITEM_SELECTOR_LAYER_CACHE_KEY rkey{ item, selector, context->GetLayer(),
+                                                    context->GetConstraint() };
+                bool whole = false;
+
+                if( memoize && board->m_IntersectsFCourtyardResultCache.Get( rkey, whole ) )
+                    return whole ? 1.0 : 0.0;
+
                 std::shared_ptr<SHAPE> itemShape;
 
-                if( searchFootprints( board, arg->AsString(), context,
+                bool res = searchFootprintsNearItem( board, selector, context, item,
                         [&]( FOOTPRINT* fp )
                         {
-                            PTR_PTR_CACHE_KEY key = { fp, item };
+                            PTR_PTR_LAYER_CACHE_KEY key = { fp, item, context->GetLayer() };
+                            bool                    cached = false;
 
-                            if( ( item->GetFlags() & ROUTER_TRANSIENT ) == 0 )
-                            {
-                                std::shared_lock<std::shared_mutex> readLock( board->m_CachesMutex );
-
-                                auto i = board->m_IntersectsFCourtyardCache.find( key );
-
-                                if( i != board->m_IntersectsFCourtyardCache.end() )
-                                    return i->second;
-                            }
+                            if( !transient && board->m_IntersectsFCourtyardCache.Get( key, cached ) )
+                                return cached;
 
                             PCB_LAYER_ID layerId = fp->IsFlipped() ? B_Cu : F_Cu;
 
-                            bool res = collidesWithCourtyard( item, itemShape, context, fp, layerId );
+                            bool hit = collidesWithCourtyard( item, itemShape, context, fp, layerId );
 
-                            if( ( item->GetFlags() & ROUTER_TRANSIENT ) == 0 )
-                            {
-                                std::unique_lock<std::shared_mutex> writeLock( board->m_CachesMutex );
-                                board->m_IntersectsFCourtyardCache[ key ] = res;
-                            }
+                            if( !transient )
+                                board->m_IntersectsFCourtyardCache.Set( key, hit );
 
-                            return res;
-                        } ) )
-                {
-                    return 1.0;
-                }
+                            return hit;
+                        } );
 
-                return 0.0;
+                if( memoize )
+                    board->m_IntersectsFCourtyardResultCache.Set( rkey, res );
+
+                return res ? 1.0 : 0.0;
             } );
 }
 
@@ -437,41 +509,45 @@ static void intersectsBackCourtyardFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     result->SetDeferredEval(
             [item, arg, context]() -> double
             {
-                BOARD*                 board = item->GetBoard();
+                BOARD*         board = item->GetBoard();
+                bool           transient = ( item->GetFlags() & ROUTER_TRANSIENT ) != 0;
+                const wxString selector = arg->AsString();
+
+                // See intersectsCourtyard: "A"/"B" are pair-relative and not memoizable here.
+                bool memoize = !transient && selector != wxT( "A" ) && selector != wxT( "B" );
+
+                ITEM_SELECTOR_LAYER_CACHE_KEY rkey{ item, selector, context->GetLayer(),
+                                                    context->GetConstraint() };
+                bool whole = false;
+
+                if( memoize && board->m_IntersectsBCourtyardResultCache.Get( rkey, whole ) )
+                    return whole ? 1.0 : 0.0;
+
                 std::shared_ptr<SHAPE> itemShape;
 
-                if( searchFootprints( board, arg->AsString(), context,
+                bool res = searchFootprintsNearItem( board, selector, context, item,
                         [&]( FOOTPRINT* fp )
                         {
-                            PTR_PTR_CACHE_KEY key = { fp, item };
+                            PTR_PTR_LAYER_CACHE_KEY key = { fp, item, context->GetLayer() };
+                            bool                    cached = false;
 
-                            if( ( item->GetFlags() & ROUTER_TRANSIENT ) == 0 )
-                            {
-                                std::shared_lock<std::shared_mutex> readLock( board->m_CachesMutex );
+                            if( !transient && board->m_IntersectsBCourtyardCache.Get( key, cached ) )
+                                return cached;
 
-                                auto i = board->m_IntersectsBCourtyardCache.find( key );
+                            PCB_LAYER_ID layerId = fp->IsFlipped() ? F_Cu : B_Cu;
 
-                                if( i != board->m_IntersectsBCourtyardCache.end() )
-                                    return i->second;
-                            }
+                            bool hit = collidesWithCourtyard( item, itemShape, context, fp, layerId );
 
-                                PCB_LAYER_ID layerId = fp->IsFlipped() ? F_Cu : B_Cu;
+                            if( !transient )
+                                board->m_IntersectsBCourtyardCache.Set( key, hit );
 
-                                bool res = collidesWithCourtyard( item, itemShape, context, fp, layerId );
+                            return hit;
+                        } );
 
-                            if( ( item->GetFlags() & ROUTER_TRANSIENT ) == 0 )
-                            {
-                                std::unique_lock<std::shared_mutex> writeLock( board->m_CachesMutex );
-                                board->m_IntersectsBCourtyardCache[ key ] = res;
-                            }
+                if( memoize )
+                    board->m_IntersectsBCourtyardResultCache.Set( rkey, res );
 
-                            return res;
-                        } ) )
-                {
-                    return 1.0;
-                }
-
-                return 0.0;
+                return res ? 1.0 : 0.0;
             } );
 }
 
@@ -488,10 +564,10 @@ static SHAPE_POLY_SET getDeflatedZoneOutline( BOARD* aBoard, ZONE* aArea )
     }
 
     // Cache miss - compute deflated outline
-    SHAPE_POLY_SET areaOutline = aArea->Outline()->CloneDropTriangulation();
+    SHAPE_POLY_SET areaOutline = aArea->GetBoardOutline();
     areaOutline.ClearArcs();
-    areaOutline.Deflate( aBoard->GetDesignSettings().GetDRCEpsilon(),
-                         CORNER_STRATEGY::ALLOW_ACUTE_CORNERS, ARC_LOW_DEF );
+    areaOutline.Deflate( aBoard->GetDesignSettings().GetDRCEpsilon(), CORNER_STRATEGY::ALLOW_ACUTE_CORNERS,
+                         ARC_LOW_DEF );
 
     // Store in cache
     {
@@ -503,7 +579,7 @@ static SHAPE_POLY_SET getDeflatedZoneOutline( BOARD* aBoard, ZONE* aArea )
 }
 
 
-bool collidesWithArea( BOARD_ITEM* aItem, PCB_LAYER_ID aLayer, PCBEXPR_CONTEXT* aCtx, ZONE* aArea )
+bool collidesWithArea( BOARD_ITEM* aItem, PCB_LAYER_ID aLayer, PCBEXPR_CONTEXT* aCtx, ZONE* aArea, bool aForKeepout )
 {
     BOARD* board = aArea->GetBoard();
     BOX2I  areaBBox = aArea->GetBoundingBox();
@@ -578,23 +654,45 @@ bool collidesWithArea( BOARD_ITEM* aItem, PCB_LAYER_ID aLayer, PCBEXPR_CONTEXT* 
 
         return false;
     }
-
-    if( aItem->Type() == PCB_ZONE_T )
+    else if( aItem->Type() == PCB_ZONE_T )
     {
         ZONE* zone = static_cast<ZONE*>( aItem );
 
-        if( !zone->IsFilled() )
-            return false;
-
-        DRC_RTREE* zoneRTree = board->m_CopperZoneRTreeCache[ zone ].get();
-
-        if( zoneRTree )
+        if( aForKeepout )
         {
-            if( zoneRTree->QueryColliding( areaBBox, &areaOutline, aLayer ) )
-                return true;
-        }
+            if( !zone->IsFilled() )
+                return false;
 
-        return false;
+            if( DRC_RTREE* zoneRTree = board->GetCopperZoneRTree( zone ) )
+            {
+                if( zoneRTree->QueryColliding( areaBBox, &areaOutline, aLayer ) )
+                    return true;
+            }
+            else
+            {
+                std::unique_ptr<DRC_RTREE> rtree = std::make_unique<DRC_RTREE>();
+                rtree->Insert( zone, aLayer, CLEARANCE_CONSTRAINT );
+                rtree->Build();
+
+                if( rtree->QueryColliding( areaBBox, &areaOutline, aLayer ) )
+                    return true;
+            }
+
+            return false;
+        }
+        else
+        {
+            SHAPE_POLY_SET  zonePolyStorage;
+            SHAPE_POLY_SET* zonePoly = &zonePolyStorage;
+
+            // GetBoardOutline() is expensive.  Only use it where we have to.
+            if( zone->GetParentFootprint() )
+                zonePolyStorage = zone->GetBoardOutline();
+            else
+                zonePoly = zone->Outline();
+
+            return areaOutline.Collide( zonePoly );
+        }
     }
     else
     {
@@ -621,13 +719,13 @@ bool searchAreas( BOARD* aBoard, const wxString& aArg, PCBEXPR_CONTEXT* aCtx,
     {
         KIID target( aArg );
 
-        // Use the board's item-by-ID cache for O(1) lookup instead of O(n) iteration.
-        // The cache includes both board zones and zones inside footprints.
-        const auto& cache = aBoard->GetItemByIdCache();
-        auto        it = cache.find( target );
+        // Resolve through the board's item index: it re-binds stale entries and includes
+        // both board zones and zones inside footprints. In the normal path, it gives
+        // an O(1) lookup for the item by its UUID.
+        BOARD_ITEM* item = aBoard->ResolveItem( target, true );
 
-        if( it != cache.end() && it->second->Type() == PCB_ZONE_T )
-            return aFunc( static_cast<ZONE*>( it->second ) );
+        if( item && item->Type() == PCB_ZONE_T )
+            return aFunc( static_cast<ZONE*>( item ) );
 
         return false;
     }
@@ -698,6 +796,10 @@ public:
         m_item->SetLayerSet( m_layers );
     }
 
+    // No copying or it can lead to double-restoring of the layer set.
+    SCOPED_LAYERSET( const SCOPED_LAYERSET& ) = delete;
+    SCOPED_LAYERSET& operator=( const SCOPED_LAYERSET& ) = delete;
+
     void Add( PCB_LAYER_ID aLayer )
     {
         m_item->SetLayerSet( m_item->GetLayerSet().set( aLayer ) );
@@ -712,7 +814,7 @@ private:
 #define MISSING_AREA_ARG( f ) \
     wxString::Format( _( "Missing rule-area argument (A, B, or rule-area name) to %s." ), f )
 
-static void intersectsAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
+static void doIntersectsAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self, bool aForKeepout )
 {
     PCBEXPR_CONTEXT* context = static_cast<PCBEXPR_CONTEXT*>( aCtx );
     LIBEVAL::VALUE*  arg = aCtx->Pop();
@@ -724,7 +826,12 @@ static void intersectsAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     if( !arg || arg->AsString().IsEmpty() )
     {
         if( aCtx->HasErrorCallback() )
-            aCtx->ReportError( MISSING_AREA_ARG( wxT( "intersectsArea()" ) ) );
+        {
+            if( aForKeepout )
+                aCtx->ReportError( MISSING_AREA_ARG( wxT( "intersectsKeepout()" ) ) );
+            else
+                aCtx->ReportError( MISSING_AREA_ARG( wxT( "intersectsArea()" ) ) );
+        }
 
         return;
     }
@@ -736,13 +843,29 @@ static void intersectsAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
         return;
 
     result->SetDeferredEval(
-            [item, arg, context]() -> double
+            [item, arg, context, aForKeepout]() -> double
             {
-                BOARD*       board = item->GetBoard();
-                PCB_LAYER_ID aLayer = context->GetLayer();
-                BOX2I        itemBBox = item->GetBoundingBox();
+                BOARD*         board = item->GetBoard();
+                PCB_LAYER_ID   aLayer = context->GetLayer();
+                bool           transient = ( item->GetFlags() & ROUTER_TRANSIENT ) != 0;
+                const wxString selector = arg->AsString();
 
-                if( searchAreas( board, arg->AsString(), context,
+                auto&          resultsCache = aForKeepout ? board->m_IntersectsKeepoutResultCache
+                                                          : board->m_IntersectsAreaResultCache;
+
+                auto&          intersectsCache = aForKeepout ? board->m_IntersectsKeepoutCache
+                                                             : board->m_IntersectsAreaCache;
+
+                // See intersectsCourtyard: "A"/"B" are pair-relative and not memoizable here.
+                bool memoize = !transient && selector != wxT( "A" ) && selector != wxT( "B" );
+                bool whole = false;
+
+                if( memoize && resultsCache.Get( { item, selector, aLayer, context->GetConstraint() }, whole ) )
+                    return whole ? 1.0 : 0.0;
+
+                BOX2I itemBBox = item->GetBoundingBox();
+
+                bool res = searchAreas( board, selector, context,
                         [&]( ZONE* aArea )
                         {
                             if( !aArea || aArea == item || aArea->GetParent() == item )
@@ -780,16 +903,13 @@ static void intersectsAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
 
                             if( !isTransient )
                             {
-                                std::shared_lock<std::shared_mutex> readLock( board->m_CachesMutex );
-
                                 for( PCB_LAYER_ID layer : testLayers.UIOrder() )
                                 {
-                                    PTR_PTR_LAYER_CACHE_KEY key = { aArea, item, layer };
-                                    auto i = board->m_IntersectsAreaCache.find( key );
+                                    bool cached = false;
 
-                                    if( i != board->m_IntersectsAreaCache.end() )
+                                    if( intersectsCache.Get( { aArea, item, layer }, cached ) )
                                     {
-                                        if( i->second )
+                                        if( cached )
                                             return true;
                                     }
                                     else
@@ -804,36 +924,39 @@ static void intersectsAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                                     layersToCompute.push_back( layer );
                             }
 
-                            std::vector<std::pair<PTR_PTR_LAYER_CACHE_KEY, bool>> results;
                             bool anyCollision = false;
 
                             for( PCB_LAYER_ID layer : layersToCompute )
                             {
-                                bool collides = collidesWithArea( item, layer, context, aArea );
+                                bool collides = collidesWithArea( item, layer, context, aArea, aForKeepout );
 
                                 if( !isTransient )
-                                    results.push_back( { { aArea, item, layer }, collides } );
+                                    intersectsCache.Set( { aArea, item, layer }, collides );
 
                                 if( collides )
                                     anyCollision = true;
                             }
 
-                            if( !isTransient && !results.empty() )
-                            {
-                                std::unique_lock<std::shared_mutex> writeLock( board->m_CachesMutex );
-
-                                for( const auto& [key, collides] : results )
-                                    board->m_IntersectsAreaCache[key] = collides;
-                            }
-
                             return anyCollision;
-                        } ) )
-                {
-                    return 1.0;
-                }
+                        } );
 
-                return 0.0;
+                if( memoize )
+                    resultsCache.Set( { item, selector, aLayer, context->GetConstraint() }, res );
+
+                return res ? 1.0 : 0.0;
             } );
+}
+
+
+static void intersectsKeepoutFunc( LIBEVAL::CONTEXT* aCtx, void* self )
+{
+    doIntersectsAreaFunc( aCtx, self, true );
+}
+
+
+static void intersectsAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
+{
+    doIntersectsAreaFunc( aCtx, self, false );
 }
 
 
@@ -863,12 +986,24 @@ static void enclosedByAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     result->SetDeferredEval(
             [item, arg, context]() -> double
             {
-                BOARD*       board = item->GetBoard();
-                int          maxError = board->GetDesignSettings().m_MaxError;
-                PCB_LAYER_ID layer = context->GetLayer();
-                BOX2I        itemBBox = item->GetBoundingBox();
+                BOARD*         board = item->GetBoard();
+                int            maxError = board->GetDesignSettings().m_MaxError;
+                PCB_LAYER_ID   layer = context->GetLayer();
+                bool           transient = ( item->GetFlags() & ROUTER_TRANSIENT ) != 0;
+                const wxString selector = arg->AsString();
 
-                if( searchAreas( board, arg->AsString(), context,
+                // See intersectsCourtyard: "A"/"B" are pair-relative and not memoizable here.
+                bool memoize = !transient && selector != wxT( "A" ) && selector != wxT( "B" );
+
+                ITEM_SELECTOR_LAYER_CACHE_KEY rkey{ item, selector, layer, context->GetConstraint() };
+                bool whole = false;
+
+                if( memoize && board->m_EnclosedByAreaResultCache.Get( rkey, whole ) )
+                    return whole ? 1.0 : 0.0;
+
+                BOX2I itemBBox = item->GetBoundingBox();
+
+                bool res = searchAreas( board, selector, context,
                         [&]( ZONE* aArea )
                         {
                             if( !aArea || aArea == item || aArea->GetParent() == item )
@@ -884,23 +1019,20 @@ static void enclosedByAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                                 return false;
 
                             PTR_PTR_LAYER_CACHE_KEY key = { aArea, item, layer };
+                            bool                    cached = false;
 
-                            if( ( item->GetFlags() & ROUTER_TRANSIENT ) == 0 )
+                            if( ( item->GetFlags() & ROUTER_TRANSIENT ) == 0
+                                && board->m_EnclosedByAreaCache.Get( key, cached ) )
                             {
-                                std::shared_lock<std::shared_mutex> readLock( board->m_CachesMutex );
-
-                                auto i = board->m_EnclosedByAreaCache.find( key );
-
-                                if( i != board->m_EnclosedByAreaCache.end() )
-                                    return i->second;
+                                return cached;
                             }
 
                             SHAPE_POLY_SET itemShape;
-                            bool           enclosedByArea;
+                            bool           enclosedByArea = false;
 
                             if( item->Type() == PCB_ZONE_T )
                             {
-                                itemShape = *static_cast<ZONE*>( item )->Outline();
+                                itemShape = static_cast<ZONE*>( item )->GetBoardOutline();
                             }
                             else if( item->Type() == PCB_FOOTPRINT_T )
                             {
@@ -908,16 +1040,13 @@ static void enclosedByAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
 
                                 for( PCB_LAYER_ID testLayer : aArea->GetLayerSet() )
                                 {
-                                    fp->TransformPadsToPolySet( itemShape, testLayer, 0,
-                                                                maxError, ERROR_OUTSIDE );
-                                    fp->TransformFPShapesToPolySet( itemShape, testLayer, 0,
-                                                                    maxError, ERROR_OUTSIDE );
+                                    fp->TransformPadsToPolySet( itemShape, testLayer, 0, maxError, ERROR_OUTSIDE );
+                                    fp->TransformFPShapesToPolySet( itemShape, testLayer, 0, maxError, ERROR_OUTSIDE );
                                 }
                             }
                             else
                             {
-                                item->TransformShapeToPolygon( itemShape, layer, 0, maxError,
-                                                               ERROR_OUTSIDE );
+                                item->TransformShapeToPolygon( itemShape, layer, 0, maxError, ERROR_OUTSIDE );
                             }
 
                             if( itemShape.IsEmpty() )
@@ -927,30 +1056,34 @@ static void enclosedByAreaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                             }
                             else
                             {
-                                itemShape.BooleanSubtract( *aArea->Outline() );
+                                SHAPE_POLY_SET  areaOutlineStorage;
+                                SHAPE_POLY_SET* areaOutline = &areaOutlineStorage;
+
+                                // GetBoardOutline() is expensive.  Only use it where we have to.
+                                if( aArea->GetParentFootprint() )
+                                    areaOutlineStorage = aArea->GetBoardOutline();
+                                else
+                                    areaOutline = aArea->Outline();
+
+                                itemShape.ClearArcs();
+                                itemShape.BooleanSubtract( *areaOutline );
 
                                 enclosedByArea = itemShape.IsEmpty();
                             }
 
                             if( ( item->GetFlags() & ROUTER_TRANSIENT ) == 0 )
-                            {
-                                std::unique_lock<std::shared_mutex> writeLock( board->m_CachesMutex );
-                                board->m_EnclosedByAreaCache[ key ] = enclosedByArea;
-                            }
+                                board->m_EnclosedByAreaCache.Set( key, enclosedByArea );
 
                             return enclosedByArea;
-                        } ) )
-                {
-                    return 1.0;
-                }
+                        } );
 
-                return 0.0;
+                if( memoize )
+                    board->m_EnclosedByAreaResultCache.Set( rkey, res );
+
+                return res ? 1.0 : 0.0;
             } );
 }
 
-
-#define MISSING_GROUP_ARG( f ) \
-    wxString::Format( _( "Missing group name argument to %s." ), f )
 
 static void memberOfGroupFunc( LIBEVAL::CONTEXT* aCtx, void* self )
 {
@@ -963,7 +1096,10 @@ static void memberOfGroupFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     if( !arg || arg->AsString().IsEmpty() )
     {
         if( aCtx->HasErrorCallback() )
-            aCtx->ReportError( MISSING_GROUP_ARG( wxT( "memberOfGroup()" ) ) );
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing group name argument to %s." ),
+                                                 wxT( "memberOfGroup()" ) ) );
+        }
 
         return;
     }
@@ -1100,7 +1236,8 @@ static void memberOfSheetOrChildrenFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                 if( refPath.size() > sheetPath.size() )
                     return 0.0;
 
-                if( ( refName.Matches( wxT( "/" ) ) || refName.IsEmpty() ) && sheetName.IsEmpty() )
+                if( ( refName.Matches( wxT( "/" ) ) || refName.IsEmpty() )
+                        && sheetName.IsEmpty() )
                 {
                     return 1.0;
                 }
@@ -1116,9 +1253,6 @@ static void memberOfSheetOrChildrenFunc( LIBEVAL::CONTEXT* aCtx, void* self )
 }
 
 
-#define MISSING_REF_ARG( f ) \
-    wxString::Format( _( "Missing footprint argument (reference designator) to %s." ), f )
-
 static void memberOfFootprintFunc( LIBEVAL::CONTEXT* aCtx, void* self )
 {
     LIBEVAL::VALUE* arg = aCtx->Pop();
@@ -1130,7 +1264,10 @@ static void memberOfFootprintFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     if( !arg || arg->AsString().IsEmpty() )
     {
         if( aCtx->HasErrorCallback() )
-            aCtx->ReportError( MISSING_REF_ARG( wxT( "memberOfFootprint()" ) ) );
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing footprint argument (reference designator) to %s." ),
+                                                 wxT( "memberOfFootprint()" ) ) );
+        }
 
         return;
     }
@@ -1191,6 +1328,50 @@ static void isBuriedVia( LIBEVAL::CONTEXT* aCtx, void* self )
     aCtx->Push( result );
 
     if( item && item->Type() == PCB_VIA_T && static_cast<PCB_VIA*>( item )->IsBuriedVia() )
+        result->Set( 1.0 );
+}
+
+static void isStackedViaFunc( LIBEVAL::CONTEXT* aCtx, void* self )
+{
+    PCBEXPR_VAR_REF* vref = static_cast<PCBEXPR_VAR_REF*>( self );
+    BOARD_ITEM*      item = vref ? vref->GetObject( aCtx ) : nullptr;
+    LIBEVAL::VALUE*  result = aCtx->AllocValue();
+
+    result->Set( 0.0 );
+    aCtx->Push( result );
+
+    if( !item || item->Type() != PCB_VIA_T )
+        return;
+
+    PCB_VIA* via = static_cast<PCB_VIA*>( item );
+    BOARD*   board = via->GetBoard();
+
+    if( !board || via->GetViaType() != VIATYPE::MICROVIA )
+        return;
+
+    {
+        std::shared_lock<std::shared_mutex> readLock( board->m_CachesMutex );
+
+        if( board->m_StackedMicroviaCache.has_value() )
+        {
+            if( board->m_StackedMicroviaCache->count( via ) )
+                result->Set( 1.0 );
+
+            return;
+        }
+    }
+
+    std::set<const PCB_VIA*> stacked;
+
+    for( const std::vector<PCB_VIA*>& column : PCB_VIA::CollectMicroviaColumns( board ) )
+        stacked.insert( column.begin(), column.end() );
+
+    {
+        std::unique_lock<std::shared_mutex> writeLock( board->m_CachesMutex );
+        board->m_StackedMicroviaCache = stacked;
+    }
+
+    if( stacked.count( via ) )
         result->Set( 1.0 );
 }
 
@@ -1259,9 +1440,6 @@ static void isCoupledDiffPairFunc( LIBEVAL::CONTEXT* aCtx, void* self )
 }
 
 
-#define MISSING_DP_ARG( f ) \
-    wxString::Format( _( "Missing diff-pair name argument to %s." ), f )
-
 static void inDiffPairFunc( LIBEVAL::CONTEXT* aCtx, void* self )
 {
     LIBEVAL::VALUE*  argv   = aCtx->Pop();
@@ -1275,7 +1453,10 @@ static void inDiffPairFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     if( !argv || argv->AsString().IsEmpty() )
     {
         if( aCtx->HasErrorCallback() )
-            aCtx->ReportError( MISSING_DP_ARG( wxT( "inDiffPair()" ) ) );
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing diff-pair name argument to %s." ),
+                                                 wxT( "inDiffPair()" ) ) );
+        }
 
         return;
     }
@@ -1326,8 +1507,10 @@ static void inNetChainFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     if( !argv || argv->AsString().IsEmpty() )
     {
         if( aCtx->HasErrorCallback() )
-            aCtx->ReportError( wxString::Format(
-                    _( "Missing argument to '%s'" ), wxT( "inNetChain()" ) ) );
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing net-chain name argument to %s" ),
+                                                 wxT( "inNetChain()" ) ) );
+        }
 
         return;
     }
@@ -1341,8 +1524,7 @@ static void inNetChainFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                 if( !item || !item->IsConnected() )
                     return 0.0;
 
-                NETINFO_ITEM* netinfo =
-                        static_cast<BOARD_CONNECTED_ITEM*>( item )->GetNet();
+                NETINFO_ITEM* netinfo = static_cast<BOARD_CONNECTED_ITEM*>( item )->GetNet();
 
                 if( !netinfo )
                     return 0.0;
@@ -1377,8 +1559,7 @@ static void hasNetChainFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                 if( !item || !item->IsConnected() )
                     return 0.0;
 
-                NETINFO_ITEM* netinfo =
-                        static_cast<BOARD_CONNECTED_ITEM*>( item )->GetNet();
+                NETINFO_ITEM* netinfo = static_cast<BOARD_CONNECTED_ITEM*>( item )->GetNet();
 
                 return ( netinfo && !netinfo->GetNetChain().IsEmpty() ) ? 1.0 : 0.0;
             } );
@@ -1398,8 +1579,10 @@ static void inNetChainClassFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     if( !argv || argv->AsString().IsEmpty() )
     {
         if( aCtx->HasErrorCallback() )
-            aCtx->ReportError( wxString::Format(
-                    _( "Missing argument to '%s'" ), wxT( "inNetChainClass()" ) ) );
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing netclass name argument to %s" ),
+                                                 wxT( "inNetChainClass()" ) ) );
+        }
 
         return;
     }
@@ -1413,8 +1596,7 @@ static void inNetChainClassFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                 if( !item || !item->IsConnected() )
                     return 0.0;
 
-                NETINFO_ITEM* netinfo =
-                        static_cast<BOARD_CONNECTED_ITEM*>( item )->GetNet();
+                NETINFO_ITEM* netinfo = static_cast<BOARD_CONNECTED_ITEM*>( item )->GetNet();
 
                 if( !netinfo )
                     return 0.0;
@@ -1456,7 +1638,7 @@ static void getFieldFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     result->Set( "" );
     aCtx->Push( result );
 
-    if( !arg )
+    if( !arg || arg->AsString().IsEmpty() )
     {
         if( aCtx->HasErrorCallback() )
         {
@@ -1475,12 +1657,35 @@ static void getFieldFunc( LIBEVAL::CONTEXT* aCtx, void* self )
             {
                 if( item && item->Type() == PCB_FOOTPRINT_T )
                 {
-                    FOOTPRINT* fp = static_cast<FOOTPRINT*>( item );
+                    FOOTPRINT*      fp = static_cast<FOOTPRINT*>( item );
+                    BOARD*          board = fp->GetBoard();
+                    const wxString& fieldName = arg->AsString();
 
-                    PCB_FIELD* field = fp->GetField( arg->AsString() );
+                    if( board )
+                    {
+                        const wxString variantName = board->GetCurrentVariant();
 
-                    if( field )
-                        return field->GetText();
+                        if( const FOOTPRINT_VARIANT* variant = fp->GetVariant( variantName );
+                            variant && variant->HasFieldValue( fieldName ) )
+                        {
+                            return variant->GetFieldValue( fieldName );
+                        }
+                    }
+
+                    // Only base values go in the cache.
+                    ITEM_FIELD_CACHE_KEY key{ item, std::hash<wxString>{}( fieldName ) };
+                    wxString             cached;
+
+                    if( board && board->m_ItemFieldCache.Get( key, cached ) )
+                        return cached;
+
+                    PCB_FIELD* field = fp->GetField( fieldName );
+                    wxString   text = field ? field->GetText() : wxString();
+
+                    if( board )
+                        board->m_ItemFieldCache.Set( key, text );
+
+                    return text;
                 }
 
                 return "";
@@ -1499,7 +1704,10 @@ static void hasNetclassFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     if( !arg || arg->AsString().IsEmpty() )
     {
         if( aCtx->HasErrorCallback() )
-            aCtx->ReportError( _( "Missing netclass name argument to hasNetclass()" ) );
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing netclass name argument to %s." ),
+                                                 wxT( "hasNetclass()" ) ) );
+        }
 
         return;
     }
@@ -1538,7 +1746,10 @@ static void hasExactNetclassFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     if( !arg || arg->AsString().IsEmpty() )
     {
         if( aCtx->HasErrorCallback() )
-            aCtx->ReportError( _( "Missing netclass name argument to hasExactNetclass()" ) );
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing netclass name argument to %s." ),
+                                                 wxT( "hasExactNetclass()" ) ) );
+        }
 
         return;
     }
@@ -1556,34 +1767,9 @@ static void hasExactNetclassFunc( LIBEVAL::CONTEXT* aCtx, void* self )
                     return 0.0;
 
                 BOARD_CONNECTED_ITEM* bcItem = static_cast<BOARD_CONNECTED_ITEM*>( item );
-                BOARD*                board = bcItem->GetBoard();
-                wxString              netclassName;
+                NETCLASS*             netclass = bcItem->GetEffectiveNetClass();
 
-                if( board && ( item->GetFlags() & ROUTER_TRANSIENT ) == 0 )
-                {
-                    std::shared_lock<std::shared_mutex> readLock( board->m_CachesMutex );
-
-                    auto it = board->m_ItemNetclassCache.find( item );
-
-                    if( it != board->m_ItemNetclassCache.end() )
-                        netclassName = it->second;
-                }
-
-                if( netclassName.empty() )
-                {
-                    NETCLASS* netclass = bcItem->GetEffectiveNetClass();
-
-                    if( netclass )
-                        netclassName = netclass->GetName();
-
-                    if( board && !netclassName.empty() && ( item->GetFlags() & ROUTER_TRANSIENT ) == 0 )
-                    {
-                        std::unique_lock<std::shared_mutex> writeLock( board->m_CachesMutex );
-                        board->m_ItemNetclassCache[item] = netclassName;
-                    }
-                }
-
-                return ( netclassName == arg->AsString() ) ? 1.0 : 0.0;
+                return netclass && netclass->NameEquals( arg->AsString() ) ? 1.0 : 0.0;
             } );
 }
 
@@ -1599,7 +1785,10 @@ static void hasComponentClassFunc( LIBEVAL::CONTEXT* aCtx, void* self )
     if( !arg || arg->AsString().IsEmpty() )
     {
         if( aCtx->HasErrorCallback() )
-            aCtx->ReportError( _( "Missing component class name argument to hasComponentClass()" ) );
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing component class name argument to %s." ),
+                                                 wxT( "hasComponentClass()" ) ) );
+        }
 
         return;
     }
@@ -1633,6 +1822,94 @@ static void hasComponentClassFunc( LIBEVAL::CONTEXT* aCtx, void* self )
 }
 
 
+static void customPropertyFunc( LIBEVAL::CONTEXT* aCtx, void* self )
+{
+    LIBEVAL::VALUE*  arg    = aCtx->Pop();
+    PCBEXPR_VAR_REF* vref   = static_cast<PCBEXPR_VAR_REF*>( self );
+    BOARD_ITEM*      item   = vref ? vref->GetObject( aCtx ) : nullptr;
+    LIBEVAL::VALUE*  result = aCtx->AllocValue();
+
+    result->Set( "" );
+    aCtx->Push( result );
+
+    if( !arg )
+    {
+        if( aCtx->HasErrorCallback() )
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing property name argument to %s." ),
+                                                 wxT( "customProperty()" ) ) );
+        }
+
+        return;
+    }
+
+    if( !item )
+        return;
+
+    result->SetDeferredEval(
+            [item, arg]() -> wxString
+            {
+                const wxString key = arg->AsString();
+                wxString       value;
+
+                if( item && item->GetCustomProperty( key, value ) )
+                    return value;
+
+                if( FOOTPRINT* parentFp = item ? item->GetParentFootprint() : nullptr )
+                {
+                    if( parentFp->GetCustomProperty( key, value ) )
+                        return value;
+                }
+
+                return wxString();
+            } );
+}
+
+
+static void hasCustomPropertyFunc( LIBEVAL::CONTEXT* aCtx, void* self )
+{
+    LIBEVAL::VALUE*  arg    = aCtx->Pop();
+    PCBEXPR_VAR_REF* vref   = static_cast<PCBEXPR_VAR_REF*>( self );
+    BOARD_ITEM*      item   = vref ? vref->GetObject( aCtx ) : nullptr;
+    LIBEVAL::VALUE*  result = aCtx->AllocValue();
+
+    result->Set( 0.0 );
+    aCtx->Push( result );
+
+    if( !arg )
+    {
+        if( aCtx->HasErrorCallback() )
+        {
+            aCtx->ReportError( wxString::Format( _( "Missing property name argument to %s." ),
+                                                 wxT( "hasCustomProperty()" ) ) );
+        }
+
+        return;
+    }
+
+    if( !item )
+        return;
+
+    result->SetDeferredEval(
+            [item, arg]() -> double
+            {
+                const wxString key = arg->AsString();
+                wxString       value;
+
+                if( item && item->GetCustomProperty( key, value ) )
+                    return 1.0;
+
+                if( FOOTPRINT* parentFp = item ? item->GetParentFootprint() : nullptr )
+                {
+                    if( parentFp->GetCustomProperty( key, value ) )
+                        return 1.0;
+                }
+
+                return 0.0;
+            } );
+}
+
+
 PCBEXPR_BUILTIN_FUNCTIONS::PCBEXPR_BUILTIN_FUNCTIONS()
 {
     RegisterAllFunctions();
@@ -1656,14 +1933,16 @@ void PCBEXPR_BUILTIN_FUNCTIONS::RegisterAllFunctions()
     RegisterFunc( wxT( "intersectsFrontCourtyard('x')" ), intersectsFrontCourtyardFunc, true );
     RegisterFunc( wxT( "intersectsBackCourtyard('x')" ), intersectsBackCourtyardFunc, true );
 
-    RegisterFunc( wxT( "insideArea('x') DEPRECATED" ), intersectsAreaFunc, true );
+    RegisterFunc( wxT( "insideArea('x') DEPRECATED" ), intersectsKeepoutFunc, true );
     RegisterFunc( wxT( "intersectsArea('x')" ), intersectsAreaFunc, true );
+    RegisterFunc( wxT( "intersectsKeepout('x')" ), intersectsKeepoutFunc, true );
     RegisterFunc( wxT( "enclosedByArea('x')" ), enclosedByAreaFunc, true );
 
     RegisterFunc( wxT( "isMicroVia()" ), isMicroVia );
     RegisterFunc( wxT( "isBlindVia()" ), isBlindVia );
     RegisterFunc( wxT( "isBuriedVia()" ), isBuriedVia );
     RegisterFunc( wxT( "isBlindBuriedVia()" ), isBlindBuriedViaFunc );
+    RegisterFunc( wxT( "isStackedVia()" ), isStackedViaFunc );
 
     RegisterFunc( wxT( "memberOf('x') DEPRECATED" ), memberOfGroupFunc );
     RegisterFunc( wxT( "memberOfGroup('x')" ), memberOfGroupFunc );
@@ -1683,4 +1962,7 @@ void PCBEXPR_BUILTIN_FUNCTIONS::RegisterAllFunctions()
     RegisterFunc( wxT( "hasNetclass('x')" ), hasNetclassFunc );
     RegisterFunc( wxT( "hasExactNetclass('x')" ), hasExactNetclassFunc );
     RegisterFunc( wxT( "hasComponentClass('x')" ), hasComponentClassFunc );
+
+    RegisterFunc( wxT( "customProperty('x')" ), customPropertyFunc );
+    RegisterFunc( wxT( "hasCustomProperty('x')" ), hasCustomPropertyFunc );
 }

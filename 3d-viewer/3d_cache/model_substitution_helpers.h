@@ -14,10 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
@@ -41,6 +38,12 @@ namespace MODEL_SUBSTITUTION
 
 /// True iff @p aFilename ends in `.wrl` or `.wrz` (case-insensitive).
 bool IsWrlExtension( const wxString& aFilename );
+
+/// True iff @p aFilename has an extension the STEP_CATALOG indexes (case-insensitive).
+bool IsStepFamilyExtension( const wxString& aFilename );
+
+/// The key STEP_CATALOG matches a WRL reference and its STEP-family replacements by.
+wxString MatchStem( const wxString& aFileName );
 
 
 /**

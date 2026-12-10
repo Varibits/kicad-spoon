@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
@@ -29,7 +25,7 @@
 
 
 /**
- * @file test_block_snippets.cpp
+ * @file test_block_additional.cpp
  *
  * This file contains additional tests for blocks (avoids having to have
  * a really complex JSON structure with keys and/or reflection for tons of block
@@ -82,10 +78,19 @@ static void TestOlympus0x20( const BLOCK_BASE& aBlock )
 {
     BOOST_REQUIRE( aBlock.GetBlockType() == 0x20 );
 
-    const auto& blk = static_cast<const BLOCK<BLK_0x20_UNKNOWN>&>( aBlock ).GetData();
+    const auto& blk = static_cast<const BLOCK<BLK_0x20_HATCH>&>( aBlock ).GetData();
     BOOST_TEST( blk.m_R == 0x0507 );
     BOOST_TEST( blk.m_Key == 0x812AB498 );
     BOOST_TEST( blk.m_Next == 0x824DF8F0 );
+
+    // The 45 degree direction of this shape's hatch
+    BOOST_TEST( blk.m_FirstSegmentPtr == 0x81928C20 );
+    BOOST_TEST( blk.m_LineWidth == 500 );
+    BOOST_TEST( blk.m_Spacing == 500 );
+    BOOST_TEST( blk.m_Unknown1 == 0 );
+    BOOST_TEST( blk.m_Unknown2 == 0 );
+    BOOST_TEST( blk.m_Unknown3 == 1 );
+    BOOST_TEST( blk.m_Angle == 45000 );
 }
 
 
@@ -99,13 +104,14 @@ static void TestBeagleBoneBlack_0x0F_SlotG1( const BLOCK_BASE& aBlock )
     const auto& blk = static_cast<const BLOCK<BLK_0x0F_FUNCTION_SLOT>&>( aBlock ).GetData();
     BOOST_TEST( blk.m_Key == 0xbf0 );
 
-    BOOST_TEST( blk.m_Ptr0x06 == 0xb91 );
-    BOOST_TEST( blk.m_Next.value_or( 0 ) == 0xb91 ); // Last slot in component
+    BOOST_TEST( blk.m_Next == 0xb91 );
+    BOOST_TEST( blk.m_ParentComponentPtr.value_or( 0 ) == 0xb91 ); // Last slot, so both point at the 0x06
 
-    BOOST_TEST( blk.m_SlotName == 0x2ba );
-    BOOST_TEST( blk.m_Ptr0x11 == 0x060aa );
+    BOOST_TEST( blk.m_SlotNameStrId == 0x2ba );
+    BOOST_TEST( blk.m_PinNamePtr == 0x060aa );
 
-    BOOST_TEST( blk.GetCompDeviceTypeStr() == "RES_10K_1/16W_1%_0402_402_10K,1" );
+    BOOST_REQUIRE( blk.GetCompDeviceTypeStr().has_value() );
+    BOOST_TEST( *blk.GetCompDeviceTypeStr() == "RES_10K_1/16W_1%_0402_402_10K,1" );
 }
 
 
@@ -119,13 +125,14 @@ static void TestOpenBreath_0x0F_SlotAM4096_G1( const BLOCK_BASE& aBlock )
     const auto& blk = static_cast<const BLOCK<BLK_0x0F_FUNCTION_SLOT>&>( aBlock ).GetData();
     BOOST_TEST( blk.m_Key == 0x12d );
 
-    BOOST_TEST( blk.m_Ptr0x06 == 0x126 );
-    BOOST_TEST( blk.m_Next.value_or( 0 ) == 0x126 ); // Last slot in component
+    BOOST_TEST( blk.m_ParentComponentPtr.value_or( 0 ) == 0x126 );
+    BOOST_TEST( blk.m_Next == 0x126 ); // Last slot in component
 
-    BOOST_TEST( blk.m_SlotName == 0x87 );
-    BOOST_TEST( blk.m_Ptr0x11 == 0x264 ); // ptr to "ZERO"
+    BOOST_TEST( blk.m_SlotNameStrId == 0x87 );
+    BOOST_TEST( blk.m_PinNamePtr == 0x264 ); // ptr to "ZERO"
 
-    BOOST_TEST( blk.GetCompDeviceTypeStr() == "AM4096" );
+    BOOST_REQUIRE( blk.GetCompDeviceTypeStr().has_value() );
+    BOOST_TEST( *blk.GetCompDeviceTypeStr() == "AM4096" );
 }
 
 
@@ -248,6 +255,56 @@ static void TestCutiePiV166_PS_C50H340M700N( const BLOCK_BASE& aBlock )
 
 
 /**
+ * A V17.4 0x36 definition table built from sub-code 0x05 records. Each record is a fixed
+ * 28 bytes, so the slot array consumes exactly 100 * 28 bytes; reading any extra field per
+ * record walks off the end of the block and desyncs every object that follows.
+ */
+static void TestMIMXRT1170_0x36_X05DefTable( const BLOCK_BASE& aBlock )
+{
+    BOOST_REQUIRE( aBlock.GetBlockType() == 0x36 );
+
+    const auto& blk = static_cast<const BLOCK<BLK_0x36_DEF_TABLE>&>( aBlock ).GetData();
+
+    BOOST_TEST( blk.m_Code == 0x05 );
+    BOOST_TEST( blk.m_NumItems == 100 );
+    BOOST_TEST( blk.m_Count == 83 );
+
+    // Only the populated slots are retained, and every one is an X05 record
+    BOOST_REQUIRE( blk.m_Items.size() == 83 );
+    BOOST_TEST( std::holds_alternative<BLK_0x36_DEF_TABLE::X05>( blk.m_Items.front() ) );
+}
+
+
+/**
+ * The only 0x35 file reference record in this board. Seems to hold "terminator.log".
+ */
+static void TestRects0x35FileRef( const BLOCK_BASE& aBlock )
+{
+    BOOST_REQUIRE( aBlock.GetBlockType() == 0x35 );
+
+    const auto& blk = static_cast<const BLOCK<BLK_0x35_FILE_REF>&>( aBlock ).GetData();
+
+    BOOST_TEST( blk.m_T2 == 0x00 );
+    BOOST_TEST( blk.m_T3 == 0x01 );
+
+    // The header pair for this board is tail 0x77, head 0xa5
+    BOOST_TEST( blk.m_Next == 0x77 );
+    BOOST_TEST( blk.m_Key == 0xa5 );
+
+    BOOST_TEST( aBlock.GetNext() == 0x77 );
+    BOOST_TEST( aBlock.GetKey() == 0xa5 );
+
+
+    BOOST_TEST( std::string( blk.m_LogFile.data() ) == "terminator.log" );
+    BOOST_TEST( std::string( blk.m_EclReportFile.data() ) == "eclrpt.txt" );
+    BOOST_TEST( std::string( blk.m_EclLogFile.data() ) == "eclrep.log" );
+    BOOST_TEST( blk.m_UnusedFile[0] == '\0' );
+
+    BOOST_TEST( std::string( blk.m_Version.data() ) == "1.0" );
+}
+
+
+/**
  * The registry of additional block tests, keyed by board name and block offset.
  *
  * The test function takes the parsed block as an argument, and can perform any additional
@@ -270,6 +327,12 @@ static const std::unordered_map<BLOCK_TEST_KEY, BLOCK_TEST_FUNC> additionalBlock
     { { "parallella_v163",            0x000368c8 }, TestParallellaV163_PS_56X55RT },
     { { "parallella_v163",            0x0002cc08 }, TestParallellaV163_PS_28C128N },
     { { "parallella_v163",            0x0002e168 }, TestParallellaV163_PS_P65X1P7SLT },
+
+    // 0x36 definition tables
+    { { "MIMXRT1170_EVKB",            0x00cce25c }, TestMIMXRT1170_0x36_X05DefTable },
+
+    // 0x35 file reference records
+    { { "rects",                      0x00032410 }, TestRects0x35FileRef },
 };
 // clang-format on
 

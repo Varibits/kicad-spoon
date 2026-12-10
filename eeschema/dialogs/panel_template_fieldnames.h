@@ -13,12 +13,14 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef PANEL_EESCHEMA_DEFUALT_FIELDS_H
 #define PANEL_EESCHEMA_DEFUALT_FIELDS_H
+
+#include <vector>
 
 #include <template_fieldnames.h>
 #include "panel_template_fieldnames_base.h"
@@ -68,9 +70,7 @@ private:
 protected:
     TEMPLATES*                      m_templateMgr;
     std::vector<TEMPLATE_FIELDNAME> m_fields;
-    bool                            m_global;        // Editing global (vs. project) fieldname templates
-
-    TEMPLATES                       m_templateMgrInstance;
+    TEMPLATES::SCOPE                m_scope;
 };
 
 

@@ -16,13 +16,10 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <bitmaps.h>
 #include <settings/settings_manager.h>
 #include <advanced_config.h>
 #include <gestfich.h>
@@ -54,9 +51,18 @@
 #include <wx/hyperlink.h>
 #include <wx/msgdlg.h>
 #include <sch_edit_tool.h>
+#include <tool/tool_manager.h>
 
 
 wxDEFINE_EVENT( EDA_EVT_CLOSE_ERC_DIALOG, wxCommandEvent );
+
+
+// Route marker exclusion through the provider so its cached severity counts stay in sync.
+static void setMarkerExcluded( const std::shared_ptr<RC_ITEMS_PROVIDER>& aProvider, SCH_MARKER* aMarker,
+                               bool aExcluded, const wxString& aComment = wxEmptyString )
+{
+    static_cast<SHEETLIST_ERC_ITEMS_PROVIDER&>( *aProvider ).SetMarkerExcluded( aMarker, aExcluded, aComment );
+}
 
 
 // wxWidgets spends *far* too long calculating column widths (most of it, believe it or
@@ -69,6 +75,25 @@ static SCHEMATIC* g_lastERCSchematic = nullptr;
 static bool       g_lastERCRun = false;
 
 static std::vector<std::pair<wxString, int>> g_lastERCIgnored;
+
+
+static SCH_MARKER* findMarker( SCHEMATIC* aSchematic, const std::shared_ptr<RC_ITEM>& aItem )
+{
+    SCH_SCREENS screens( aSchematic->Root() );
+
+    for( SCH_SCREEN* screen = screens.GetFirst(); screen; screen = screens.GetNext() )
+    {
+        for( SCH_ITEM* item : screen->Items().OfType( SCH_MARKER_T ) )
+        {
+            SCH_MARKER* marker = static_cast<SCH_MARKER*>( item );
+
+            if( marker->GetRCItem() == aItem )
+                return marker;
+        }
+    }
+
+    return nullptr;
+}
 
 
 DIALOG_ERC::DIALOG_ERC( SCH_EDIT_FRAME* parent ) :
@@ -96,7 +121,6 @@ DIALOG_ERC::DIALOG_ERC( SCH_EDIT_FRAME* parent ) :
 
     m_markerTreeModel = new ERC_TREE_MODEL( parent, m_markerDataView );
     m_markerDataView->AssociateModel( m_markerTreeModel );
-    m_markerTreeModel->Update( m_markerProvider, getSeverities() );
 
     // Prevent RTL locales from mirroring the text in the data views
     m_markerDataView->SetLayoutDirection( wxLayout_LeftToRight );
@@ -174,26 +198,19 @@ void DIALOG_ERC::UpdateAnnotationWarning()
 {
     if( m_parent->CheckAnnotate(
                 []( ERCE_T, const wxString&, SCH_REFERENCE*, SCH_REFERENCE* )
-                {
-                },
-                ANNOTATE_ALL,
-                true,
-                SYMBOL_FILTER_NON_POWER ) )
+                {},
+                ANNOTATE_ALL, true ) )
     {
         if( !m_infoBar->IsShownOnScreen() )
         {
-            wxHyperlinkCtrl* button = new wxHyperlinkCtrl( m_infoBar, wxID_ANY, _( "Show Annotation dialog" ),
-                                                           wxEmptyString );
-
-            button->Bind( wxEVT_COMMAND_HYPERLINK, std::function<void( wxHyperlinkEvent& aEvent )>(
-                          [&]( wxHyperlinkEvent& aEvent )
-                          {
-                              wxHtmlLinkEvent htmlEvent( aEvent.GetId(), wxHtmlLinkInfo( aEvent.GetURL() ) );
-                              OnLinkClicked( htmlEvent );
-                          } ) );
-
             m_infoBar->RemoveAllButtons();
-            m_infoBar->AddButton( button );
+            m_infoBar->AddLink( _( "Show Annotation dialog" ),
+                                [&]( wxHyperlinkEvent& aEvent )
+                                {
+                                    wxHtmlLinkEvent htmlEvent( aEvent.GetId(), wxHtmlLinkInfo( aEvent.GetURL() ) );
+                                    OnLinkClicked( htmlEvent );
+                                } );
+
             m_infoBar->ShowMessage( _( "Schematic is not fully annotated. ERC results will be incomplete." ) );
         }
     }
@@ -407,8 +424,8 @@ void DIALOG_ERC::OnDeleteOneClick( wxCommandEvent& aEvent )
 
 void DIALOG_ERC::OnDeleteAllClick( wxCommandEvent& event )
 {
-    bool includeExclusions = false;
-    int  numExcluded = 0;
+    bool   includeExclusions = false;
+    size_t numExcluded = m_parent->Schematic().GetUnresolvedERCExclusionCount();
 
     if( m_markerProvider )
         numExcluded += m_markerProvider->GetCount( RPT_SEVERITY_EXCLUSION );
@@ -428,7 +445,10 @@ void DIALOG_ERC::OnDeleteAllClick( wxCommandEvent& event )
             includeExclusions = true;
     }
 
-    deleteAllMarkers( includeExclusions );
+    if( includeExclusions )
+        m_parent->Schematic().ClearUnresolvedERCExclusions();
+
+    DeleteAllMarkers( includeExclusions );
     m_ercRun = false;
 
     // redraw the schematic
@@ -480,8 +500,7 @@ void DIALOG_ERC::OnRunERCClick( wxCommandEvent& event )
 
     UpdateAnnotationWarning();
 
-    sch->RecordERCExclusions();
-    deleteAllMarkers( true );
+    m_parent->ClearErcMarkers();
 
     std::vector<std::reference_wrapper<RC_ITEM>> violations = ERC_ITEM::GetItemsWithSeverities();
     m_ignoredList->DeleteAllItems();
@@ -515,23 +534,12 @@ void DIALOG_ERC::OnRunERCClick( wxCommandEvent& event )
     m_deleteAllMarkers->Enable( false );
     m_saveReport->Enable( false );
 
+    // ERC_TESTER places the annotation markers, this only counts them for the summary
     int itemsNotAnnotated = m_parent->CheckAnnotate(
-            []( ERCE_T aType, const wxString& aMsg, SCH_REFERENCE* aItemA, SCH_REFERENCE* aItemB )
+            []( ERCE_T, const wxString&, SCH_REFERENCE*, SCH_REFERENCE* )
             {
-                std::shared_ptr<ERC_ITEM> ercItem = ERC_ITEM::Create( aType );
-                ercItem->SetErrorMessage( aMsg );
-
-                if( aItemB )
-                    ercItem->SetItems( aItemA->GetSymbol(), aItemB->GetSymbol() );
-                else
-                    ercItem->SetItems( aItemA->GetSymbol() );
-
-                SCH_MARKER* marker = new SCH_MARKER( std::move( ercItem ), aItemA->GetSymbol()->GetPosition() );
-                aItemA->GetSheetPath().LastScreen()->Append( marker );
             },
-            ANNOTATE_ALL,
-            true,
-            SYMBOL_FILTER_NON_POWER );
+            ANNOTATE_ALL, true );
 
     testErc();
 
@@ -584,6 +592,7 @@ void DIALOG_ERC::redrawDrawPanel()
 {
     WINDOW_THAWER thawer( m_parent );
 
+    m_parent->GetCanvas()->GetView()->RefreshDrawingSheetPageInfo();
     m_parent->GetCanvas()->Refresh();
 }
 
@@ -603,17 +612,7 @@ void DIALOG_ERC::testErc()
                          m_parent->Kiway().KiFACE( KIWAY::FACE_CVPCB ), &m_parent->Prj(), this );
     }
 
-    // Update marker list:
-    m_markerTreeModel->Update( m_markerProvider, getSeverities() );
-
-    // Display new markers from the current screen:
-    for( SCH_ITEM* marker : m_parent->GetScreen()->Items().OfType( SCH_MARKER_T ) )
-    {
-        m_parent->GetCanvas()->GetView()->Remove( marker );
-        m_parent->GetCanvas()->GetView()->Add( marker );
-    }
-
-    m_parent->GetCanvas()->Refresh();
+    m_parent->RefreshErcMarkers();
 }
 
 
@@ -643,23 +642,39 @@ void DIALOG_ERC::OnERCItemSelected( wxDataViewEvent& aEvent )
             // Determine the owning sheet for sheet-specific items
             std::shared_ptr<ERC_ITEM> ercItem = std::static_pointer_cast<ERC_ITEM>( node->m_RcItem );
 
+            if( ercItem->IsSheetSpecific() )
+                sheet = ercItem->GetSpecificSheetPath();
+
             switch( node->m_Type )
             {
-            case RC_TREE_NODE::MARKER:
-                if( ercItem->IsSheetSpecific() )
-                    sheet = ercItem->GetSpecificSheetPath();
-                break;
             case RC_TREE_NODE::MAIN_ITEM:
                 if( ercItem->MainItemHasSheetPath() )
                     sheet = ercItem->GetMainItemSheetPath();
+
                 break;
+
             case RC_TREE_NODE::AUX_ITEM:
                 if( ercItem->AuxItemHasSheetPath() )
                     sheet = ercItem->GetAuxItemSheetPath();
+
                 break;
+
             default:
                 break;
             }
+        }
+
+        if( !sheet.empty() )
+        {
+            const auto currentPath = m_parent->Schematic().Hierarchy().GetSheetPathByKIIDPath( sheet.PathRef() );
+
+            if( !currentPath )
+            {
+                aEvent.Skip();
+                return;
+            }
+
+            sheet = *currentPath;
         }
 
         WINDOW_THAWER thawer( m_parent );
@@ -705,8 +720,12 @@ void DIALOG_ERC::OnERCItemRClick( wxDataViewEvent& aEvent )
     ERC_SETTINGS& settings = m_parent->Schematic().ErcSettings();
 
     std::shared_ptr<RC_ITEM> rcItem = node->m_RcItem;
+    SCH_MARKER*              currentMarker = findMarker( m_currentSchematic, rcItem );
     wxString                 listName;
     wxMenu                   menu;
+
+    if( !currentMarker )
+        return;
 
     switch( settings.GetSeverity( rcItem->GetErrorCode() ) )
     {
@@ -733,7 +752,7 @@ void DIALOG_ERC::OnERCItemRClick( wxDataViewEvent& aEvent )
         ID_EDIT_SEVERITIES,
     };
 
-    if( rcItem->GetParent()->IsExcluded() )
+    if( currentMarker->IsExcluded() )
     {
         menu.Append( ID_REMOVE_EXCLUSION,
                      _( "Remove exclusion for this violation" ),
@@ -819,17 +838,30 @@ void DIALOG_ERC::OnERCItemRClick( wxDataViewEvent& aEvent )
     bool modified = false;
     int  command = GetPopupMenuSelectionFromUser( menu );
 
+    // A popup runs a nested event loop, so the marker may have been removed while it was open.
+    currentMarker = findMarker( m_currentSchematic, rcItem );
+    node = RC_TREE_MODEL::ToNode( aEvent.GetItem() );
+
+    if( !currentMarker || !node )
+        return;
+
     switch( command )
     {
     case ID_EDIT_EXCLUSION_COMMENT:
-        if( SCH_MARKER* marker = dynamic_cast<SCH_MARKER*>( node->m_RcItem->GetParent() ) )
+        if( SCH_MARKER* marker = currentMarker )
         {
             WX_TEXT_ENTRY_DIALOG dlg( this, wxEmptyString, _( "Exclusion Comment" ), marker->GetComment(), true );
 
             if( dlg.ShowModal() == wxID_CANCEL )
                 break;
 
-            marker->SetExcluded( true, dlg.GetValue() );
+            marker = findMarker( m_currentSchematic, rcItem );
+            node = RC_TREE_MODEL::ToNode( aEvent.GetItem() );
+
+            if( !marker || !node )
+                break;
+
+            setMarkerExcluded( m_markerProvider, marker, true, dlg.GetValue() );
 
             // Update view
             static_cast<RC_TREE_MODEL*>( aEvent.GetModel() )->ValueChanged( node );
@@ -839,13 +871,13 @@ void DIALOG_ERC::OnERCItemRClick( wxDataViewEvent& aEvent )
         break;
 
     case ID_REMOVE_EXCLUSION:
-        if( SCH_MARKER* marker = dynamic_cast<SCH_MARKER*>( node->m_RcItem->GetParent() ) )
+        if( SCH_MARKER* marker = currentMarker )
         {
-            marker->SetExcluded( false );
+            setMarkerExcluded( m_markerProvider, marker, false );
             m_parent->GetCanvas()->GetView()->Update( marker );
 
-            // Update view
-            static_cast<RC_TREE_MODEL*>( aEvent.GetModel() )->ValueChanged( node );
+            m_markerTreeModel->Update( m_markerProvider, getSeverities() );
+
             modified = true;
         }
 
@@ -853,7 +885,7 @@ void DIALOG_ERC::OnERCItemRClick( wxDataViewEvent& aEvent )
 
     case ID_ADD_EXCLUSION:
     case ID_ADD_EXCLUSION_WITH_COMMENT:
-        if( SCH_MARKER* marker = dynamic_cast<SCH_MARKER*>( node->m_RcItem->GetParent() ) )
+        if( SCH_MARKER* marker = currentMarker )
         {
             wxString comment;
 
@@ -864,18 +896,20 @@ void DIALOG_ERC::OnERCItemRClick( wxDataViewEvent& aEvent )
                 if( dlg.ShowModal() == wxID_CANCEL )
                     break;
 
+                marker = findMarker( m_currentSchematic, rcItem );
+                node = RC_TREE_MODEL::ToNode( aEvent.GetItem() );
+
+                if( !marker || !node )
+                    break;
+
                 comment = dlg.GetValue();
             }
 
-            marker->SetExcluded( true, comment );
+            setMarkerExcluded( m_markerProvider, marker, true, comment );
 
             m_parent->GetCanvas()->GetView()->Update( marker );
 
-            // Update view
-            if( getSeverities() & RPT_SEVERITY_EXCLUSION )
-                static_cast<RC_TREE_MODEL*>( aEvent.GetModel() )->ValueChanged( node );
-            else
-                static_cast<RC_TREE_MODEL*>( aEvent.GetModel() )->DeleteCurrentItem( false );
+            m_markerTreeModel->Update( m_markerProvider, getSeverities() );
 
             modified = true;
         }
@@ -883,11 +917,11 @@ void DIALOG_ERC::OnERCItemRClick( wxDataViewEvent& aEvent )
         break;
 
     case ID_INSPECT_VIOLATION:
-        inspectionTool->InspectERCError( node->m_RcItem );
+        inspectionTool->InspectERCError( rcItem );
         break;
 
     case ID_FIX_VIOLATION:
-        editTool->FixERCError( node->m_RcItem );
+        editTool->FixERCError( rcItem );
         break;
 
     case ID_SET_SEVERITY_TO_ERROR:
@@ -942,6 +976,7 @@ void DIALOG_ERC::OnERCItemRClick( wxDataViewEvent& aEvent )
 
         SCH_SCREENS ScreenList( m_parent->Schematic().Root() );
         ScreenList.DeleteMarkers( MARKER_BASE::MARKER_ERC, rcItem->GetErrorCode() );
+        m_parent->Schematic().ClearUnresolvedERCExclusions( rcItem->GetErrorCode() );
 
         // Rebuild model and view
         static_cast<RC_TREE_MODEL*>( aEvent.GetModel() )->Update( m_markerProvider, getSeverities() );
@@ -951,10 +986,18 @@ void DIALOG_ERC::OnERCItemRClick( wxDataViewEvent& aEvent )
 
     case ID_EDIT_PIN_CONFLICT_MAP:
         m_parent->ShowSchematicSetupDialog( _( "Pin Conflicts Map" ) );
+
+        // Rebuild model and view
+        static_cast<RC_TREE_MODEL*>( aEvent.GetModel() )->Update( m_markerProvider, getSeverities() );
+        updateDisplayedCounts();
         break;
 
     case ID_EDIT_SEVERITIES:
         m_parent->ShowSchematicSetupDialog( _( "Violation Severity" ) );
+
+        // Rebuild model and view
+        static_cast<RC_TREE_MODEL*>( aEvent.GetModel() )->Update( m_markerProvider, getSeverities() );
+        updateDisplayedCounts();
         break;
 
     case ID_EDIT_CONNECTION_GRID:
@@ -990,6 +1033,7 @@ void DIALOG_ERC::OnIgnoredItemRClick( wxListEvent& event )
         if( settings.GetSeverity( errorCode ) != severity )
         {
             settings.SetSeverity( errorCode, (SEVERITY) severity );
+            m_ignoredList->DeleteItem( event.m_itemIndex );
 
             updateDisplayedCounts();
             redrawDrawPanel();
@@ -1056,29 +1100,30 @@ void DIALOG_ERC::ExcludeMarker( SCH_MARKER* aMarker )
     if( marker != nullptr )
         m_markerTreeModel->SelectMarker( marker );
 
-    if( m_notebook->GetSelection() != 0 )
+    RC_TREE_NODE* node = nullptr;
+
+    if( !marker && m_notebook->GetSelection() == 0 )
+    {
+        node = RC_TREE_MODEL::ToNode( m_markerDataView->GetCurrentItem() );
+
+        if( node && node->m_RcItem )
+            marker = findMarker( m_currentSchematic, node->m_RcItem );
+    }
+
+    if( !marker || marker->IsExcluded() )
         return;
 
-    RC_TREE_NODE* node = RC_TREE_MODEL::ToNode( m_markerDataView->GetCurrentItem() );
+    // Route through the provider so its cached counts stay in sync even when the dialog is not on
+    // the violations tab and has no tree node to refresh.
+    setMarkerExcluded( m_markerProvider, marker, true );
+    m_parent->GetCanvas()->GetView()->Update( marker );
 
-    if( node && node->m_RcItem )
-        marker = dynamic_cast<SCH_MARKER*>( node->m_RcItem->GetParent() );
+    // Severity changes affect both report order and the tree's matching provider indices.
+    m_markerTreeModel->Update( m_markerProvider, getSeverities() );
 
-    if( node && marker && !marker->IsExcluded() )
-    {
-        marker->SetExcluded( true );
-        m_parent->GetCanvas()->GetView()->Update( marker );
-
-        // Update view
-        if( getSeverities() & RPT_SEVERITY_EXCLUSION )
-            m_markerTreeModel->ValueChanged( node );
-        else
-            m_markerTreeModel->DeleteCurrentItem( false );
-
-        updateDisplayedCounts();
-        redrawDrawPanel();
-        m_parent->OnModify();
-    }
+    updateDisplayedCounts();
+    redrawDrawPanel();
+    m_parent->OnModify();
 }
 
 
@@ -1101,7 +1146,7 @@ void DIALOG_ERC::OnSeverity( wxCommandEvent& aEvent )
 }
 
 
-void DIALOG_ERC::deleteAllMarkers( bool aIncludeExclusions )
+void DIALOG_ERC::DeleteAllMarkers( bool aIncludeExclusions )
 {
     // Clear current selection list to avoid selection of deleted items
     // Freeze to avoid repainting the dialog, which can cause a RePaint()
@@ -1114,6 +1159,10 @@ void DIALOG_ERC::deleteAllMarkers( bool aIncludeExclusions )
 
     SCH_SCREENS screens( m_parent->Schematic().Root() );
     screens.DeleteAllMarkers( MARKER_BASE::MARKER_ERC, aIncludeExclusions );
+
+    // DeleteItems() only decremented the cached counts for markers matching the current filter,
+    // but DeleteAllMarkers() removed hidden severities too; rebuild to resync the counts.
+    m_markerTreeModel->Update( m_markerProvider, getSeverities() );
 
     Thaw();
 }
@@ -1137,6 +1186,9 @@ void DIALOG_ERC::OnSaveReport( wxCommandEvent& aEvent )
     if( fn.GetExt().IsEmpty() )
         fn.SetExt( FILEEXT::ReportFileExtension );
 
+    if( !ConfirmAddedExtensionOverwrite( this, dlg.GetPath(), fn.GetFullPath() ) )
+        return;
+
     if( !fn.IsAbsolute() )
     {
         wxString prj_path = Prj().GetProjectPath();
@@ -1146,7 +1198,8 @@ void DIALOG_ERC::OnSaveReport( wxCommandEvent& aEvent )
     ERC_REPORT reportWriter( &m_parent->Schematic(), m_parent->GetUserUnits(), m_markerProvider );
 
     bool success = false;
-    if( fn.GetExt() == FILEEXT::JsonFileExtension )
+
+    if( fn.GetExt().Lower() == FILEEXT::JsonFileExtension )
         success = reportWriter.WriteJsonReport( fn.GetFullPath() );
     else
         success = reportWriter.WriteTextReport( fn.GetFullPath() );

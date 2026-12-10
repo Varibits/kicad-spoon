@@ -13,16 +13,18 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include <widgets/net_inspector_panel.h>
+#include "widgets/net_inspector_panel.h"
 
-#include <eda_base_frame.h>
-
-#include <widgets/ui_common.h>
 #include <wx/statline.h>
+
+#include <bitmaps.h>
+#include <eda_base_frame.h>
+#include <widgets/ui_common.h>
+
 
 NET_INSPECTOR_PANEL::NET_INSPECTOR_PANEL( wxWindow* parent, EDA_BASE_FRAME* aFrame, wxWindowID id,
                                           const wxPoint& pos, const wxSize& size, long style,
@@ -52,7 +54,7 @@ NET_INSPECTOR_PANEL::NET_INSPECTOR_PANEL( wxWindow* parent, EDA_BASE_FRAME* aFra
     m_configureBtn->SetPadding( 2 );
     m_sizerOuter->Add( m_configureBtn, wxGBPosition( 0, 2 ), wxGBSpan( 1, 1 ), wxALIGN_CENTER_VERTICAL|wxLEFT, 3 );
 
-    m_netsList = new wxDataViewCtrl( this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxDV_MULTIPLE );
+    m_netsList = new WX_DATAVIEWCTRL( this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxDV_MULTIPLE );
     m_netsList->SetFont( KIUI::GetDockedPaneFont( this ) );
     m_sizerOuter->Add( m_netsList, wxGBPosition( 1, 0 ), wxGBSpan( 1, 3 ), wxEXPAND, 5 );
 

@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -38,6 +34,7 @@
 
 class wxSashLayoutWindow;
 class wxSashEvent;
+class wxTextCtrl;
 class FOOTPRINT_EDIT_FRAME;
 class FOOTPRINT_WIZARD_PROPERTIES_PANEL;
 
@@ -48,9 +45,10 @@ public:
 
     ~FOOTPRINT_WIZARD_FRAME();
 
-    ///< @copydoc PCB_BASE_FRAME::GetModel()
+    /// @copydoc PCB_BASE_FRAME::GetModel()
     BOARD_ITEM_CONTAINER* GetModel() const override;
 
+    /// Return a duplicate of the generated footprint.  The caller takes ownership.
     FOOTPRINT* GetBuiltFootprint();
 
     COLOR_SETTINGS* GetColorSettings( bool aForceRefresh = false ) const override;
@@ -68,6 +66,8 @@ public:
     void OnWizardParametersChanged();
 
     FOOTPRINT_WIZARD_MANAGER* Manager() const { return m_wizardManager.get(); }
+
+    void SetBuildMessage( const wxString& aMessage );
 
 private:
     void                OnSize( wxSizeEvent& event ) override;
@@ -140,6 +140,7 @@ private:
 protected:
     FOOTPRINT_WIZARD* m_currentWizard;
     wxString        m_wizardStatus;         ///< current wizard status
+    FOOTPRINT*      m_builtFootprint;
 
 private:
     FOOTPRINT_WIZARD_PROPERTIES_PANEL* m_parametersPanel; ///< Panel for the parameter grid

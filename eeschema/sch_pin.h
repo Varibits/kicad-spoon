@@ -17,35 +17,126 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
 
+#include <functional>
+#include <mutex>
 #include <memory>
+#include <set>
 #include <vector>
 
 #include <pin_type.h>
+#include <pin_comparison.h>
 #include <sch_item.h>
 
 class LIB_SYMBOL;
+class TRANSFORM;
 class SCH_SYMBOL;
+class SCH_PIN;
+class LIB_ID;
+class SCH_SHEET_PATH;
 class PIN_LAYOUT_CACHE;
+
+namespace KIFONT
+{
+class FONT;
+}
 
 // Circle diameter drawn at the active end of pins:
 #define TARGET_PIN_RADIUS   schIUScale.MilsToIU( 15 )
+
+/**
+ * Render a pin number the way \a aDisplay asks for it.
+ *
+ * Only bracketed stacked notation has anything to abbreviate; any other number is returned
+ * unchanged.  A full block that will not fit along the pin is broken onto one line per pad.
+ * The modes that draw a stack icon return only the text ahead of it, and
+ * SummarizeStackedPinForDisplay() supplies the rest.
+ */
+wxString FormatStackedPinForDisplay( const wxString& aPinNumber, int aPinLength, int aTextSize,
+                                     KIFONT::FONT* aFont, const KIFONT::METRICS& aFontMetrics,
+                                     PIN_NUMBER_DISPLAY aDisplay );
+
+/**
+ * The text either side of the stack icon when a pin shows a collapsed stack.
+ *
+ * `FIRST_AND_COUNT` reads `2` + icon + a subscript `10` for a ten pad stack, so the icon and the
+ * smaller size keep the count from being mistaken for a second pad number.  `FIRST_AND_ICON`
+ * leaves the tail empty and `ICON_ONLY` leaves both empty.
+ */
+struct STACKED_PIN_SUMMARY
+{
+    wxString m_Head;
+    wxString m_Tail;
+};
+
+/**
+ * Split a stacked pin number into the pieces drawn around the stack icon.
+ *
+ * @return nothing when \a aDisplay has no inline icon, or when the number is not a valid stack of
+ *         more than one pad.  The caller then draws \a aPinNumber as FormatStackedPinForDisplay()
+ *         renders it.
+ */
+std::optional<STACKED_PIN_SUMMARY> SummarizeStackedPinForDisplay( const wxString&   aPinNumber,
+                                                                  PIN_NUMBER_DISPLAY aDisplay );
+
+/// Nominal size of the stack icon drawn for \a aPin.
+int StackedPinIconSize( const SCH_PIN& aPin );
+
+/// Width along the reading direction and height across it of an icon of nominal size \a aSize.
+VECTOR2I StackedPinIconExtents( int aSize );
+
+/**
+ * Emit the three bars of the stack icon as boxes centred on the origin.
+ *
+ * The painter and the plotter place the icon in different coordinate frames, so they share the
+ * shape rather than the position.  The bars run along X unless \a aVertical, following the
+ * reading direction of the text the icon sits in.
+ */
+void BuildStackedPinIconBars( int aSize, bool aVertical, const std::function<void( const BOX2I& )>& aEmit );
+
+/**
+ * Where the pieces of a collapsed stack sit on its line.
+ *
+ * Every offset is measured along the reading direction from the centre of the whole line.  The
+ * tail is a subscript, so it is smaller than the head and its centre sits below the line centre.
+ */
+struct STACKED_PIN_SUMMARY_LAYOUT
+{
+    VECTOR2I m_Extents;    ///< Width along the reading direction, height across it
+    int      m_HeadStart;  ///< Where the head text begins
+    int      m_IconCentre; ///< Centre of the icon
+    int      m_TailStart;  ///< Where the tail text begins
+    int      m_TailSize;   ///< Text size of the tail, zero when there is none
+    int      m_TailDrop;   ///< How far the tail centre sits below the line centre, across the reading direction
+    int      m_OutwardShift; ///< How far the line moves towards the pin's free end to stay off the symbol body
+};
+
+/**
+ * Lay a collapsed stack out on one line.
+ *
+ * A text size of zero is how a symbol hides one pin's number, and the icon has to outlive that, so
+ * the text then contributes no width.
+ *
+ * A line wider than \a aPinLength is centred on the pin, which would push it into the symbol body.
+ * It is shifted towards the pin's free end instead, so it overhangs open space.
+ */
+STACKED_PIN_SUMMARY_LAYOUT LayoutStackedPinSummary( const STACKED_PIN_SUMMARY& aSummary, int aTextSize, int aIconSize,
+                                                    int aPinLength, KIFONT::FONT* aFont,
+                                                    const KIFONT::METRICS& aFontMetrics );
+
 
 
 class SCH_PIN : public SCH_ITEM
 {
 public:
-    struct ALT
-    {
-        wxString            m_Name;
-        GRAPHIC_PINSHAPE    m_Shape;         // Shape drawn around pin
-        ELECTRICAL_PINTYPE  m_Type;          // Electrical type of the pin.
-    };
+    using ALT = PIN_ALTERNATE;
+
+    PIN_COMPARISON_DATA ComparisonData() const;
 
     SCH_PIN( LIB_SYMBOL* aParentSymbol );
 
@@ -128,6 +219,32 @@ public:
     const wxString&       GetShownNumber() const;
     std::vector<wxString> GetStackedPinNumbers( bool* aValid = nullptr ) const;
 
+    PIN_NUMBER_DISPLAY GetNumberDisplay() const;
+    void SetNumberDisplay( PIN_NUMBER_DISPLAY aDisplay );
+
+    /**
+     * Return true when the pin's number is bracketed stacked notation naming more than one pad.
+     */
+    bool IsStackedNotation() const;
+
+    /**
+     * Return true when the number is drawn as a collapsed stack with the stack icon in its line.
+     */
+    bool ShowsStackIconInline() const;
+
+    /**
+     * Whether the symbol author asked for the stack icon beside the pin name.
+     *
+     * An instance reads the flag from its library pin.
+     */
+    bool GetStackIconOnName() const;
+    void SetStackIconOnName( bool aShow );
+
+    /**
+     * Return true when the stack icon is drawn beside the name of this pin.
+     */
+    bool ShowsStackIconOnName() const;
+
     /**
      * Return the count of logical pins represented by this pin's stacked notation.
      *
@@ -141,17 +258,50 @@ public:
     int GetStackedPinCount( bool* aValid = nullptr ) const;
 
     /**
-     * Return the smallest logical pin number if this pin uses stacked
-     * notation and it is valid.  Otherwise returns std::nullopt.
+     * Return the pin number to be used for deterministic operations such as
+     * auto-generated net names.  For stacked pins this is the first authored logical
+     * number, preserving existing net names; otherwise it is the shown number.
      */
-    std::optional<wxString> GetSmallestLogicalNumber() const;
+    wxString GetSmallestStackedPadNumber() const;
+
+    /// Outcome of pin-to-pad resolution (issue #2282).
+    enum class PAD_RESOLUTION
+    {
+        MAPPED,   ///< An explicit map entry (or instance edit) supplied the pad number.
+        IDENTITY, ///< No entry, but the footprint has a pad whose number equals the pin number.
+        UNMAPPED  ///< No entry and the footprint has no matching pad.
+    };
 
     /**
-     * Return the pin number to be used for deterministic operations such as
-     * auto‑generated net names.  For stacked pins this is the smallest logical
-     * number; otherwise it is the shown number.
+     * Resolve the footprint pad number this symbol pin lands on (issue #2282).
+     *
+     * This is the single resolution chokepoint every consumer (netlist, painter, ERC, IPC,
+     * cross-probe) routes through; GetNumber() semantics are unchanged.  MAPPED resolves with no
+     * footprint required; only the IDENTITY-vs-UNMAPPED split needs the footprint's pad numbers.
+     *
+     * The footprint is passed as its set of pad-number strings rather than a FOOTPRINT object so
+     * the resolver stays within the eeschema layer (FOOTPRINT lives in pcbcommon, which eeschema
+     * does not link).  Callers that have a footprint build the set from its pads; callers without
+     * one (the painter, which must not load footprints on every repaint) pass null, which yields
+     * the two-state form: MAPPED entries still resolve and everything else is assumed IDENTITY.
+     *
+     * @param aSheet                sheet path of the placement
+     * @param aVariantName          active variant (footprint and override are variant-scoped)
+     * @param aFootprintLibId       the footprint the pins resolve against
+     * @param aFootprintPadNumbers  the footprint's pad numbers, or null for the two-state form
+     * @param aState                optional out-parameter receiving the resolution state
+     * @return the resolved pad number (possibly a bracketed stacked list), or empty when UNMAPPED
      */
-    wxString GetEffectivePadNumber() const;
+    wxString GetEffectivePadNumber( const SCH_SHEET_PATH& aSheet, const wxString& aVariantName,
+                                    const LIB_ID& aFootprintLibId, const std::set<wxString>* aFootprintPadNumbers,
+                                    PAD_RESOLUTION* aState = nullptr ) const;
+
+    /// Convenience overload using the parent symbol's current (variant-scoped) Footprint field
+    /// and no loaded footprint (two-state form).
+    wxString GetEffectivePadNumber( const SCH_SHEET_PATH& aSheet, const wxString& aVariantName = wxEmptyString ) const;
+
+    static bool HasIdentityPad( const wxString& aPinNumber, const std::set<wxString>& aPads );
+
     void SetNumber( const wxString& aNumber );
 
     int GetNameTextSize() const;
@@ -188,7 +338,7 @@ public:
      *       list of pin alternates, it's set to an empty string which results in the alternate
      *       being set to the default pin.
      *
-     * @param is the name of the pin alternate in #m_alternates.
+     * @param aAlt is the name of the pin alternate in #m_alternates.
      */
     void SetAlt( const wxString& aAlt );
 
@@ -199,6 +349,12 @@ public:
      * @param aTransform Transform matrix
      */
     PIN_ORIENTATION PinDrawOrient( const TRANSFORM& aTransform ) const;
+
+    /**
+     * Return true when \a aTransform maps the side the stacked number block is drawn on
+     * (above horizontal pins, left of vertical pins) onto the opposite side.
+     */
+    bool StackedTextSideFlipped( const TRANSFORM& aTransform ) const;
 
 #if defined(DEBUG)
     void Show( int nestLevel, std::ostream& os ) const override;
@@ -223,6 +379,8 @@ public:
     /**
      * @param aIncludeLabelsOnInvisiblePins - if false, do not include labels for invisible pins
      *                                       in the calculation.
+     * @param aIncludeNameAndNumber includes the pin name and number in the bounding box when true.
+     * @param aIncludeElectricalType includes the pin electrical type indicator in the bounding box when true.
      */
     BOX2I GetBoundingBox( bool aIncludeLabelsOnInvisiblePins, bool aIncludeNameAndNumber,
                           bool aIncludeElectricalType ) const;
@@ -278,8 +436,14 @@ public:
     /**
      * Plot the pin name and number.
      *
+     * @param aPlotter is the plotter object to plot to.
+     * @param aPinPos is the position of the pin to plot.
+     * @param aPinOrient is the orientation of the pin to plot.
      * @param aTextInside - draw the names & numbers inside the symbol body (ie: in the opposite
      *                      direction of \a aPinOrient).
+     * @param aDrawPinNum
+     * @param aDrawPinName
+     * @param aDimmed
      */
     void PlotPinTexts( PLOTTER *aPlotter, const VECTOR2I &aPinPos, PIN_ORIENTATION aPinOrient,
                        int aTextInside, bool aDrawPinNum, bool aDrawPinName, bool aDimmed ) const;
@@ -324,7 +488,7 @@ public:
     wxString GetDefaultNetName( const SCH_SHEET_PATH& aPath, bool aForceNoConnect = false );
 
     bool IsDangling() const override;
-    void SetIsDangling( bool aIsDangling );
+    bool SetIsDangling( bool aIsDangling );
 
     /**
      * @param aPin Comparison Pin
@@ -342,9 +506,31 @@ public:
     const wxString& GetOperatingPoint() const { return m_operatingPoint; }
     void SetOperatingPoint( const wxString& aText ) { m_operatingPoint = aText; }
 
+    /**
+     * Transient, render-only original pin number for a pad-remapped pin (issue #2282).
+     *
+     * Set by the painter on the temporary pin it draws when the effective pad differs from the
+     * symbol's pin number and the show-remapped-numbers preference is on.  The painter draws this
+     * as a dimmed secondary label beside the effective pad.  Empty means the pin is not remapped or
+     * the secondary label is not requested.  This is never serialized.
+     */
+    const wxString& GetRemappedFromNumber() const { return m_remappedFromNumber; }
+    void            SetRemappedFromNumber( const wxString& aNumber ) { m_remappedFromNumber = aNumber; }
+
+    /**
+     * Transient, render-only hint that the symbol transform mirrors the stacked number
+     * block side.  Set by the painter on its pre-transformed temp pins.  Never serialized.
+     */
+    bool GetFlipStackedTextSide() const { return m_flipStackedTextSide; }
+    void SetFlipStackedTextSide( bool aFlip ) { m_flipStackedTextSide = aFlip; }
+
     double Similarity( const SCH_ITEM& aOther ) const override;
 
-    bool operator>( const SCH_ITEM& aRhs ) const { return compare( aRhs, EQUALITY ) > 0; }
+    bool operator==( const SCH_ITEM& aPin ) const override;
+    bool operator==( const SCH_PIN& aPin ) const;
+
+    bool operator>( const SCH_ITEM& aRhs ) const { return compare( aRhs, ~COMPARE_FLAGS::UUID ) > 0; }
+    bool operator<( const SCH_ITEM& aRhs ) const override { return compare( aRhs, ~COMPARE_FLAGS::UUID ) < 0; }
 
     /**
      * Get the layout cache associated with this pin.
@@ -356,6 +542,8 @@ public:
     PIN_LAYOUT_CACHE& GetLayoutCache() const;
 
 protected:
+    void swapData( SCH_ITEM* aItem ) override;
+
     wxString getItemDescription( ALT* aAlt ) const;
 
     struct EXTENTS_CACHE
@@ -365,8 +553,7 @@ protected:
         VECTOR2I      m_Extents;
     };
 
-    void validateExtentsCache( KIFONT::FONT* aFont, int aSize, const wxString& aText,
-                               EXTENTS_CACHE* aCache ) const;
+    void validateExtentsCache( KIFONT::FONT* aFont, int aSize, const wxString& aText, EXTENTS_CACHE* aCache ) const;
 
     std::ostream& operator<<( std::ostream& aStream );
 
@@ -385,6 +572,7 @@ private:
      *      - Visibility (true > false)
      *      - Number text size
      *      - Name text size
+     *      - Number display
      *      - Alternates, name, type shape
      */
     int compare( const SCH_ITEM& aOther, int aCompareFlags = 0 ) const override;
@@ -407,8 +595,16 @@ protected:
     std::optional<int>      m_numTextSize;     // Pin num and Pin name sizes
     std::optional<int>      m_nameTextSize;
     wxString                m_alt;             // The current alternate for an instance
+    PIN_NUMBER_DISPLAY      m_numberDisplay;   // How much of a stacked number block is drawn
+    bool                    m_stackIconOnName; // Draw the stack icon beside the pin name
 
     wxString                m_operatingPoint;
+
+    /// Render-only original number for a pad-remapped pin; see GetRemappedFromNumber().  Not saved.
+    wxString                m_remappedFromNumber;
+
+    /// Render-only stacked block side hint, see GetFlipStackedTextSide().  Not saved.
+    bool                    m_flipStackedTextSide = false;
 
     bool                    m_isDangling;
 

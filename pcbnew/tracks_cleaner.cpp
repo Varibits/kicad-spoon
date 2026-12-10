@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "tracks_cleaner.h"
@@ -37,6 +33,8 @@
 #include <thread_pool.h>
 #include <lset.h>
 #include <pad.h>
+#include <pcb_generator.h>
+#include <generators/pcb_via_stack.h>
 #include <pcb_track.h>
 #include <tool/tool_manager.h>
 #include <tools/pcb_actions.h>
@@ -171,6 +169,14 @@ void TRACKS_CLEANER::CleanupBoard( bool aDryRun,
 
 bool TRACKS_CLEANER::filterItem( BOARD_CONNECTED_ITEM* aItem )
 {
+    // A via stack owns its vias and connecting traces, and rebuilds them as a unit, so cleanup
+    // must not delete one out from under it. Other generators are left to the cleaner as before.
+    if( PCB_GENERATOR* generator = dynamic_cast<PCB_GENERATOR*>( aItem->GetParentGroup() ) )
+    {
+        if( generator->GetGeneratorType() == PCB_VIA_STACK::GENERATOR_TYPE )
+            return true;
+    }
+
     if( !m_filter )
         return false;
 
@@ -387,7 +393,7 @@ void TRACKS_CLEANER::cleanup( bool aDeleteDuplicateVias, bool aDeleteNullSegment
     for( PCB_TRACK* track : m_brd->Tracks() )
     {
         track->ClearFlags( IS_DELETED | SKIP_STRUCT );
-        rtree.Insert( track, track->GetLayer() );
+        rtree.Insert( track, track->GetLayer(), NULL_CONSTRAINT );
     }
 
     rtree.Build();

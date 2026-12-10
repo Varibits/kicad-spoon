@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -30,6 +30,7 @@
 #include <pcb_io_cadstar_archive.h>
 #include <board.h>
 #include <footprint.h>
+#include <reporter.h>
 
 #include <memory>
 #include <set>
@@ -44,9 +45,11 @@ public:
     explicit CADSTAR_PCB_ARCHIVE_LOADER( wxString              aFilename,
                                          LAYER_MAPPING_HANDLER aLayerMappingHandler,
                                          bool                  aLogLayerWarnings,
-                                         PROGRESS_REPORTER*    aProgressReporter )
+                                         PROGRESS_REPORTER*    aProgressReporter,
+                                         REPORTER*             aReporter = nullptr )
             : CADSTAR_PCB_ARCHIVE_PARSER( aFilename )
     {
+        m_reporter                = aReporter;
         m_layerMappingHandler     = aLayerMappingHandler;
         m_logLayerWarnings        = aLogLayerWarnings;
         m_board                   = nullptr;
@@ -77,6 +80,7 @@ public:
     /**
      * @brief Loads a CADSTAR PCB Archive file into the KiCad BOARD object given
      * @param aBoard
+     * @param aProject
      */
     void Load( BOARD* aBoard, PROJECT* aProject );
 
@@ -84,8 +88,9 @@ public:
     /**
      * @brief Parse a CADSTAR PCB Archive and load the footprints contained within
      * @return Container with all the footprint definitions that were loaded (caller owns them)
+     * Note: do not use name LoadLibrary, on MINGW it collides with a Windows define
      */
-    std::vector<std::unique_ptr<FOOTPRINT>> LoadLibrary();
+    std::vector<std::unique_ptr<FOOTPRINT>> LoadFpLibrary();
 
     /**
      * @brief Return a copy of the loaded library footprints (caller owns the objects)
@@ -94,6 +99,29 @@ public:
     std::vector<FOOTPRINT*> GetLoadedLibraryFootpints() const;
 
 private:
+    /**
+     * Report an import issue the user can act on. Silent when no reporter is attached, which
+     * is the case for QA and any other non-interactive caller.
+     */
+    void reportError( const wxString& aMsg ) const
+    {
+        if( m_reporter )
+            m_reporter->Report( aMsg, RPT_SEVERITY_ERROR );
+    }
+
+    void reportWarning( const wxString& aMsg ) const
+    {
+        if( m_reporter )
+            m_reporter->Report( aMsg, RPT_SEVERITY_WARNING );
+    }
+
+    void reportInfo( const wxString& aMsg ) const
+    {
+        if( m_reporter )
+            m_reporter->Report( aMsg, RPT_SEVERITY_INFO );
+    }
+
+    REPORTER*                        m_reporter;            ///< Optional; may be nullptr
     LAYER_MAPPING_HANDLER            m_layerMappingHandler; ///< Callback to get layer mapping
     bool                             m_logLayerWarnings;    ///< Used in loadBoardStackup()
     BOARD*                           m_board;
@@ -180,6 +208,7 @@ private:
     void loadLibraryPads( const SYMDEF_PCB& aComponent, FOOTPRINT* aFootprint );
     void loadComponentAttributes( const COMPONENT& aComponent, FOOTPRINT* aFootprint );
     void loadNetTracks( const NET_ID& aCadstarNetID, const NET_PCB::ROUTE& aCadstarRoute,
+                        long aDefaultRouteWidth,
                         long aStartWidth = std::numeric_limits<long>::max(),
                         long aEndWidth = std::numeric_limits<long>::max() );
 
@@ -219,8 +248,9 @@ private:
     /**
      * @brief
      * @param aCadstarShape
-     * @param aCadstarLayerID KiCad layer to draw on
+     * @param aKiCadLayer KiCad layer to draw on
      * @param aLineThickness Thickness of line to draw with
+     * @param aLineStyle Line style of the line (solid, dash, etc.)
      * @param aShapeName for reporting warnings/errors to the user
      * @param aContainer to draw on (e.g. m_board)
      * @param aCadstarGroupID to add the shape to
@@ -231,7 +261,7 @@ private:
      * @param aMirrorInvert if true, mirrors the shapes
      */
     void drawCadstarShape( const SHAPE& aCadstarShape, const PCB_LAYER_ID& aKiCadLayer,
-                           int aLineThickness, const wxString& aShapeName,
+                           int aLineThickness, LINE_STYLE aLineStyle, const wxString& aShapeName,
                            BOARD_ITEM_CONTAINER* aContainer,
                            const GROUP_ID& aCadstarGroupID = wxEmptyString,
                            const VECTOR2I& aMoveVector = { 0, 0 },
@@ -241,7 +271,8 @@ private:
 
     /**
      * @brief Uses PCB_SHAPEs to draw the cutouts on m_board object
-     * @param aVertices
+     *
+     * @param aCutouts
      * @param aKiCadLayer KiCad layer to draw on
      * @param aLineThickness Thickness of line to draw with
      * @param aContainer to draw on (e.g. m_board)
@@ -252,9 +283,8 @@ private:
      * @param aTransformCentre around which all transforms are applied (KiCad coordinates)
      * @param aMirrorInvert if true, mirrors the shapes
      */
-    void drawCadstarCutoutsAsShapes( const std::vector<CUTOUT>& aCutouts,
-                                     const PCB_LAYER_ID& aKiCadLayer, int aLineThickness,
-                                     BOARD_ITEM_CONTAINER* aContainer,
+    void drawCadstarCutoutsAsShapes( const std::vector<CUTOUT>& aCutouts, const PCB_LAYER_ID& aKiCadLayer,
+                                     int aLineThickness, BOARD_ITEM_CONTAINER* aContainer,
                                      const GROUP_ID& aCadstarGroupID = wxEmptyString,
                                      const VECTOR2I& aMoveVector = { 0, 0 },
                                      double aRotationAngle = 0.0,
@@ -264,9 +294,11 @@ private:
 
     /**
      * @brief Uses PCB_SHAPE to draw the vertices on m_board object
+     *
      * @param aCadstarVertices
      * @param aKiCadLayer KiCad layer to draw on
      * @param aLineThickness Thickness of line to draw with
+     * @param aLineStyle
      * @param aContainer to draw on (e.g. m_board)
      * @param aCadstarGroupID to add the shape to
      * @param aMoveVector move shape by this amount (in KiCad coordinates)
@@ -274,10 +306,10 @@ private:
      * @param aScalingFactor scale shape by this amount
      * @param aTransformCentre around which all transforms are applied (KiCad coordinates)
      * @param aMirrorInvert if true, mirrors the shape
-     * @param aCadstarGroupID to add the shape to
      */
     void drawCadstarVerticesAsShapes( const std::vector<VERTEX>& aCadstarVertices,
-                                      const PCB_LAYER_ID& aKiCadLayer, int aLineThickness,
+                                      const PCB_LAYER_ID& aKiCadLayer,
+                                      int aLineThickness, LINE_STYLE aLineStyle,
                                       BOARD_ITEM_CONTAINER* aContainer,
                                       const GROUP_ID& aCadstarGroupID = wxEmptyString,
                                       const VECTOR2I& aMoveVector = { 0, 0 },
@@ -308,6 +340,7 @@ private:
 
     /**
      * @brief Returns a pointer to a PCB_SHAPE object. Caller owns the object.
+     *
      * @param aCadstarStartPoint
      * @param aCadstarVertex
      * @param aContainer to draw on (e.g. m_board). Can be nullptr.
@@ -376,7 +409,7 @@ private:
      * @param aWidthOverride Sets all tracks to this width, or, if it is UNDEFINED_LAYER, uses the
      *                       width in the shapes
      * @return
-    */
+     */
     std::vector<PCB_TRACK*> makeTracksFromShapes( const std::vector<PCB_SHAPE*>& aShapes,
                                                   BOARD_ITEM_CONTAINER* aParentContainer,
                                                   NETINFO_ITEM* aNet = nullptr,
@@ -401,7 +434,7 @@ private:
      * @param aPointToOffset Point that we want to offset by aOffsetAmount
      * @param aRefPoint Reference point to use for determine the angle of the offset
      * @param aOffsetAmount
-    */
+     */
     void applyRouteOffset( VECTOR2I* aPointToOffset, const VECTOR2I& aRefPoint,
                            const long& aOffsetAmount );
 
@@ -410,8 +443,9 @@ private:
      */
     void applyTextCode( EDA_TEXT* aKiCadText, const TEXTCODE_ID& aCadstarTextCodeID );
 
-    //Helper Functions for obtaining CADSTAR elements in the parsed structures
+    // Helper Functions for obtaining CADSTAR elements in the parsed structures
     int        getLineThickness( const LINECODE_ID& aCadstarLineCodeID );
+    LINE_STYLE getLineStyle( const LINECODE_ID& aCadstarLineCodeID );
     COPPERCODE getCopperCode( const COPPERCODE_ID& aCadstaCopperCodeID );
     HATCHCODE  getHatchCode( const HATCHCODE_ID& aCadstarHatchcodeID );
     LAYERPAIR  getLayerPair( const LAYERPAIR_ID& aCadstarLayerPairID );
@@ -422,12 +456,21 @@ private:
     VIACODE    getViaCode( const VIACODE_ID& aCadstarViaCodeID );
     wxString   getAttributeName( const ATTRIBUTE_ID& aCadstarAttributeID );
     wxString   getAttributeValue( const ATTRIBUTE_ID&        aCadstarAttributeID,
-              const std::map<ATTRIBUTE_ID, ATTRIBUTE_VALUE>& aCadstarAttributeMap );
+                                  const std::map<ATTRIBUTE_ID, ATTRIBUTE_VALUE>& aCadstarAttributeMap );
     LAYER_TYPE getLayerType( const LAYER_ID aCadstarLayerID );
 
     // Helper Functions for obtaining individual elements as KiCad elements:
     EDA_ANGLE  getHatchCodeAngle( const HATCHCODE_ID& aCadstarHatchcodeID );
     PAD*       getKiCadPad( const COMPONENT_PAD& aCadstarPad, FOOTPRINT* aParent );
+
+    /**
+     * Apply a CADSTAR pad shape to a single layer of a KiCad padstack.
+     *
+     * @return the offset from the pad origin to the centre of the shape, non-zero for the
+     *         shapes CADSTAR grows asymmetrically.
+     */
+    VECTOR2I applyPadShape( PAD* aPad, PCB_LAYER_ID aPadLayer, const CADSTAR_PAD_SHAPE& aShape );
+
     PAD*&      getPadReference( FOOTPRINT* aFootprint, const PAD_ID aCadstarPadID );
     FOOTPRINT* getFootprintFromCadstarID( const COMPONENT_ID& aCadstarComponentID );
     int        getKiCadHatchCodeThickness( const HATCHCODE_ID& aCadstarHatchcodeID );
@@ -445,50 +488,55 @@ private:
      * @brief
      * @param aCadstarLength
      * @return
-    */
-    int getKiCadLength( long long aCadstarLength )
+     */
+    int getKiCadLength( long long aCadstarLength, double aDefaultInMM )
     {
-        return aCadstarLength * KiCadUnitMultiplier;
+        if( aCadstarLength == UNDEFINED_VALUE )
+            return pcbIUScale.mmToIU( aDefaultInMM );
+
+        return aCadstarLength * m_KiCadUnitMultiplier;
+    }
+
+    /**
+     * @brief
+     * @param aCadstarLength
+     * @return
+     */
+    int getKiCadOffset( long long aCadstarLength )
+    {
+        return aCadstarLength * m_KiCadUnitMultiplier;
     }
 
     /**
      * @brief
      * @param aCadstarAngle
      * @return
-    */
+     */
     double getAngleTenthDegree( const long long& aCadstarAngle )
     {
         // CADSTAR v6 (which outputted Format Version 8) and earlier versions used 1/10 degree
         // as the unit for angles/orientations. It is assumed that CADSTAR version 7 (i.e. Format
         // Version 9 and later) is the version that introduced 1/1000 degree for angles.
-        if( Header.Format.Version > 8 )
-        {
+        if( m_Header.m_Format.m_Version > 8 )
             return (double) aCadstarAngle / 100.0;
-        }
         else
-        {
             return (double) aCadstarAngle;
-        }
     }
 
     /**
      * @brief
      * @param aCadstarAngle
      * @return
-    */
+     */
     EDA_ANGLE getAngle( const long long& aCadstarAngle )
     {
         // CADSTAR v6 (which outputted Format Version 8) and earlier versions used 1/10 degree
         // as the unit for angles/orientations. It is assumed that CADSTAR version 7 (i.e. Format
         // Version 9 and later) is the version that introduced 1/1000 degree for angles.
-        if( Header.Format.Version > 8 )
-        {
+        if( m_Header.m_Format.m_Version > 8 )
             return EDA_ANGLE( aCadstarAngle / 1000.0, DEGREES_T );
-        }
         else
-        {
             return EDA_ANGLE( (int) aCadstarAngle, TENTHS_OF_A_DEGREE_T );
-        }
     }
 
     /**

@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "dialogs/dialog_outset_items.h"
@@ -128,10 +124,7 @@ void DIALOG_OUTSET_ITEMS::OnLayerDefaultClick( wxCommandEvent& event )
 {
     const BOARD_DESIGN_SETTINGS& settings = m_parent.GetBoard()->GetDesignSettings();
 
-    const PCB_LAYER_ID selLayer = ToLAYER_ID( m_LayerSelectionCtrl->GetLayerSelection() );
-    const int          defaultWidth = settings.GetLineThickness( selLayer );
-
-    m_lineWidth.SetValue( defaultWidth );
+    m_lineWidth.SetValue( settings.GetLineThickness( m_LayerSelectionCtrl->GetLayerIDSelection() ) );
 }
 
 
@@ -178,7 +171,7 @@ bool DIALOG_OUTSET_ITEMS::TransferDataFromWindow()
         return false;
     }
 
-    m_params.layer = ToLAYER_ID( m_LayerSelectionCtrl->GetLayerSelection() );
+    m_params.layer = m_LayerSelectionCtrl->GetLayerIDSelection();
     m_params.outsetDistance = m_outset.GetIntValue();
     m_params.roundCorners = m_roundCorners->GetValue();
     m_params.lineWidth = m_lineWidth.GetIntValue();

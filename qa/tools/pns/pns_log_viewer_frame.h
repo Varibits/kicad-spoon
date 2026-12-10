@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
@@ -262,10 +258,10 @@ private:
     virtual void onRewindScroll( wxScrollEvent& event ) override;
     virtual void onRewindCountText( wxCommandEvent& event ) override;
     virtual void onListRightClick( wxMouseEvent& event );
-    virtual void onListSelect( wxCommandEvent& event );
+    virtual void onListSelect( wxTreeListEvent& event );
     virtual void onBtnRewindLeft( wxCommandEvent& event ) override;
     virtual void onBtnRewindRight( wxCommandEvent& event ) override;
-    virtual void onListChecked( wxCommandEvent& event );
+    virtual void onListChecked( wxTreeListEvent& event );
     virtual void onShowThinLinesChecked( wxCommandEvent& event ) override;
     virtual void onShowRPIsChecked( wxCommandEvent& event ) override;
     virtual void onShowVerticesChecked( wxCommandEvent& event ) override;
@@ -280,6 +276,7 @@ private:
     std::shared_ptr<KIGFX::VIEW_GROUP>      m_previewItems;
     std::shared_ptr<PNS_VIEWER_IFACE>       m_viewerIface;
     std::map<wxString,wxString>             m_filenameToPathMap;
+    std::optional<PNS_DEBUG_SHAPE*>         m_lastSelectedItem;
 
     bool m_showThinLines = true;
     bool m_showRPIs = true;
@@ -295,6 +292,7 @@ class PNS_LOG_VIEWER_OVERLAY : public KIGFX::VIEW_OVERLAY
 {
 public:
     PNS_LOG_VIEWER_OVERLAY( KIGFX::GAL* aGal );
+    void ClearAnnotations();
     void AnnotatedPolyset( const SHAPE_POLY_SET& aL, std::string name = "",
                            bool aShowVertexNumbers = false );
     void AnnotatedPolyline( const SHAPE_LINE_CHAIN& aL, std::string name,

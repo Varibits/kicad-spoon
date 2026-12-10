@@ -16,8 +16,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <vector>
@@ -90,6 +90,7 @@ NODE::~NODE()
     m_joints.clear();
 
     std::vector<const ITEM*> toDelete;
+    std::vector<const ITEM*> parentedHoles;
 
     toDelete.reserve( m_index->Size() );
 
@@ -106,8 +107,12 @@ NODE::~NODE()
                     // heap of trouble.
                     assert( hole->ParentPadVia()->BelongsTo( this ) );
 
-                    // we will encounter its parent later, disguised as VIA or SOLID.
-                    // don't bother reparenting the hole now, it's deleted anyway.
+                    // Its parent comes by as a VIA or SOLID, and deletes only a hole it owns
+                    if( hole->ParentPadVia()->BelongsTo( this ) )
+                    {
+                        hole->SetOwner( hole->ParentPadVia() );
+                        parentedHoles.push_back( hole );
+                    }
                 }
                 else
                 {
@@ -125,6 +130,7 @@ NODE::~NODE()
     if( m_ruleResolver )
     {
         m_ruleResolver->ClearCacheForItems( toDelete );
+        m_ruleResolver->ClearCacheForItems( parentedHoles );
     }
 
     for( const ITEM* item : toDelete )
@@ -139,8 +145,7 @@ NODE::~NODE()
     delete m_index;
 }
 
-
-int NODE::GetClearance( const ITEM* aA, const ITEM* aB, bool aUseClearanceEpsilon ) const
+int NODE::GetClearance( const ITEM* aA, const ITEM* aB, bool aUseClearanceEpsilon, const COLLISION_SEARCH_OPTIONS& aOpts ) const
 {
     if( !m_ruleResolver )
         return 100000;
@@ -148,9 +153,21 @@ int NODE::GetClearance( const ITEM* aA, const ITEM* aB, bool aUseClearanceEpsilo
     if( aA->IsVirtual() || aB->IsVirtual() )
         return 0;
 
-    int cl = m_ruleResolver->Clearance( aA, aB, aUseClearanceEpsilon );
+    int rrClearance = m_ruleResolver->Clearance( aA, aB, aUseClearanceEpsilon );
 
-    return cl;
+    if( aOpts.m_overrideClearance && ( rrClearance > 0 || aOpts.m_overrideExemptPairs ) )
+    {
+        int overriddenClearance = aOpts.m_overrideClearance( aA, aB, CLEARANCE_ASPECT::ASP_DEFAULT );
+        
+        // fixme: negative return value from clearance override lambda indicates return to default. Perhaps an enum or a constant
+        // for this case would be better here
+        if( overriddenClearance < 0 ) 
+            return rrClearance;
+        else
+            return overriddenClearance;
+    }
+
+    return rrClearance;
 }
 
 
@@ -247,7 +264,7 @@ struct NODE::DEFAULT_OBSTACLE_VISITOR : public OBSTACLE_VISITOR
         if( m_item == aCandidate )
             return true;
 
-        if( m_ctx->options.m_filter && !m_ctx->options.m_filter( aCandidate ) )
+        if( m_ctx->options.m_filter && !m_ctx->options.m_filter( aCandidate, m_item ) )
             return true;
 
         if( visit( aCandidate ) )
@@ -337,6 +354,7 @@ NODE::OPT_OBSTACLE NODE::NearestObstacle( const LINE* aLine,
             hull.Append( bbox.GetRight(), bbox.GetTop()    );
             hull.Append( bbox.GetRight(), bbox.GetBottom() );
             hull.Append( bbox.GetLeft(),  bbox.GetBottom() );
+            hull.SetClosed( true );
             return hull;
         }
 
@@ -358,7 +376,7 @@ NODE::OPT_OBSTACLE NODE::NearestObstacle( const LINE* aLine,
     {
         const OBSTACLE& obstacle = obstacles[i];
 
-        int clearance = GetClearance( obstacle.m_item, aLine, aOpts.m_useClearanceEpsilon )
+        int clearance = GetClearance( obstacle.m_item, aLine, aOpts.m_useClearanceEpsilon, aOpts )
                             + aLine->Width() / 2;
 
         hullData[i].lineHull = makeHull( ruleResolver->HullCache( obstacle.m_item, clearance,
@@ -367,7 +385,7 @@ NODE::OPT_OBSTACLE NODE::NearestObstacle( const LINE* aLine,
         if( hasVia )
         {
             const VIA& via = aLine->Via();
-            int viaClearance = GetClearance( obstacle.m_item, &via, aOpts.m_useClearanceEpsilon )
+            int viaClearance = GetClearance( obstacle.m_item, &via, aOpts.m_useClearanceEpsilon, aOpts )
                                + via.Diameter( aLine->Layer() ) / 2;
 
             hullData[i].viaHull = makeHull( ruleResolver->HullCache( obstacle.m_item,
@@ -808,8 +826,6 @@ bool NODE::QueryEdgeExclusions( const VECTOR2I& aPos ) const
 
 void NODE::doRemove( ITEM* aItem )
 {
-    bool holeRemoved = false; // fixme: better logic, I don't like this
-
     // case 1: removing an item that is stored in the root node from any branch:
     // mark it as overridden, but do not remove
     if( aItem->BelongsTo( m_root ) && !isRoot() )
@@ -827,10 +843,7 @@ void NODE::doRemove( ITEM* aItem )
         m_index->Remove( aItem );
 
         if( aItem->HasHole() )
-        {
             m_index->Remove( aItem->Hole() );
-            holeRemoved = true;
-        }
     }
 
     // the item belongs to this particular branch: un-reference it
@@ -838,17 +851,10 @@ void NODE::doRemove( ITEM* aItem )
     {
         aItem->SetOwner( nullptr );
         m_root->m_garbageItems.insert( aItem );
-        HOLE *hole = aItem->Hole();
 
-        if( hole )
-        {
-            if( ! holeRemoved )
-            {
-                m_index->Remove( hole ); // hole is not directly owned by NODE but by the parent SOLID/VIA.
-            }
-
+        // The index case above already dropped any hole, and a virtual via's hole was never indexed
+        if( HOLE* hole = aItem->Hole() )
             hole->SetOwner( aItem );
-        }
     }
 }
 
@@ -1073,11 +1079,13 @@ void NODE::Remove( LINE& aLine )
 
 void NODE::followLine( LINKED_ITEM* aCurrent, bool aScanDirection, int& aPos, int aLimit,
                        VECTOR2I* aCorners, LINKED_ITEM** aSegments, bool* aArcReversed,
-                       bool& aGuardHit, bool aStopAtLockedJoints, bool aFollowLockedSegments )
+                       bool& aGuardHit, bool aStopAtLockedJoints, bool aFollowLockedSegments,
+                       bool aAllowSegmentSizeMismatch )
 {
     bool prevReversed = false;
 
     const VECTOR2I guard = aCurrent->Anchor( aScanDirection );
+    const int      startWidth = aCurrent->Width();
 
     for( int count = 0 ; ; ++count )
     {
@@ -1116,11 +1124,12 @@ void NODE::followLine( LINKED_ITEM* aCurrent, bool aScanDirection, int& aPos, in
         if( locked || aPos < 0 || aPos == aLimit )
             break;
 
-        aCurrent = jt->NextSegment( aCurrent, aFollowLockedSegments );
+        LINKED_ITEM* next = jt->NextSegment( aCurrent, aFollowLockedSegments );
 
-        if( !aCurrent )
+        if( !next || ( !aAllowSegmentSizeMismatch && next->Width() != startWidth ) )
             break;
 
+        aCurrent = next;
         prevReversed = ( aCurrent && jt->Pos() == aCurrent->Anchor( aScanDirection ) );
     }
 }
@@ -1149,12 +1158,12 @@ const LINE NODE::AssembleLine( LINKED_ITEM* aSeg, int* aOriginSegmentIndex, bool
     pl.SetOwner( this );
 
     followLine( aSeg, false, i_start, MaxVerts, corners.data(), segs.data(), arcReversed.data(),
-                guardHit, aStopAtLockedJoints, aFollowLockedSegments );
+                guardHit, aStopAtLockedJoints, aFollowLockedSegments, aAllowSegmentSizeMismatch );
 
     if( !guardHit )
     {
         followLine( aSeg, true, i_end, MaxVerts, corners.data(), segs.data(), arcReversed.data(),
-                    guardHit, aStopAtLockedJoints, aFollowLockedSegments );
+                    guardHit, aStopAtLockedJoints, aFollowLockedSegments, aAllowSegmentSizeMismatch );
     }
 
     int n = 0;
@@ -1168,9 +1177,6 @@ const LINE NODE::AssembleLine( LINKED_ITEM* aSeg, int* aOriginSegmentIndex, bool
     {
         const VECTOR2I& p  = corners[i];
         LINKED_ITEM*    li = segs[i];
-
-        if( !aAllowSegmentSizeMismatch && ( li && li->Width() != aSeg->Width() ) )
-            continue;
 
         if( !li || li->Kind() != ITEM::ARC_T )
             line.Append( p );
@@ -1597,17 +1603,23 @@ void NODE::releaseGarbage()
     std::vector<const ITEM*> toDelete;
     toDelete.reserve( m_garbageItems.size() );
 
+    std::vector<const ITEM*> holes;
+
     for( ITEM* item : m_garbageItems )
     {
         if( !item->BelongsTo( this ) )
         {
             toDelete.push_back( item );
+
+            if( item->HasHole() )
+                holes.push_back( item->Hole() );
         }
     }
 
     if( m_ruleResolver )
     {
         m_ruleResolver->ClearCacheForItems( toDelete );
+        m_ruleResolver->ClearCacheForItems( holes );
     }
 
     for( const ITEM* item : toDelete)

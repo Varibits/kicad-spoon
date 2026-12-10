@@ -14,33 +14,41 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
 
+#include <widgets/wx_filepickerctrl.h>
 #include "dialog_sch_import_settings_base.h"
-
-class SCH_EDIT_FRAME;
 
 
 class DIALOG_SCH_IMPORT_SETTINGS : public DIALOG_SCH_IMPORT_SETTINGS_BASE
 {
 public:
-    DIALOG_SCH_IMPORT_SETTINGS( wxWindow* aParent, SCH_EDIT_FRAME* aFrame );
+    DIALOG_SCH_IMPORT_SETTINGS( wxWindow* aParent );
 
-    void OnBrowseClicked( wxCommandEvent& event ) override;
-    void OnSelectAll( wxCommandEvent& event ) override;
-
+    bool TransferDataToWindow() override;
     bool TransferDataFromWindow() override;
 
-    wxString GetFilePath() { return m_filePathCtrl->GetValue(); }
+    wxString GetFilePath() { return m_filePickerCtrl->GetPath(); }
 
 protected:
-    SCH_EDIT_FRAME*  m_frame;
+    void OnSelectAll( wxCommandEvent& event ) override;
+    void OnCheckboxClicked( wxCommandEvent& event ) override;
+
+    bool anyOptionSelected() const;
+
+    /**
+     * Label the toggle for what it will actually do to the current selection.
+     */
+    void updateSelectAllButton();
+
+private:
+    /**
+     * Every import selection checkbox, so that the enable, select-all and deselect-all paths
+     * cannot drift apart as options are added.
+     */
+    std::vector<wxCheckBox*> m_options;
 };
 

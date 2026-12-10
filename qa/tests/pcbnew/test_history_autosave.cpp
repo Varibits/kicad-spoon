@@ -14,21 +14,27 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
+#include <qa_utils/file_utils.h>
 
 #include <board.h>
+#include <board_design_settings.h>
 #include <local_history.h>
+#include <pcbnew_utils/board_file_utils.h>
 #include <pgm_base.h>
 #include <project.h>
+#include <project/project_file.h>
+#include <scoped_set_reset.h>
 #include <settings/common_settings.h>
 #include <settings/settings_manager.h>
 
 #include <git2.h>
 
+#include <algorithm>
+#include <memory>
 #include <vector>
 
 #include <wx/datetime.h>
@@ -50,29 +56,30 @@ struct LIBGIT2_SCOPE
 };
 
 
-struct SCOPED_BOOL_OVERRIDE
+struct SCOPED_PGM_BACKUP_SETTINGS
 {
-    explicit SCOPED_BOOL_OVERRIDE( bool& aFlag ) : m_flag( aFlag ), m_original( aFlag ) {}
-    ~SCOPED_BOOL_OVERRIDE() { m_flag = m_original; }
-
-    bool& m_flag;
-    bool  m_original;
-};
-
-
-// Restore the backup location on destruction so a thrown BOOST_REQUIRE cannot leak the
-// override into later tests.
-struct SCOPED_BACKUP_LOCATION_OVERRIDE
-{
-    explicit SCOPED_BACKUP_LOCATION_OVERRIDE( BACKUP_LOCATION& aLocation ) :
-            m_location( aLocation ), m_original( aLocation )
+    /**
+     * @brief RAII class to ensure the PGM backup setting is set to a
+     * known state during the scope.
+     *
+     * Users can change the backup settings within the scope at will and they will
+     * be restored to the original state when the scope ends.
+     */
+    explicit SCOPED_PGM_BACKUP_SETTINGS() :
+            m_backupReset( Pgm().GetCommonSettings()->m_Backup )
     {
+        // Zero-init, with some useful defaults.
+        static const COMMON_SETTINGS::AUTO_BACKUP s_defaultState = {
+            .enabled = true,
+            .format = BACKUP_FORMAT::INCREMENTAL,
+            .location = BACKUP_LOCATION::PROJECT_DIR,
+            .limit_total_size = COMMON_SETTINGS::AUTO_BACKUP::UNLIMITED_SIZE,
+        };
+
+        Pgm().GetCommonSettings()->m_Backup = s_defaultState;
     }
 
-    ~SCOPED_BACKUP_LOCATION_OVERRIDE() { m_location = m_original; }
-
-    BACKUP_LOCATION& m_location;
-    BACKUP_LOCATION  m_original;
+    SCOPED_SET_RESET<COMMON_SETTINGS::AUTO_BACKUP> m_backupReset;
 };
 
 
@@ -91,38 +98,83 @@ struct SCOPED_PROJECT_LOAD
 };
 
 
-// Recursively remove the directory on destruction so test failures (which throw out of
-// BOOST_REQUIRE) do not leak temp directories.
-struct SCOPED_TEMP_DIR
-{
-    explicit SCOPED_TEMP_DIR( const wxString& aPrefix )
-    {
-        wxString base = wxStandardPaths::Get().GetTempDir();
-        m_path = base + wxFileName::GetPathSeparator() + aPrefix
-                 + wxString::Format( wxS( "_%lu_%ld" ),
-                                     static_cast<unsigned long>( ::wxGetProcessId() ),
-                                     static_cast<long>( wxDateTime::UNow().GetTicks() ) );
-        wxFileName::Mkdir( m_path, 0777, wxPATH_MKDIR_FULL );
-    }
-
-    ~SCOPED_TEMP_DIR()
-    {
-        if( !m_path.IsEmpty() && wxDirExists( m_path ) )
-            wxFileName::Rmdir( m_path, wxPATH_RMDIR_RECURSIVE );
-    }
-
-    const wxString& Path() const { return m_path; }
-
-    wxString m_path;
-};
-
-
 void writeTextFile( const wxString& aPath, const wxString& aContents )
 {
-    wxFFile f( aPath, wxT( "w" ) );
+    wxFFile f( aPath, wxT( "wb" ) );
     BOOST_REQUIRE( f.IsOpened() );
     f.Write( aContents );
     f.Close();
+}
+
+
+std::string readTextFile( const wxString& aPath )
+{
+    wxFFile f( aPath, wxT( "rb" ) );
+    BOOST_REQUIRE( f.IsOpened() );
+
+    wxString text;
+    BOOST_REQUIRE( f.ReadAll( &text ) );
+
+    return text.ToStdString();
+}
+
+
+std::string historyEntryBytes( const HISTORY_FILE_DATA& aEntry )
+{
+    if( !aEntry.content.empty() )
+        return aEntry.content;
+
+    if( !aEntry.sourcePath.IsEmpty() )
+        return readTextFile( aEntry.sourcePath );
+
+    return std::string();
+}
+
+
+// One project seeded on disk and loaded, shared by the snapshot tests.
+struct SNAPSHOT_PROJECT
+{
+    SNAPSHOT_PROJECT( const wxString& aDirPrefix, const wxString& aFileName ) :
+            m_tempDir( aDirPrefix ),
+            m_proPath( m_tempDir.ChildPathStr( aFileName ) )
+    {
+        writeTextFile( m_proPath, wxS( "{ \"meta\": { \"version\": 3 } }\n" ) );
+        m_project = std::make_unique<SCOPED_PROJECT_LOAD>( m_mgr, m_proPath );
+    }
+
+    PROJECT&      Project() { return m_mgr.Prj(); }
+    PROJECT_FILE& ProjectFile() { return m_mgr.Prj().GetProjectFile(); }
+
+    SETTINGS_MANAGER                     m_mgr;
+    KI_TEST::SCOPED_TEMP_DIR             m_tempDir;
+    wxString                             m_proPath;
+    std::unique_ptr<SCOPED_PROJECT_LOAD> m_project;
+};
+
+
+void addViaStackPreset( BOARD_DESIGN_SETTINGS& aSettings, const wxString& aName )
+{
+    VIA_STACK_PRESET preset;
+    preset.m_Name = aName;
+    aSettings.m_ViaStackPresets.push_back( preset );
+}
+
+
+// Snapshot the project and return the bytes recorded for the .kicad_pro.
+std::string snapshotProjectBytes( PROJECT& aProject )
+{
+    std::vector<HISTORY_FILE_DATA> fileData;
+    aProject.SaveToHistory( aProject.GetProjectPath(), fileData );
+
+    auto it = std::find_if( fileData.begin(), fileData.end(),
+                            []( const HISTORY_FILE_DATA& aEntry )
+                            {
+                                return aEntry.relativePath.EndsWith( wxS( ".kicad_pro" ) );
+                            } );
+
+    BOOST_REQUIRE( it != fileData.end() );
+
+    return historyEntryBytes( *it );
 }
 }  // namespace
 
@@ -190,12 +242,10 @@ BOOST_AUTO_TEST_CASE( NoSnapshotWithoutProjectFile )
 {
     LIBGIT2_SCOPE libgit;
 
-    bool& backupEnabled = Pgm().GetCommonSettings()->m_Backup.enabled;
-    SCOPED_BOOL_OVERRIDE restoreBackupFlag( backupEnabled );
-    backupEnabled = true;
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
 
-    SCOPED_TEMP_DIR notAProject( wxS( "kicad_qa_no_project" ) );
-    const wxString& path = notAProject.Path();
+    KI_TEST::SCOPED_TEMP_DIR notAProject( wxS( "kicad_qa_no_project" ) );
+    const wxString& path = notAProject.PathStr();
 
     // Drop a board file in but no .kicad_pro - this mirrors saving a board to /tmp
     // from standalone pcbnew.
@@ -225,12 +275,10 @@ BOOST_AUTO_TEST_CASE( CommitFullProjectSnapshotHandlesSubdirectories )
 {
     LIBGIT2_SCOPE libgit;
 
-    bool& backupEnabled = Pgm().GetCommonSettings()->m_Backup.enabled;
-    SCOPED_BOOL_OVERRIDE restoreBackupFlag( backupEnabled );
-    backupEnabled = true;
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
 
-    SCOPED_TEMP_DIR project( wxS( "kicad_qa_subdirs" ) );
-    const wxString& path = project.Path();
+    KI_TEST::SCOPED_TEMP_DIR project( wxS( "kicad_qa_subdirs" ) );
+    const wxString& path = project.PathStr();
 
     writeTextFile( path + wxFileName::GetPathSeparator() + wxS( "subdirs.kicad_pro" ), wxS( "{}\n" ) );
     writeTextFile( path + wxFileName::GetPathSeparator() + wxS( "subdirs.kicad_pcb" ),
@@ -274,12 +322,10 @@ BOOST_AUTO_TEST_CASE( RestoreCommitPreservesZipBackupsDirectory )
     LIBGIT2_SCOPE libgit;
 
     // LOCAL_HISTORY early-exits when backups are disabled.
-    bool& backupEnabled = Pgm().GetCommonSettings()->m_Backup.enabled;
-    SCOPED_BOOL_OVERRIDE restoreBackupFlag( backupEnabled );
-    backupEnabled = true;
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
 
-    SCOPED_TEMP_DIR tempProject( wxS( "kicad_qa_issue24016" ) );
-    const wxString& projectPath = tempProject.Path();
+    KI_TEST::SCOPED_TEMP_DIR tempProject( wxS( "kicad_qa_issue24016" ) );
+    const wxString& projectPath = tempProject.PathStr();
 
     wxString boardPath =
             projectPath + wxFileName::GetPathSeparator() + wxS( "issue24016.kicad_pcb" );
@@ -335,12 +381,10 @@ BOOST_AUTO_TEST_CASE( RestoreCommitPreservesNestedProject )
 {
     LIBGIT2_SCOPE libgit;
 
-    bool& backupEnabled = Pgm().GetCommonSettings()->m_Backup.enabled;
-    SCOPED_BOOL_OVERRIDE restoreBackupFlag( backupEnabled );
-    backupEnabled = true;
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
 
-    SCOPED_TEMP_DIR tempProject( wxS( "kicad_qa_nested_project" ) );
-    const wxString& projectPath = tempProject.Path();
+    KI_TEST::SCOPED_TEMP_DIR tempProject( wxS( "kicad_qa_nested_project" ) );
+    const wxString& projectPath = tempProject.PathStr();
 
     // Parent project (projectA): minimal .kicad_pro plus a board file.
     wxString parentPro = projectPath + wxFileName::GetPathSeparator() + wxS( "projectA.kicad_pro" );
@@ -397,12 +441,10 @@ BOOST_AUTO_TEST_CASE( RestoreCommitRetainsTimestampedBackup )
 {
     LIBGIT2_SCOPE libgit;
 
-    bool& backupEnabled = Pgm().GetCommonSettings()->m_Backup.enabled;
-    SCOPED_BOOL_OVERRIDE restoreBackupFlag( backupEnabled );
-    backupEnabled = true;
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
 
-    SCOPED_TEMP_DIR tempProject( wxS( "kicad_qa_retained_backup" ) );
-    const wxString& projectPath = tempProject.Path();
+    KI_TEST::SCOPED_TEMP_DIR tempProject( wxS( "kicad_qa_retained_backup" ) );
+    const wxString& projectPath = tempProject.PathStr();
 
     wxString boardPath = projectPath + wxFileName::GetPathSeparator() + wxS( "rb.kicad_pcb" );
     wxString projectFile = projectPath + wxFileName::GetPathSeparator() + wxS( "rb.kicad_pro" );
@@ -470,12 +512,10 @@ BOOST_AUTO_TEST_CASE( CommitFullProjectSnapshotExcludesNonKiCadFiles )
 {
     LIBGIT2_SCOPE libgit;
 
-    bool&                backupEnabled = Pgm().GetCommonSettings()->m_Backup.enabled;
-    SCOPED_BOOL_OVERRIDE restoreBackupFlag( backupEnabled );
-    backupEnabled = true;
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
 
-    SCOPED_TEMP_DIR project( wxS( "kicad_qa_privacy" ) );
-    const wxString& path = project.Path();
+    KI_TEST::SCOPED_TEMP_DIR project( wxS( "kicad_qa_privacy" ) );
+    const wxString& path = project.PathStr();
 
     writeTextFile( path + wxFileName::GetPathSeparator() + wxS( "p.kicad_pro" ), wxS( "{}\n" ) );
     writeTextFile( path + wxFileName::GetPathSeparator() + wxS( "p.kicad_pcb" ),
@@ -549,12 +589,10 @@ BOOST_AUTO_TEST_CASE( FirstAutosaveSkipsCommitWhenStagedMatchesDisk )
 {
     LIBGIT2_SCOPE libgit;
 
-    bool&                backupEnabled = Pgm().GetCommonSettings()->m_Backup.enabled;
-    SCOPED_BOOL_OVERRIDE restoreBackupFlag( backupEnabled );
-    backupEnabled = true;
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
 
-    SCOPED_TEMP_DIR project( wxS( "kicad_qa_first_idle_autosave" ) );
-    const wxString& path = project.Path();
+    KI_TEST::SCOPED_TEMP_DIR project( wxS( "kicad_qa_first_idle_autosave" ) );
+    const wxString& path = project.PathStr();
 
     writeTextFile( path + wxFileName::GetPathSeparator() + wxS( "p.kicad_pro" ), wxS( "{}\n" ) );
     writeTextFile( path + wxFileName::GetPathSeparator() + wxS( "p.kicad_pcb" ),
@@ -564,6 +602,8 @@ BOOST_AUTO_TEST_CASE( FirstAutosaveSkipsCommitWhenStagedMatchesDisk )
 
     // Mutating this between calls simulates the user editing the in-memory document.
     std::string inMemoryContent = "(kicad_pcb (version 20240108))\n";
+    BOOST_REQUIRE_EQUAL( readTextFile( path + wxFileName::GetPathSeparator() + wxS( "p.kicad_pcb" ) ),
+                         inMemoryContent );
 
     auto saver = [&inMemoryContent]( const wxString&, std::vector<HISTORY_FILE_DATA>& aFileData )
     {
@@ -599,6 +639,61 @@ BOOST_AUTO_TEST_CASE( FirstAutosaveSkipsCommitWhenStagedMatchesDisk )
 
 
 /**
+ * A saver tied to a document's lifetime token must be skipped, and dropped, once the document is
+ * destroyed.  The autosave timer is shared across editor frames, so a saver that outlives its
+ * BOARD/SCHEMATIC would serialize freed memory -- the autosave-saver use-after-free behind the
+ * crashes in EDA_BASE_FRAME::doAutoSave (Sentry KICAD-159V PCB, KICAD-17F5 SCH).
+ */
+BOOST_AUTO_TEST_CASE( SaverSkippedAfterOwningDocumentDestroyed )
+{
+    LIBGIT2_SCOPE libgit;
+
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
+
+    KI_TEST::SCOPED_TEMP_DIR project( wxS( "kicad_qa_saver_lifetime" ) );
+    const wxString&  path = project.PathStr();
+    const wxString   sep = wxFileName::GetPathSeparator();
+
+    writeTextFile( path + sep + wxS( "p.kicad_pro" ), wxS( "{}\n" ) );
+    writeTextFile( path + sep + wxS( "p.kicad_pcb" ), wxS( "(kicad_pcb (version 20240108))\n" ) );
+
+    LOCAL_HISTORY history;
+
+    // The saver only touches this heap counter, so it stays safe to invoke after the board is gone;
+    // gating it on the board's token is the behaviour under test.
+    auto                   runCount = std::make_shared<int>( 0 );
+    std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
+
+    history.RegisterSaver( board.get(),
+            [runCount]( const wxString&, std::vector<HISTORY_FILE_DATA>& aFileData )
+            {
+                ++( *runCount );
+
+                HISTORY_FILE_DATA entry;
+                entry.relativePath = wxS( "p.kicad_pcb" );
+                entry.content = "(kicad_pcb (version 20240108) (edited yes))\n";
+                aFileData.push_back( std::move( entry ) );
+            },
+            board->GetHistoryLifetimeToken() );
+
+    // Positive control: while the board is alive the saver runs.
+    history.RunRegisteredSaversAndCommit( path, wxS( "Autosave" ), wxEmptyString );
+    history.WaitForPendingSave();
+    BOOST_CHECK_EQUAL( *runCount, 1 );
+
+    // Destroy the document; its expired token must make both runners skip and drop the saver.
+    board.reset();
+
+    history.RunRegisteredSaversAndCommit( path, wxS( "Autosave" ), wxEmptyString );
+    history.WaitForPendingSave();
+    BOOST_CHECK_MESSAGE( *runCount == 1, "commit runner invoked a saver whose board was destroyed" );
+
+    history.RunRegisteredSaversAsAutosaveFiles( path );
+    BOOST_CHECK_MESSAGE( *runCount == 1, "autosave-file runner invoked a saver whose board was destroyed" );
+}
+
+
+/**
  * Manual save on a fresh project (saver output == disk) must still commit, so the user's
  * first explicit save shows up in the history dialog.  Counterpart to
  * FirstAutosaveSkipsCommitWhenStagedMatchesDisk.
@@ -607,12 +702,10 @@ BOOST_AUTO_TEST_CASE( FirstManualSaveAlwaysCommitsOnFreshProject )
 {
     LIBGIT2_SCOPE libgit;
 
-    bool&                backupEnabled = Pgm().GetCommonSettings()->m_Backup.enabled;
-    SCOPED_BOOL_OVERRIDE restoreBackupFlag( backupEnabled );
-    backupEnabled = true;
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
 
-    SCOPED_TEMP_DIR project( wxS( "kicad_qa_first_manual_save" ) );
-    const wxString& path = project.Path();
+    KI_TEST::SCOPED_TEMP_DIR project( wxS( "kicad_qa_first_manual_save" ) );
+    const wxString& path = project.PathStr();
 
     writeTextFile( path + wxFileName::GetPathSeparator() + wxS( "p.kicad_pro" ), wxS( "{}\n" ) );
     writeTextFile( path + wxFileName::GetPathSeparator() + wxS( "p.kicad_pcb" ),
@@ -642,20 +735,94 @@ BOOST_AUTO_TEST_CASE( FirstManualSaveAlwaysCommitsOnFreshProject )
 }
 
 
+// With backups enabled but the format set to Zip, autosave uses legacy recovery files, so the
+// incremental git-commit path must be a no-op rather than extending a history the user switched
+// off (issue 24773).
+BOOST_AUTO_TEST_CASE( ZipFormatSkipsIncrementalAutosave )
+{
+    LIBGIT2_SCOPE libgit;
+
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
+    Pgm().GetCommonSettings()->m_Backup.format = BACKUP_FORMAT::ZIP;
+    Pgm().GetCommonSettings()->m_Backup.location = BACKUP_LOCATION::PROJECT_DIR;
+
+    KI_TEST::SCOPED_TEMP_DIR project( wxS( "kicad_qa_zip_skips_incremental" ) );
+    const wxString& path = project.PathStr();
+
+    writeTextFile( path + wxFileName::GetPathSeparator() + wxS( "p.kicad_pro" ), wxS( "{}\n" ) );
+    writeTextFile( path + wxFileName::GetPathSeparator() + wxS( "p.kicad_pcb" ),
+                   wxS( "(kicad_pcb (version 20240108))\n" ) );
+
+    LOCAL_HISTORY history;
+
+    auto saver = []( const wxString&, std::vector<HISTORY_FILE_DATA>& aFileData )
+    {
+        HISTORY_FILE_DATA entry;
+        entry.relativePath = wxS( "p.kicad_pcb" );
+        entry.content = "(kicad_pcb (version 20240108) (edited yes))\n";
+        aFileData.push_back( std::move( entry ) );
+    };
+
+    history.RegisterSaver( &history, saver );
+
+    BOOST_REQUIRE( history.RunRegisteredSaversAndCommit( path, wxS( "Autosave" ), wxEmptyString ) );
+    history.WaitForPendingSave();
+
+    BOOST_CHECK_MESSAGE( history.GetHeadHash( path ).IsEmpty(),
+                         "zip backup format must not create incremental autosave commits" );
+
+    history.UnregisterSaver( &history );
+}
+
+
+// The Zip backup format must reliably write legacy recovery files on autosave so a crash does
+// not lose work between manual saves (issue 24773).
+BOOST_AUTO_TEST_CASE( ZipFormatWritesRecoveryFiles )
+{
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
+    Pgm().GetCommonSettings()->m_Backup.format = BACKUP_FORMAT::ZIP;
+    Pgm().GetCommonSettings()->m_Backup.location = BACKUP_LOCATION::PROJECT_DIR;
+
+    KI_TEST::SCOPED_TEMP_DIR project( wxS( "kicad_qa_zip_recovery_files" ) );
+    const wxString& path = project.PathStr();
+    const wxString  sep = wxFileName::GetPathSeparator();
+
+    writeTextFile( path + sep + wxS( "p.kicad_pro" ), wxS( "{}\n" ) );
+
+    SETTINGS_MANAGER&   mgr = Pgm().GetSettingsManager();
+    SCOPED_PROJECT_LOAD loadedProject( mgr, path + sep + wxS( "p.kicad_pro" ) );
+
+    LOCAL_HISTORY history;
+
+    auto saver = []( const wxString&, std::vector<HISTORY_FILE_DATA>& aFileData )
+    {
+        HISTORY_FILE_DATA entry;
+        entry.relativePath = wxS( "p.kicad_pcb" );
+        entry.content = "(kicad_pcb (version 20240108) (edited yes))\n";
+        aFileData.push_back( std::move( entry ) );
+    };
+
+    history.RegisterSaver( &history, saver );
+
+    BOOST_REQUIRE( history.RunRegisteredSaversAsAutosaveFiles( path ) );
+
+    wxString autosavePath = path + sep + wxS( "_autosave-p.kicad_pcb" );
+    BOOST_CHECK_MESSAGE( wxFileExists( autosavePath ),
+                         "zip backup format must write autosave recovery files" );
+
+    history.UnregisterSaver( &history );
+}
+
+
 // A content-identical autosave with a newer mtime (cloud-sync touch) must not be flagged
 // stale, or recovery prompts fire on every open with nothing to restore (issue 24126).
 BOOST_AUTO_TEST_CASE( CloudSyncTouchedAutosaveFalselyFlaggedStale )
 {
-    bool&                backupEnabled = Pgm().GetCommonSettings()->m_Backup.enabled;
-    SCOPED_BOOL_OVERRIDE restoreBackupFlag( backupEnabled );
-    backupEnabled = true;
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
+    Pgm().GetCommonSettings()->m_Backup.location = BACKUP_LOCATION::PROJECT_DIR;
 
-    BACKUP_LOCATION& location = Pgm().GetCommonSettings()->m_Backup.location;
-    SCOPED_BACKUP_LOCATION_OVERRIDE restoreLocation( location );
-    location = BACKUP_LOCATION::PROJECT_DIR;
-
-    SCOPED_TEMP_DIR project( wxS( "kicad_qa_cloudsync_autosave" ) );
-    const wxString& path = project.Path();
+    KI_TEST::SCOPED_TEMP_DIR project( wxS( "kicad_qa_cloudsync_autosave" ) );
+    const wxString& path = project.PathStr();
     const wxString  sep = wxFileName::GetPathSeparator();
 
     // FindStaleAutosaveFiles resolves the autosave root through the active project, so it must
@@ -693,16 +860,11 @@ BOOST_AUTO_TEST_CASE( CloudSyncTouchedAutosaveFalselyFlaggedStale )
 // must still be flagged stale so recovery continues to fire.
 BOOST_AUTO_TEST_CASE( DivergentAutosaveStillFlaggedStale )
 {
-    bool&                backupEnabled = Pgm().GetCommonSettings()->m_Backup.enabled;
-    SCOPED_BOOL_OVERRIDE restoreBackupFlag( backupEnabled );
-    backupEnabled = true;
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
+    Pgm().GetCommonSettings()->m_Backup.location = BACKUP_LOCATION::PROJECT_DIR;
 
-    BACKUP_LOCATION& location = Pgm().GetCommonSettings()->m_Backup.location;
-    SCOPED_BACKUP_LOCATION_OVERRIDE restoreLocation( location );
-    location = BACKUP_LOCATION::PROJECT_DIR;
-
-    SCOPED_TEMP_DIR project( wxS( "kicad_qa_divergent_autosave" ) );
-    const wxString& path = project.Path();
+    KI_TEST::SCOPED_TEMP_DIR project( wxS( "kicad_qa_divergent_autosave" ) );
+    const wxString& path = project.PathStr();
     const wxString  sep = wxFileName::GetPathSeparator();
 
     writeTextFile( path + sep + wxS( "p.kicad_pro" ), wxS( "{}\n" ) );
@@ -728,6 +890,208 @@ BOOST_AUTO_TEST_CASE( DivergentAutosaveStillFlaggedStale )
 
     BOOST_CHECK_MESSAGE( stale.size() == 1,
                          "Genuinely divergent autosave must still be flagged stale for recovery" );
+}
+
+
+// Revert discards the edits an autosave holds, so a reload must not offer it for recovery (WIN-49).
+BOOST_AUTO_TEST_CASE( RevertDiscardsTheReloadedDocumentsAutosave )
+{
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
+    Pgm().GetCommonSettings()->m_Backup.location = BACKUP_LOCATION::PROJECT_DIR;
+
+    KI_TEST::SCOPED_TEMP_DIR project( wxS( "kicad_qa_revert_autosave" ) );
+    const wxString& path = project.PathStr();
+    const wxString  sep = wxFileName::GetPathSeparator();
+
+    writeTextFile( path + sep + wxS( "p.kicad_pro" ), wxS( "{}\n" ) );
+
+    SETTINGS_MANAGER&   mgr = Pgm().GetSettingsManager();
+    SCOPED_PROJECT_LOAD loadedProject( mgr, path + sep + wxS( "p.kicad_pro" ) );
+
+    const wxString sourcePath = path + sep + wxS( "p.kicad_pcb" );
+    const wxString autosavePath = path + sep + wxS( "_autosave-p.kicad_pcb" );
+    const wxString schAutosave = path + sep + wxS( "_autosave-p.kicad_sch" );
+    const wxString board =
+            wxString::FromUTF8( readTextFile( KI_TEST::GetPcbnewTestDataDir() + "api_kitchen_sink.kicad_pcb" ) );
+
+    writeTextFile( sourcePath, board );
+    writeTextFile( autosavePath, board + wxS( "\n" ) );
+    writeTextFile( path + sep + wxS( "p.kicad_sch" ), wxS( "(kicad_sch)\n" ) );
+    writeTextFile( schAutosave, wxS( "(kicad_sch (edited yes))\n" ) );
+
+    wxDateTime newerMtime = wxFileName( sourcePath ).GetModificationTime() + wxTimeSpan::Seconds( 60 );
+    BOOST_REQUIRE( wxFileName( autosavePath ).SetTimes( &newerMtime, &newerMtime, nullptr ) );
+    BOOST_REQUIRE( wxFileName( schAutosave ).SetTimes( &newerMtime, &newerMtime, nullptr ) );
+
+    LOCAL_HISTORY         history;
+    std::vector<wxString> exts{ wxS( "kicad_pcb" ) };
+
+    auto offered = history.ResolveAutosavesForLoad( path, exts, false );
+    BOOST_CHECK_EQUAL( offered.size(), 1u );
+    BOOST_REQUIRE( wxFileExists( autosavePath ) );
+
+    offered = history.ResolveAutosavesForLoad( path, exts, true );
+    BOOST_CHECK( offered.empty() );
+    BOOST_CHECK( !wxFileExists( autosavePath ) );
+    BOOST_CHECK_MESSAGE( wxFileExists( schAutosave ), "revert of a board must not drop the schematic autosave" );
+}
+
+
+BOOST_AUTO_TEST_CASE( EnforceSizeLimitKeepsUnstagedFilesInNextSnapshot )
+{
+    LIBGIT2_SCOPE libgit;
+
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
+
+    KI_TEST::SCOPED_TEMP_DIR project( wxS( "kicad_qa_trim_partial_save" ) );
+    const wxString& path = project.PathStr();
+    const wxString  sep = wxFileName::GetPathSeparator();
+
+    writeTextFile( path + sep + wxS( "trim.kicad_pro" ), wxS( "{}\n" ) );
+    writeTextFile( path + sep + wxS( "trim.kicad_pcb" ), wxS( "(kicad_pcb (version 20240108))\n" ) );
+    writeTextFile( path + sep + wxS( "trim.kicad_sch" ), wxS( "(kicad_sch (version 20240108))\n" ) );
+
+    LOCAL_HISTORY history;
+    BOOST_REQUIRE( history.CommitFullProjectSnapshot( path, wxS( "Initial" ) ) );
+
+    writeTextFile( path + sep + wxS( "trim.kicad_pcb" ), wxS( "(kicad_pcb (version 20240108) (net 1))\n" ) );
+    BOOST_REQUIRE( history.CommitFullProjectSnapshot( path, wxS( "Second" ) ) );
+
+    BOOST_REQUIRE( history.EnforceSizeLimit( path, 1 ) );
+
+    writeTextFile( path + sep + wxS( "trim.kicad_sch" ), wxS( "(kicad_sch (version 20240108) (mod))\n" ) );
+    BOOST_REQUIRE( history.CommitSnapshot( { path + sep + wxS( "trim.kicad_sch" ) }, wxS( "Sch Save" ) ) );
+
+    wxString        historyDir = path + sep + wxS( ".history" );
+    git_repository* repo = nullptr;
+    BOOST_REQUIRE( git_repository_open( &repo, historyDir.mb_str().data() ) == 0 );
+
+    git_oid     headOid;
+    git_commit* head = nullptr;
+    git_tree*   tree = nullptr;
+    BOOST_REQUIRE( git_reference_name_to_id( &headOid, repo, "HEAD" ) == 0 );
+    BOOST_REQUIRE( git_commit_lookup( &head, repo, &headOid ) == 0 );
+    BOOST_REQUIRE( git_commit_tree( &tree, head ) == 0 );
+
+    BOOST_CHECK_MESSAGE( git_tree_entry_byname( tree, "trim.kicad_sch" ),
+                         "schematic missing from snapshot after trim" );
+    BOOST_CHECK_MESSAGE( git_tree_entry_byname( tree, "trim.kicad_pcb" ), "board dropped from snapshot after trim" );
+    BOOST_CHECK_MESSAGE( git_tree_entry_byname( tree, "trim.kicad_pro" ),
+                         "project file dropped from snapshot after trim" );
+
+    git_tree_free( tree );
+    git_commit_free( head );
+    git_repository_free( repo );
+}
+
+
+// A snapshot must serialize the live project settings, not copy the stale file from disk.
+BOOST_AUTO_TEST_CASE( ProjectSnapshotCarriesUnsavedSettings )
+{
+    SNAPSHOT_PROJECT tc( wxS( "kicad_qa_pro_snapshot" ), wxS( "snap.kicad_pro" ) );
+    BOOST_REQUIRE( tc.m_mgr.SaveProject() );
+
+    BOARD_DESIGN_SETTINGS bds( &tc.ProjectFile(), "board.design_settings" );
+    addViaStackPreset( bds, wxS( "History Preset" ) );
+
+    std::string bytes = snapshotProjectBytes( tc.Project() );
+
+    BOOST_CHECK_MESSAGE( bytes.find( "History Preset" ) != std::string::npos,
+                         "project file snapshot must carry the unsaved via stack preset" );
+}
+
+
+// The snapshot flush must not swallow the next real save.
+BOOST_AUTO_TEST_CASE( ProjectSaveStillWritesAfterSnapshot )
+{
+    SNAPSHOT_PROJECT tc( wxS( "kicad_qa_pro_snapshot_save" ), wxS( "snapsave.kicad_pro" ) );
+    BOOST_REQUIRE( tc.m_mgr.SaveProject() );
+
+    PROJECT_FILE&         projectFile = tc.ProjectFile();
+    BOARD_DESIGN_SETTINGS bds( &projectFile, "board.design_settings" );
+    addViaStackPreset( bds, wxS( "History Preset" ) );
+
+    projectFile.m_TextVars[wxS( "HISTORY_VAR" )] = wxS( "kept" );
+
+    snapshotProjectBytes( tc.Project() );
+
+    BOOST_CHECK_MESSAGE( projectFile.SaveToFile( tc.m_tempDir.PathStr() ),
+                         "a real save after the snapshot must still write the file" );
+
+    std::string onDisk = readTextFile( tc.m_proPath );
+
+    BOOST_CHECK_MESSAGE( onDisk.find( "History Preset" ) != std::string::npos,
+                         "the via stack preset must reach the file after the snapshot" );
+    BOOST_CHECK_MESSAGE( onDisk.find( "HISTORY_VAR" ) != std::string::npos,
+                         "the text variable must reach the file after the snapshot" );
+}
+
+
+// A snapshot of a clean project must not make the next save rewrite an unchanged file (#24402).
+BOOST_AUTO_TEST_CASE( ProjectSnapshotDoesNotDirtyACleanProject )
+{
+    SNAPSHOT_PROJECT tc( wxS( "kicad_qa_pro_snapshot_clean" ), wxS( "snapclean.kicad_pro" ) );
+
+    PROJECT_FILE&         projectFile = tc.ProjectFile();
+    BOARD_DESIGN_SETTINGS bds( &projectFile, "board.design_settings" );
+
+    BOOST_REQUIRE( tc.m_mgr.SaveProject() );
+
+    std::string before = readTextFile( tc.m_proPath );
+
+    snapshotProjectBytes( tc.Project() );
+
+    BOOST_CHECK_MESSAGE( !projectFile.SaveToFile( tc.m_tempDir.PathStr() ),
+                         "an unchanged project must not be rewritten after a snapshot" );
+    BOOST_CHECK_EQUAL( before, readTextFile( tc.m_proPath ) );
+}
+
+
+// History compares read the rules and library tables from the snapshot, so it must track them
+BOOST_AUTO_TEST_CASE( ProjectSnapshotTracksRulesAndLibTables )
+{
+    LIBGIT2_SCOPE              libgit;
+    SCOPED_PGM_BACKUP_SETTINGS restorePgmBackup;
+
+    SNAPSHOT_PROJECT tc( wxS( "kicad_qa_pro_snapshot_files" ), wxS( "files.kicad_pro" ) );
+    const wxString   rules = tc.m_tempDir.ChildPathStr( wxS( "files.kicad_dru" ) );
+    const wxString   path = tc.Project().GetProjectPath();
+
+    writeTextFile( rules, wxS( "(version 1)\n" ) );
+    writeTextFile( tc.m_tempDir.ChildPathStr( wxS( "fp-lib-table" ) ), wxS( "(fp_lib_table)\n" ) );
+
+    LOCAL_HISTORY history;
+    history.RegisterProjectSaver( &tc.Project() );
+
+    auto headHas = [&]( const char* aName )
+    {
+        git_repository* repo = nullptr;
+        BOOST_REQUIRE( git_repository_open( &repo, ( path + wxS( ".history" ) ).mb_str().data() ) == 0 );
+
+        git_oid     headOid;
+        git_commit* head = nullptr;
+        git_tree*   tree = nullptr;
+        BOOST_REQUIRE( git_reference_name_to_id( &headOid, repo, "HEAD" ) == 0 );
+        BOOST_REQUIRE( git_commit_lookup( &head, repo, &headOid ) == 0 );
+        BOOST_REQUIRE( git_commit_tree( &tree, head ) == 0 );
+
+        const bool found = git_tree_entry_byname( tree, aName ) != nullptr;
+
+        git_tree_free( tree );
+        git_commit_free( head );
+        git_repository_free( repo );
+        return found;
+    };
+
+    BOOST_REQUIRE( history.RunRegisteredSaversAndCommit( path, wxS( "Save" ), wxS( "pcb" ) ) );
+    BOOST_CHECK( headHas( "files.kicad_dru" ) );
+    BOOST_CHECK( headHas( "fp-lib-table" ) );
+
+    BOOST_REQUIRE( wxRemoveFile( rules ) );
+    BOOST_REQUIRE( history.RunRegisteredSaversAndCommit( path, wxS( "Save" ), wxS( "pcb" ) ) );
+    BOOST_CHECK( !headHas( "files.kicad_dru" ) );
+
+    history.UnregisterSaver( &tc.Project() );
 }
 
 

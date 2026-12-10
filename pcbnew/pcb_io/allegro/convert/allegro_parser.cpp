@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "convert/allegro_parser.h"
@@ -51,24 +47,15 @@ static const wxChar* const traceAllegroParserBlocks = wxT( "KICAD_ALLEGRO_PARSER
 static const wxChar* const traceAllegroPerf = wxT( "KICAD_ALLEGRO_PERF" );
 
 
-static FILE_HEADER::LINKED_LIST ReadLL( FILE_STREAM& aStream, FMT_VER aVer )
+static FILE_HEADER::LINKED_LIST ReadLL( FILE_STREAM& aStream )
 {
-    uint32_t w1 = aStream.ReadU32();
-    uint32_t w2 = aStream.ReadU32();
+    // Every format version stores the tail (chain terminator) first, then the head
+    uint32_t tail = aStream.ReadU32();
+    uint32_t head = aStream.ReadU32();
 
-    if( aVer >= FMT_VER::V_180 )
-    {
-        // V18 stores head (chain start key) first, tail (sentinel key) second
-        return FILE_HEADER::LINKED_LIST{
-            .m_Tail = w2,
-            .m_Head = w1,
-        };
-    }
-
-    // V16/V17 stores tail (sentinel pointer) first, head (chain start) second
     return FILE_HEADER::LINKED_LIST{
-        .m_Tail = w1,
-        .m_Head = w2,
+        .m_Tail = tail,
+        .m_Head = head,
     };
 }
 
@@ -99,7 +86,7 @@ static void ReadArrayU32( FILE_STREAM& aStream, ARRAY& aArray )
 
 
 template <typename T>
-static T ReadField( FILE_STREAM& aStream, FMT_VER aFmtVer )
+static T ReadField( FILE_STREAM& aStream )
 {
     T field;
     if constexpr( std::is_same_v<T, uint32_t> )
@@ -109,6 +96,11 @@ static T ReadField( FILE_STREAM& aStream, FMT_VER aFmtVer )
     else if constexpr( std::is_same_v<T, uint8_t> )
     {
         field = aStream.ReadU8();
+    }
+    else if constexpr( std::is_same_v<T, char> )
+    {
+        // char is a distinct type from uint8_t, and is used for raw byte strings
+        field = static_cast<char>( aStream.ReadU8() );
     }
     else if constexpr( std::is_same_v<T, uint16_t> )
     {
@@ -124,12 +116,16 @@ static T ReadField( FILE_STREAM& aStream, FMT_VER aFmtVer )
     }
     else if constexpr( std::is_same_v<T, FILE_HEADER::LINKED_LIST> )
     {
-        field = ReadLL( aStream, aFmtVer );
+        field = ReadLL( aStream );
     }
     else if constexpr( requires { std::tuple_size<T>::value; } )
     {
+        using element_type = std::tuple_element_t<0, T>;
+
         for( size_t i = 0; i < std::tuple_size_v<T>; ++i )
-            field[i] = aStream.ReadU32();
+        {
+            field[i] = ReadField<element_type>( aStream );
+        }
     }
     else
     {
@@ -149,7 +145,7 @@ static void ReadCond( FILE_STREAM& aStream, FMT_VER aFmtVer, COND_T& aField )
 {
     if( COND_T::exists( aFmtVer ) )
     {
-        aField = ReadField<typename COND_T::value_type>( aStream, aFmtVer );
+        aField = ReadField<typename COND_T::value_type>( aStream );
     }
 }
 
@@ -161,7 +157,9 @@ FMT_VER HEADER_PARSER::FormatFromMagic( uint32_t aMagic )
     switch( masked )
     {
     case 0x00130000: return FMT_VER::V_160;
-    case 0x00130400: return FMT_VER::V_162;
+    case 0x00130200: return FMT_VER::V_161;
+    case 0x00130400:
+    case 0x00130500: return FMT_VER::V_162;
     case 0x00130C00: return FMT_VER::V_164;
     case 0x00131000: return FMT_VER::V_165;
     case 0x00131500: return FMT_VER::V_166;
@@ -173,6 +171,8 @@ FMT_VER HEADER_PARSER::FormatFromMagic( uint32_t aMagic )
     case 0x00140E00: return FMT_VER::V_174;
     case 0x00141500: return FMT_VER::V_175;
     case 0x00150000: return FMT_VER::V_180;
+    case 0x00150200: return FMT_VER::V_181;
+    case 0x00160100: return FMT_VER::V_190;
     default: break;
     }
 
@@ -184,9 +184,15 @@ FMT_VER HEADER_PARSER::FormatFromMagic( uint32_t aMagic )
     if( majorVer <= 0x0012 )
         return FMT_VER::V_PRE_V16;
 
+    // Allegro 14 and 15 keep the family in the top byte of the magic
+    const uint32_t topByte = aMagic >> 24;
+
+    if( topByte >= 0x0F && topByte <= 0x12 && ( aMagic & 0x00FF0000 ) == 0 )
+        return FMT_VER::V_PRE_V16;
+
     // Struct sizes depend on version, so we can't do anything useful with
     // unrecognized formats. Report the magic and ask the user to report it.
-    THROW_IO_ERROR( wxString::Format( "Unknown Allegro file version %#010x (rev %d)", aMagic, majorVer - 3 ) );
+    THROW_IO_ERRORF( _( "Unknown Allegro file version %#010x (rev %d)" ), aMagic, majorVer - 3 );
 }
 
 
@@ -220,54 +226,47 @@ std::unique_ptr<ALLEGRO::FILE_HEADER> HEADER_PARSER::ParseHeader()
     ReadCond( m_stream, m_fmtVer, header->m_StringCount_V18 );
     ReadCond( m_stream, m_fmtVer, header->m_Unknown2g_V18 );
 
-    ReadCond( m_stream, m_fmtVer, header->m_LL_V18_1 );
-    ReadCond( m_stream, m_fmtVer, header->m_LL_V18_2 );
-    ReadCond( m_stream, m_fmtVer, header->m_LL_V18_3 );
-    ReadCond( m_stream, m_fmtVer, header->m_LL_V18_4 );
-    ReadCond( m_stream, m_fmtVer, header->m_LL_V18_5 );
+    ReadCond( m_stream, m_fmtVer, header->m_Unknown2h_V18 );
 
-    // V18 positions 5-22 match v16 positions 0-17
-    header->m_LL_0x04 = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x06 = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x0C = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_Shapes = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x14 = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x1B_Nets = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x1C = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x24_0x28 = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_Unknown1 = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x2B = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x03_0x30 = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x0A = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x1D_0x1E_0x1F = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_Unknown2 = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x38 = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x2C = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x0C_2 = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_Unknown3 = ReadLL( m_stream, m_fmtVer );
+    header->m_LL_0x04 = ReadLL( m_stream );
+    header->m_LL_0x06 = ReadLL( m_stream );
+    header->m_LL_0x0C = ReadLL( m_stream );
+    header->m_LL_Shapes = ReadLL( m_stream );
+    header->m_LL_0x14 = ReadLL( m_stream );
+    header->m_LL_0x1B_Nets = ReadLL( m_stream );
+    header->m_LL_0x1C = ReadLL( m_stream );
+    header->m_LL_0x24_0x28 = ReadLL( m_stream );
+    header->m_LL_Unknown1 = ReadLL( m_stream );
+    header->m_LL_0x2B = ReadLL( m_stream );
+    header->m_LL_0x03_0x30 = ReadLL( m_stream );
+    header->m_LL_0x0A = ReadLL( m_stream );
+    header->m_LL_0x1D_0x1E_0x1F = ReadLL( m_stream );
+    header->m_LL_Unknown2 = ReadLL( m_stream );
+    header->m_LL_0x38 = ReadLL( m_stream );
+    header->m_LL_0x2C = ReadLL( m_stream );
+    header->m_LL_0x0C_2 = ReadLL( m_stream );
+    header->m_LL_Unknown3 = ReadLL( m_stream );
 
-    ReadCond( m_stream, m_fmtVer, header->m_0x35_Start_preV18 );
-    ReadCond( m_stream, m_fmtVer, header->m_0x35_End_preV18 );
+    header->m_LL_0x35 = ReadLL( m_stream );
+    header->m_LL_0x36 = ReadLL( m_stream );
+    header->m_LL_Unknown4 = ReadLL( m_stream );
+    header->m_LL_Unknown5 = ReadLL( m_stream );
+    header->m_LL_0x0A_2 = ReadLL( m_stream );
 
-    ReadCond( m_stream, m_fmtVer, header->m_LL_Unknown5_V18 );
-    header->m_LL_0x36 = ReadLL( m_stream, m_fmtVer );
-    ReadCond( m_stream, m_fmtVer, header->m_LL_Unknown5_preV18 );
+    ReadCond( m_stream, m_fmtVer, header->m_LL_0x03_2 );
 
-    header->m_LL_Unknown6 = ReadLL( m_stream, m_fmtVer );
-    header->m_LL_0x0A_2 = ReadLL( m_stream, m_fmtVer );
+    header->m_Unknown_LlTrailer = m_stream.ReadU32();
 
-    ReadCond( m_stream, m_fmtVer, header->m_Unknown3 );
-
-    ReadCond( m_stream, m_fmtVer, header->m_LL_V18_6 );
-    ReadCond( m_stream, m_fmtVer, header->m_0x35_Start_V18 );
-    ReadCond( m_stream, m_fmtVer, header->m_0x35_End_V18 );
+    ReadCond( m_stream, m_fmtVer, header->m_Unknown_V181 );
 
     // Quick check that the positions line up
     // (start of the m_AllegroVersion string is easy to find)
     if( m_fmtVer < FMT_VER::V_180 )
         wxASSERT( m_stream.Position() - headerStartPos == 0xF8 );
-    else
+    else if( m_fmtVer < FMT_VER::V_181 )
         wxASSERT( m_stream.Position() - headerStartPos == 0x124 );
+    else
+        wxASSERT( m_stream.Position() - headerStartPos == 0x144 );
 
     m_stream.ReadBytes( header->m_AllegroVersion.data(), header->m_AllegroVersion.size() );
     header->m_Unknown4 = m_stream.ReadU32();
@@ -290,7 +289,7 @@ std::unique_ptr<ALLEGRO::FILE_HEADER> HEADER_PARSER::ParseHeader()
             break;
 
         default:
-            THROW_IO_ERROR( wxString::Format( "Unknown board units %d", units ) );
+            THROW_IO_ERRORF( _( "Unknown board units %d" ), units );
         }
 
         m_stream.Skip( 3 );
@@ -313,7 +312,7 @@ std::unique_ptr<ALLEGRO::FILE_HEADER> HEADER_PARSER::ParseHeader()
 
     header->m_UnitsDivisor = m_stream.ReadU32();
 
-    m_stream.SkipU32( 110 );
+    m_stream.SkipU32( m_fmtVer >= FMT_VER::V_181 ? 102 : 110 );
 
     for( size_t i = 0; i < header->m_LayerMap.size(); ++i )
     {
@@ -464,9 +463,8 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x03( FILE_STREAM& aStream, FMT_VE
 
         if( sub.m_NumEntries > 1000000 )
         {
-            THROW_IO_ERROR( wxString::Format(
-                    "Block 0x03 subtype 0x6C entry count %u exceeds limit at offset %#010zx",
-                    sub.m_NumEntries, aStream.Position() ) );
+            THROW_IO_ERRORF( wxT( "Block 0x03 subtype 0x6C entry count %u exceeds limit at offset %#010zx" ),
+                             sub.m_NumEntries, aStream.Position() );
         }
 
         sub.m_Entries.reserve( sub.m_NumEntries );
@@ -520,8 +518,7 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x03( FILE_STREAM& aStream, FMT_VE
         }
         else
         {
-            THROW_IO_ERROR(
-                    wxString::Format( "Unknown substruct type %#02x with size %d", data.m_SubType, data.m_Size ) );
+            THROW_IO_ERRORF( wxT( "Unknown substruct type %#02x with size %d" ), data.m_SubType, data.m_Size );
         }
         break;
     }
@@ -748,17 +745,15 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x0C( FILE_STREAM& aStream, FMT_VE
     data.m_Unknown1 = aStream.ReadU32();
     data.m_Unknown2 = aStream.ReadU32();
 
-    // Older packed format
-    ReadCond( aStream, aVer, data.m_Shape );
-    ReadCond( aStream, aVer, data.m_DrillChar );
-    ReadCond( aStream, aVer, data.m_UnknownPadding );
 
-    // V17.2+
-    ReadCond( aStream, aVer, data.m_Shape16x );
-    ReadCond( aStream, aVer, data.m_DrillChars );
-    ReadCond( aStream, aVer, data.m_Unknown_16x );
+    data.m_Shape = aStream.ReadU8();
+    data.m_DrillChar = aStream.ReadU8();
+    data.m_UnknownPadding = aStream.ReadU16();
 
-    data.m_Unknown4 = aStream.ReadU32();
+    data.m_DrillChars = aStream.ReadU32();
+
+    ReadCond( aStream, aVer, data.m_Unknown3 );
+    ReadCond( aStream, aVer, data.m_Unknown4 );
     ReadCond( aStream, aVer, data.m_Unknown5 );
 
     for( size_t i = 0; i < data.m_Coords.size(); ++i )
@@ -859,17 +854,19 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x0F( FILE_STREAM& stream, FMT_VER
 
     data.m_Key = stream.ReadU32();
     block->SetKey( data.m_Key );
-    data.m_SlotName = stream.ReadU32();
+    data.m_SlotNameStrId = stream.ReadU32();
 
     ReadCond( stream, aVer, data.m_Unknown1 );
 
-    stream.ReadBytes( data.m_CompDeviceType.data(), data.m_CompDeviceType.size() );
+    ReadCond( stream, aVer, data.m_CompDeviceType );
+    ReadCond( stream, aVer, data.m_CompDeviceTypeStrId );
 
-    ReadCond( stream, aVer, data.m_Next );
-    block->SetNext( data.m_Next.value_or( 0 ) );
+    data.m_Next = stream.ReadU32();
+    block->SetNext( data.m_Next );
 
-    data.m_Ptr0x06 = stream.ReadU32();
-    data.m_Ptr0x11 = stream.ReadU32();
+    ReadCond( stream, aVer, data.m_ParentComponentPtr );
+
+    data.m_PinNamePtr = stream.ReadU32();
     data.m_Unknown2 = stream.ReadU32();
 
     return block;
@@ -887,11 +884,15 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x10( FILE_STREAM& stream, FMT_VER
     data.m_Key = stream.ReadU32();
     block->SetKey( data.m_Key );
 
-    ReadCond( stream, aVer, data.m_Unknown1 );
+    ReadCond( stream, aVer, data.m_Next );
+    block->SetNext( data.m_Next.value_or( 0 ) );
+
     data.m_ComponentInstPtr = stream.ReadU32();
-    ReadCond( stream, aVer, data.m_Unknown2 );
-    data.m_PtrX12 = stream.ReadU32();
-    data.m_Unknown3 = stream.ReadU32();
+    ReadCond( stream, aVer, data.m_Unknown1 );
+
+    data.m_FirstPinInstance16x = stream.ReadU32();
+    data.m_FirstPinInstance = stream.ReadU32();
+
     data.m_FunctionName = stream.ReadU32();
     data.m_Slots = stream.ReadU32();
     data.m_Fields = stream.ReadU32();
@@ -924,7 +925,7 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x11( FILE_STREAM& aStream, FMT_VE
 
 static std::unique_ptr<BLOCK_BASE> ParseBlock_0x12( FILE_STREAM& aStream, FMT_VER aVer )
 {
-    auto block = std::make_unique<BLOCK<BLK_0x12_XREF>>( aStream.Position() );
+    auto block = std::make_unique<BLOCK<BLK_0x12_PIN_INST>>( aStream.Position() );
 
     auto& data = block->GetData();
 
@@ -932,9 +933,10 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x12( FILE_STREAM& aStream, FMT_VE
     data.m_R = aStream.ReadU16();
     data.m_Key = aStream.ReadU32();
     block->SetKey( data.m_Key );
-    data.m_Ptr1 = aStream.ReadU32();
-    data.m_Ptr2 = aStream.ReadU32();
-    data.m_Ptr3 = aStream.ReadU32();
+    data.m_Next = aStream.ReadU32();
+    block->SetNext( data.m_Next );
+    data.m_PtrPinName = aStream.ReadU32();
+    data.m_PtrPad = aStream.ReadU32();
     data.m_Unknown1 = aStream.ReadU32();
 
     ReadCond( aStream, aVer, data.m_Unknown2 );
@@ -997,6 +999,23 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x15_16_17_SEGMENT( FILE_STREAM& a
 }
 
 
+static std::unique_ptr<BLOCK_BASE> ParseBlock_0x1A( FILE_STREAM& aStream, FMT_VER aVer )
+{
+    auto block = std::make_unique<BLOCK<BLK_0x1A_UNKNOWN>>( aStream.Position() );
+
+    auto& data = block->GetData();
+
+    data.m_Type = aStream.ReadU8();
+    data.m_T2 = aStream.ReadU16();
+    data.m_Key = aStream.ReadU32();
+    block->SetKey( data.m_Key );
+
+    ReadArrayU32( aStream, data.m_UnknownArray );
+
+    return block;
+}
+
+
 static std::unique_ptr<BLOCK_BASE> ParseBlock_0x1B_NET( FILE_STREAM& stream, FMT_VER aVer )
 {
     auto block = std::make_unique<BLOCK<BLK_0x1B_NET>>( stream.Position() );
@@ -1048,7 +1067,7 @@ static PAD_TYPE decodePadType( uint8_t aVal )
         return PAD_TYPE::NPTH;
         break;
     default:
-        THROW_IO_ERROR( wxString::Format( "Unknown padstack type 0x%x", aVal ) );
+        THROW_IO_ERRORF( wxT( "Unknown padstack type 0x%x" ), aVal );
         break;
     }
 };
@@ -1062,7 +1081,7 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x1C_PADSTACK( FILE_STREAM& aStrea
 
     data.m_UnknownByte1 = aStream.ReadU8();
     data.m_N = aStream.ReadU8();
-    data.m_UnknownByte2 = aStream.ReadU8();
+    data.m_StartLayer = aStream.ReadU8();
 
     data.m_Key = aStream.ReadU32();
     block->SetKey( data.m_Key );
@@ -1096,7 +1115,7 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x1C_PADSTACK( FILE_STREAM& aStrea
         hdr.m_TolerancePos = aStream.ReadU32();
         hdr.m_ToleranceNeg = aStream.ReadU32();
 
-        hdr.m_Unknown_2 = aStream.ReadU32();
+        hdr.m_DrillChars = aStream.ReadU32();
         hdr.m_SlotX = aStream.ReadU32();
         hdr.m_SlotY = aStream.ReadU32();
         hdr.m_Unknown_3 = aStream.ReadU32();
@@ -1188,15 +1207,20 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x1C_PADSTACK( FILE_STREAM& aStrea
 
         ReadCond( aStream, aVer, comp.m_Z1 );
 
-        comp.m_X3 = aStream.ReadS32();
-        comp.m_X4 = aStream.ReadS32();
+        comp.m_OffsetX = aStream.ReadS32();
+        comp.m_OffsetY = aStream.ReadS32();
 
-        comp.m_StrPtr = aStream.ReadU32();
-
-        // The last component has a different size only in < 17.2
-        if( aVer >= FMT_VER::V_172 || i < nComps - 1 )
+        if( aVer >= FMT_VER::V_172 )
         {
             comp.m_Z2 = aStream.ReadU32();
+            comp.m_ShapePtr = aStream.ReadU32();
+        }
+        else
+        {
+            comp.m_ShapePtr = aStream.ReadU32();
+
+            if(i < nComps - 1)
+                comp.m_Z2 = aStream.ReadU32();
         }
     }
 
@@ -1234,8 +1258,14 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x1D( FILE_STREAM& aStream, FMT_VE
 
     data.m_DataB.resize( data.m_SizeB );
 
+    // This version stores 12 values per copper layer where later ones store 14
+    const size_t layerRecordSize = aVer == FMT_VER::V_161 ? 48 : sizeof( data.m_DataB[0] );
+
     for( auto& item : data.m_DataB )
-        aStream.ReadBytes( item.data(), item.size() );
+    {
+        item.fill( 0 );
+        aStream.ReadBytes( item.data(), layerRecordSize );
+    }
 
     data.m_DataA.resize( data.m_SizeA );
 
@@ -1314,7 +1344,7 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x1F( FILE_STREAM& aStream, FMT_VE
 
 static std::unique_ptr<BLOCK_BASE> ParseBlock_0x20( FILE_STREAM& aStream, FMT_VER aVer )
 {
-    auto block = std::make_unique<BLOCK<BLK_0x20_UNKNOWN>>( aStream.Position() );
+    auto block = std::make_unique<BLOCK<BLK_0x20_HATCH>>( aStream.Position() );
 
     auto& data = block->GetData();
 
@@ -1325,7 +1355,14 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x20( FILE_STREAM& aStream, FMT_VE
     data.m_Next = aStream.ReadU32();
     block->SetNext( data.m_Next );
 
-    ReadArrayU32( aStream, data.m_UnknownArray1 );
+    data.m_FirstSegmentPtr = aStream.ReadU32();
+    data.m_LineWidth = aStream.ReadU32();
+    data.m_Spacing = aStream.ReadU32();
+    data.m_Unknown1 = aStream.ReadU32();
+    data.m_Unknown2 = aStream.ReadU32();
+    data.m_Unknown3 = aStream.ReadU32();
+    data.m_Angle = aStream.ReadU32();
+
     ReadCond( aStream, aVer, data.m_UnknownArray2 );
 
     return block;
@@ -1345,8 +1382,8 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x21( FILE_STREAM& aStream, FMT_VE
 
     if( data.m_Size < 12 )
     {
-        THROW_IO_ERROR( wxString::Format( "Block 0x21 size %u too small (minimum 12) at offset %#010zx",
-                                          data.m_Size, aStream.Position() ) );
+        THROW_IO_ERRORF( wxT( "Block 0x21 size %u too small (minimum 12) at offset %#010zx" ),
+                         data.m_Size, aStream.Position() );
     }
 
     data.m_Key = aStream.ReadU32();
@@ -1467,13 +1504,35 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x26( FILE_STREAM& aStream, FMT_VE
 }
 
 
+/**
+ * Parse the 0x27 constraint-manager cross-reference block.
+ *
+ * @param aEndOff one past the last byte of the block, or zero when the file records no end
+ *                for it. In that case the block occupies the rest of the file.
+ */
 static std::unique_ptr<BLOCK_BASE> ParseBlock_0x27( FILE_STREAM& aStream, FMT_VER aVer, size_t aEndOff )
 {
     auto block = std::make_unique<BLOCK<BLK_0x27_CSTRMGR_XREF>>( aStream.Position() );
 
     auto& data = block->GetData();
 
-    const size_t totalBytes = aEndOff - 1 - aStream.Position();
+    size_t totalBytes = 0;
+
+    if( aEndOff == 0 )
+    {
+        // We take the rest of the file as the block content.
+        totalBytes = aStream.Size() - aStream.Position();
+    }
+    else
+    {
+        if( aEndOff - 1 > aStream.Size() )
+        {
+            THROW_IO_ERRORF( wxT( "Block 0x27 end offset %#010zx is past the end of the file at %#010zx" ),
+                             aEndOff, aStream.Size() );
+        }
+
+        totalBytes = aEndOff - 1 - aStream.Position();
+    }
 
     // The blob starts with 3 bytes of padding, then uint32 LE values
     constexpr size_t kPadding = 3;
@@ -1490,10 +1549,16 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x27( FILE_STREAM& aStream, FMT_VE
     const size_t numValues = payloadBytes / 4;
     const size_t remainder = payloadBytes % 4;
 
-    data.m_Refs.resize( numValues );
-
+    // A zero word (apparently) separates sections of the table.
+    // Until we work out the exact structure, we simply collect all non-zero references
+    // in order.
     for( size_t i = 0; i < numValues; i++ )
-        data.m_Refs[i] = aStream.ReadU32();
+    {
+        const uint32_t ref = aStream.ReadU32();
+
+        if( ref != 0 )
+            data.m_Refs.push_back( ref );
+    }
 
     if( remainder > 0 )
         aStream.Skip( remainder );
@@ -1514,24 +1579,24 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x28_SHAPE( FILE_STREAM& aStream, 
     block->SetKey( data.m_Key );
     data.m_Next = aStream.ReadU32();
     block->SetNext( data.m_Next );
-    data.m_Ptr1 = aStream.ReadU32();
+    data.m_ParentPtr = aStream.ReadU32();
     data.m_Unknown1 = aStream.ReadU32();
 
-    ReadCond( aStream, aVer, data.m_Unknown2 );
+    ReadCond( aStream, aVer, data.m_Flags );
     ReadCond( aStream, aVer, data.m_Unknown3 );
 
     data.m_Ptr2 = aStream.ReadU32();
     data.m_Ptr3 = aStream.ReadU32();
     data.m_FirstKeepoutPtr = aStream.ReadU32();
     data.m_FirstSegmentPtr = aStream.ReadU32();
-    data.m_Unknown4 = aStream.ReadU32();
-    data.m_Unknown5 = aStream.ReadU32();
+    data.m_HatchPtr = aStream.ReadU32();
 
-    ReadCond( aStream, aVer, data.m_TablePtr );
+    ReadCond( aStream, aVer, data.m_Flags16x );
 
-    data.m_Ptr6 = aStream.ReadU32();
+    data.m_FieldPtr = aStream.ReadU32();
+    data.m_TablePtr = aStream.ReadU32();
 
-    ReadCond( aStream, aVer, data.m_TablePtr_16x );
+    ReadCond( aStream, aVer, data.m_UnusedZero );
 
     for( size_t i = 0; i < data.m_Coords.size(); ++i )
     {
@@ -1597,7 +1662,8 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x2A( FILE_STREAM& aStream, FMT_VE
         {
             BLK_0x2A_LAYER_LIST::NONREF_ENTRY& entry = data.m_NonRefEntries->emplace_back();
 
-            entry.m_Name = aStream.ReadStringFixed( 36, true );
+            entry.m_Name = aStream.ReadStringFixed( 32, true );
+            entry.m_Properties = aStream.ReadU32();
         }
     }
     else
@@ -1640,7 +1706,7 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x2B( FILE_STREAM& stream, FMT_VER
     data.m_UnknownPtr3 = stream.ReadU32();
     data.m_UnknownPtr4 = stream.ReadU32();
     data.m_UnknownPtr5 = stream.ReadU32();
-    data.m_SymLibPathPtr = stream.ReadU32();
+    data.m_FieldsPtr = stream.ReadU32();
     data.m_UnknownPtr6 = stream.ReadU32();
     data.m_UnknownPtr7 = stream.ReadU32();
     data.m_UnknownPtr8 = stream.ReadU32();
@@ -1794,6 +1860,7 @@ static BLK_0x30_STR_WRAPPER::TEXT_PROPERTIES ParseTextProps( FILE_STREAM& aStrea
     {
     case 0x00: props.m_Reversal = BLK_0x30_STR_WRAPPER::TEXT_REVERSAL::STRAIGHT; break;
     case 0x01: props.m_Reversal = BLK_0x30_STR_WRAPPER::TEXT_REVERSAL::REVERSED; break;
+    case 0x03: props.m_Reversal = BLK_0x30_STR_WRAPPER::TEXT_REVERSAL::REVERSED_3; break;
     case 0x0c:
     default:
         props.m_Reversal = BLK_0x30_STR_WRAPPER::TEXT_REVERSAL::UNKNOWN;
@@ -1846,6 +1913,7 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x30_STR_WRAPPER( FILE_STREAM& aSt
     data.m_Rotation = aStream.ReadU32();
 
     ReadCond( aStream, aVer, data.m_PtrGroup_16x );
+    ReadCond( aStream, aVer, data.m_Ptr0x3E_V181 );
 
     return block;
 }
@@ -1914,12 +1982,12 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x32_PLACED_PAD( FILE_STREAM& aStr
     data.m_ParentFp = aStream.ReadU32();
     data.m_Track = aStream.ReadU32();
     data.m_PadPtr = aStream.ReadU32();
-    data.m_Ptr6 = aStream.ReadU32();
+    data.m_PinInstance = aStream.ReadU32();
     data.m_Ratline = aStream.ReadU32();
     data.m_PtrPinNumber = aStream.ReadU32();
     data.m_NextInCompInst = aStream.ReadU32();
 
-    ReadCond( aStream, aVer, data.m_Unknown2 );
+    ReadCond( aStream, aVer, data.m_ComponentInst );
 
     data.m_NameText = aStream.ReadU32();
     data.m_Ptr11 = aStream.ReadU32();
@@ -2008,7 +2076,30 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x35( FILE_STREAM& aStream, FMT_VE
 
     data.m_T2 = aStream.ReadU8();
     data.m_T3 = aStream.ReadU16();
-    aStream.ReadBytes( data.m_Content.data(), data.m_Content.size() );
+
+    data.m_Next = aStream.ReadU32();
+    block->SetNext( data.m_Next );
+
+    data.m_Unknown1 = aStream.ReadU32();
+
+    aStream.ReadBytes( data.m_LogFile.data(), data.m_LogFile.size() );
+
+    data.m_Unknown2 = aStream.ReadU32();
+
+    aStream.ReadBytes( data.m_UnusedFile.data(), data.m_UnusedFile.size() );
+    aStream.ReadBytes( data.m_EclReportFile.data(), data.m_EclReportFile.size() );
+    aStream.ReadBytes( data.m_EclLogFile.data(), data.m_EclLogFile.size() );
+
+    data.m_Unknown3 = aStream.ReadU32();
+
+    aStream.ReadBytes( data.m_Version.data(), data.m_Version.size() );
+
+    data.m_Unknown4 = aStream.ReadU32();
+    data.m_Unknown5 = aStream.ReadU32();
+    data.m_Unknown6 = aStream.ReadU32();
+
+    data.m_Key = aStream.ReadU32();
+    block->SetKey( data.m_Key );
 
     return block;
 }
@@ -2039,19 +2130,20 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x36( FILE_STREAM& aStream, FMT_VE
 
     if( data.m_NumItems > 1000000 )
     {
-        THROW_IO_ERROR( wxString::Format(
-                "Block 0x36 item count %u exceeds limit at offset %#010zx",
-                data.m_NumItems, aStream.Position() ) );
+        THROW_IO_ERRORF( wxT( "Block 0x36 item count %u exceeds limit at offset %#010zx" ),
+                         data.m_NumItems,
+                         aStream.Position() );
     }
 
     if( data.m_Count > data.m_NumItems )
     {
-        THROW_IO_ERROR( wxString::Format(
-                "Block 0x36 filled count %u exceeds capacity %u at offset %#010zx",
-                data.m_Count, data.m_NumItems, aStream.Position() ) );
+        THROW_IO_ERRORF( wxT( "Block 0x36 filled count %u exceeds capacity %u at offset %#010zx" ),
+                         data.m_Count,
+                         data.m_NumItems,
+                         aStream.Position() );
     }
 
-    // Each block has m_NumItems slots but only m_Count are populated; the rest are
+    // Each block has m_NumItems slots but only the first m_Count are populated; the rest are
     // zeroes. Iterate all slots to stride across them correctly, but only keep the
     // actual existing items.
     data.m_Items.reserve( data.m_Count );
@@ -2166,8 +2258,10 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x36( FILE_STREAM& aStream, FMT_VE
             item.m_Key = aStream.ReadU32();
             ReadArrayU32( aStream, item.m_Ptrs );
             item.m_Ptr2 = aStream.ReadU32();
+
             if( keep )
                 data.m_Items.emplace_back( std::move( item ) );
+
             break;
         }
         case 0x10:
@@ -2175,8 +2269,10 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x36( FILE_STREAM& aStream, FMT_VE
             BLK_0x36_DEF_TABLE::X10 item;
             aStream.ReadBytes( item.m_Unknown.data(), item.m_Unknown.size() );
             ReadCond( aStream, aVer, item.m_Unknown2 );
+
             if( keep )
                 data.m_Items.emplace_back( std::move( item ) );
+
             break;
         }
         case 0x12:
@@ -2184,11 +2280,13 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x36( FILE_STREAM& aStream, FMT_VE
             BLK_0x36_DEF_TABLE::X12 item;
             // aStream.ReadBytes( item.m_Unknown.data(), item.m_Unknown.size() );
             aStream.Skip( 1052 );
+
             if( keep )
                 data.m_Items.emplace_back( std::move( item ) );
+
             break;
         }
-        default: THROW_IO_ERROR( wxString::Format( "Unknown substruct type %#02x in block 0x36", data.m_Code ) );
+        default: THROW_IO_ERRORF( wxT( "Unknown substruct type %#02x in block 0x36" ), data.m_Code );
         }
     }
 
@@ -2215,6 +2313,25 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x37( FILE_STREAM& aStream, FMT_VE
 
     ReadCond( aStream, aVer, data.m_Unknown3 );
 
+    // The table is m_Capacity entries long. m_Count indicates how many entries are valid.
+    // But we read all of them.
+
+    // Defend against a mis-parse that would index beyond the end of the file
+    const size_t maxCapacity = ( aStream.Size() - aStream.Position() ) / sizeof( uint32_t );
+
+    if( data.m_Capacity > maxCapacity )
+    {
+        THROW_IO_ERRORF( wxT( "Block 0x37 capacity %u exceeds the %zu entries left in the file at offset %#010zx" ),
+                         data.m_Capacity, maxCapacity, aStream.Position() );
+    }
+
+    if( data.m_Count > data.m_Capacity )
+    {
+        THROW_IO_ERRORF( wxT( "Block 0x37 count %u exceeds capacity %u at offset %#010zx" ),
+                         data.m_Count, data.m_Capacity, aStream.Position() );
+    }
+
+    data.m_Ptrs.resize( data.m_Capacity );
     ReadArrayU32( aStream, data.m_Ptrs );
 
     return block;
@@ -2321,6 +2438,24 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x3B( FILE_STREAM& aStream, FMT_VE
 }
 
 
+static std::unique_ptr<BLOCK_BASE> ParseBlock_0x3E( FILE_STREAM& aStream, FMT_VER aVer )
+{
+    auto block = std::make_unique<BLOCK<BLK_0x3E>>( aStream.Position() );
+
+    auto& data = block->GetData();
+
+    aStream.Skip( 3 );
+
+    data.m_Key = aStream.ReadU32();
+    block->SetKey( data.m_Key );
+
+    for( uint32_t& word : data.m_Unknown )
+        word = aStream.ReadU32();
+
+    return block;
+}
+
+
 static std::unique_ptr<BLOCK_BASE> ParseBlock_0x3C( FILE_STREAM& aStream, FMT_VER aVer )
 {
     auto block = std::make_unique<BLOCK<BLK_0x3C_KEY_LIST>>( aStream.Position() );
@@ -2338,16 +2473,15 @@ static std::unique_ptr<BLOCK_BASE> ParseBlock_0x3C( FILE_STREAM& aStream, FMT_VE
 
     if( data.m_NumEntries > 1000000 )
     {
-        THROW_IO_ERROR( wxString::Format(
-                "Block 0x3C entry count %u exceeds limit at offset %#010zx",
-                data.m_NumEntries, aStream.Position() ) );
+        THROW_IO_ERRORF( wxT( "Block 0x3C entry count %u exceeds limit at offset %#010zx" ),
+                         data.m_NumEntries,
+                         aStream.Position() );
     }
 
     data.m_Entries.reserve( data.m_NumEntries );
+
     for( uint32_t i = 0; i < data.m_NumEntries; ++i )
-    {
         data.m_Entries.push_back( aStream.ReadU32() );
-    }
 
     return block;
 }
@@ -2460,6 +2594,11 @@ std::unique_ptr<BLOCK_BASE> ALLEGRO::BLOCK_PARSER::ParseBlock( bool& aEndOfObjec
         block = ParseBlock_0x15_16_17_SEGMENT( m_stream, m_ver, type );
         break;
     }
+    case 0x1A:
+    {
+        block = ParseBlock_0x1A( m_stream, m_ver );
+        break;
+    }
     case 0x1B:
     {
         block = ParseBlock_0x1B_NET( m_stream, m_ver );
@@ -2517,13 +2656,18 @@ std::unique_ptr<BLOCK_BASE> ALLEGRO::BLOCK_PARSER::ParseBlock( bool& aEndOfObjec
     }
     case 0x27:
     {
-        if( m_x27_end <= m_stream.Position() )
+        if( m_x27_end != 0 && m_x27_end <= m_stream.Position() )
         {
-            THROW_IO_ERROR(
-                    wxString::Format( "Current offset %#010zx is at or past the expected end of block 0x27 at %#010zx",
-                                      m_stream.Position(), m_x27_end ) );
+            THROW_IO_ERRORF( wxT( "Current offset %#010zx is at or past the expected end of block 0x27 at %#010zx" ),
+                             m_stream.Position(), m_x27_end );
         }
+
         block = ParseBlock_0x27( m_stream, m_ver, m_x27_end );
+
+        // With no end offset, we're done at the end of the file.
+        if( m_x27_end == 0 )
+            aEndOfObjectsMarker = true;
+
         break;
     }
     case 0x28:
@@ -2631,9 +2775,16 @@ std::unique_ptr<BLOCK_BASE> ALLEGRO::BLOCK_PARSER::ParseBlock( bool& aEndOfObjec
         block = ParseBlock_0x3C( m_stream, m_ver );
         break;
     }
+    case 0x3E:
+    {
+        block = ParseBlock_0x3E( m_stream, m_ver );
+        break;
+    }
     case 0x00:
     {
-        // Block type 0x00 marks the end of the objects section
+        // A 0x00 type byte is not a block.
+        // It's only "real" if the rest of the file is zero padding, otherwise
+        // it's probably an error in the previous block's length.
         aEndOfObjectsMarker = true;
         break;
     }
@@ -2664,10 +2815,6 @@ void ALLEGRO::PARSER::readObjects( BRD_DB& aBoard )
     {
         const size_t offset = m_stream.Position();
 
-        // This seems to be always true and is quite useful for debugging out-of-sync objects
-        wxASSERT_MSG( offset % 4 == 0,
-                      wxString::Format( "Allegro object at %#010zx, offset not aligned to 4 bytes", offset ) );
-
         // Peek at the block type byte before ParseBlock consumes it so we
         // have the value available for error messages if the type is unknown
         // and ParseBlock returns nullptr.
@@ -2675,52 +2822,47 @@ void ALLEGRO::PARSER::readObjects( BRD_DB& aBoard )
         m_stream.GetU8( blockTypeByte );
         m_stream.Seek( offset );
 
+        // This seems to be always true and is quite useful for debugging out-of-sync
+        // objects with non-zero type tags.
+        if( blockTypeByte != 0x00 )
+        {
+            wxASSERT_MSG( offset % 4 == 0,
+                          wxString::Format( "Allegro object at %#010zx, offset not aligned to 4 bytes",
+                                            offset ) );
+        }
+
         bool                        endOfObjectsMarker = false;
         std::unique_ptr<BLOCK_BASE> block = blockParser.ParseBlock( endOfObjectsMarker );
 
         if( endOfObjectsMarker )
         {
-            if( ver >= FMT_VER::V_180 )
+            // Everything from here has to be zero padding. Anything else means an earlier
+            // block was parsed into the wrong length, and ending the stream would junk
+            // real content after the presumed end of objects.
+            const size_t zeroRunStart = m_stream.Position();
+
+            while( !m_stream.Eof() )
             {
-                // V18 files can have zero-padded gaps between block groups. Skip
-                // consecutive zero bytes and check if more blocks follow.
-                size_t scanPos = m_stream.Position();
-                uint8_t nextByte = 0;
+                const size_t  zeroOffset = m_stream.Position();
+                const uint8_t zeroValue = m_stream.ReadU8();
 
-                while( m_stream.GetU8( nextByte ) && nextByte == 0x00 )
-                    scanPos = m_stream.Position();
-
-                if( nextByte > 0x00 && nextByte <= 0x3C )
+                if( zeroValue != 0x00 )
                 {
-                    size_t blockStart = scanPos;
-
-                    if( blockStart % 4 != 0 )
-                        blockStart -= ( blockStart % 4 );
-
-                    // After backward alignment the byte at blockStart may
-                    // differ from the non-zero byte we found. Verify it
-                    // still looks like a valid block type before continuing.
-                    uint8_t alignedByte = 0;
-                    m_stream.Seek( blockStart );
-                    m_stream.GetU8( alignedByte );
-                    m_stream.Seek( blockStart );
-
-                    if( alignedByte == 0x00 || alignedByte > 0x3C )
-                        break;
-
-                    wxLogTrace( traceAllegroParser,
-                                wxString::Format( "V18 zero gap from %#010zx to %#010zx, "
-                                                  "continuing at block type %#04x",
-                                                  offset, blockStart, nextByte ) );
-                    continue;
+                    THROW_IO_ERRORF( wxT( "Expected only zero padding to the end of the file after the " )
+                                     wxT( "zero type byte at offset %#010zx, but found %#02x at offset " )
+                                     wxT( "%#010zx, at object index %zu of %u" ),
+                                     offset, zeroValue, zeroOffset, aBoard.GetObjectCount(),
+                                     aBoard.m_Header->m_ObjectCount );
                 }
             }
 
             if( wxLog::IsAllowedTraceMask( traceAllegroParser ) )
             {
                 wxLogTrace( traceAllegroParser,
-                            wxString::Format( "End of objects marker (0x00) at index %zu, offset %#010zx",
-                                              aBoard.GetObjectCount(), offset ) );
+                            wxString::Format( "End of objects at index %zu, offset %#010zx, "
+                                              "%zu bytes of zero padding to the end of the file",
+                                              aBoard.GetObjectCount(), offset,
+                                              m_stream.Size() - zeroRunStart ) );
             }
 
             break;
@@ -2730,9 +2872,10 @@ void ALLEGRO::PARSER::readObjects( BRD_DB& aBoard )
         {
             if( !m_endAtUnknownBlock )
             {
-                THROW_IO_ERROR( wxString::Format(
-                        "Do not have parser for block index %zu type %#02x available at offset %#010zx",
-                        aBoard.GetObjectCount() + 1, blockTypeByte, offset ) );
+                THROW_IO_ERRORF( wxT( "Do not have parser for block index %zu type %#02x available at offset %#010zx" ),
+                                 aBoard.GetObjectCount() + 1,
+                                 blockTypeByte,
+                                 offset );
             }
             else
             {
@@ -2746,10 +2889,8 @@ void ALLEGRO::PARSER::readObjects( BRD_DB& aBoard )
         }
         else
         {
-            wxLogTrace( traceAllegroParserBlocks,
-                        wxString::Format( "Added block %zu, type %#04x from %#010zx to %#010zx",
-                                          aBoard.GetObjectCount(), block->GetBlockType(), offset,
-                                          m_stream.Position() ) );
+            wxLogTrace( traceAllegroParserBlocks, "Added block %zu, type %#04x from %#010zx to %#010zx",
+                        aBoard.GetObjectCount(), block->GetBlockType(), offset, m_stream.Position() );
 
             aBoard.InsertBlock( std::move( block ) );
 
@@ -2772,8 +2913,7 @@ void dumpLL( const char* name, const T& aLL )
     {
         wxLogTrace( traceAllegroParser, "  LL %-20s head=%#010x tail=%#010x", name, aLL.m_Head, aLL.m_Tail );
     }
-    else if constexpr( VERSIONED_COND_FIELD<T> &&
-                       std::is_same_v<typename T::value_type, FILE_HEADER::LINKED_LIST> )
+    else if constexpr( VERSIONED_COND_FIELD<T> && std::is_same_v<typename T::value_type, FILE_HEADER::LINKED_LIST> )
     {
         if( aLL.has_value() )
             dumpLL( name, aLL.value() );
@@ -2799,21 +2939,12 @@ std::unique_ptr<BRD_DB> ALLEGRO::PARSER::Parse()
         board->m_Header = headerParser.ParseHeader();
 
         if( !board->m_Header )
-        {
-            THROW_IO_ERROR( "Failed to parse file header" );
-        }
+            THROW_IO_ERROR( wxT( "Failed to parse file header" ) );
 
         board->m_FmtVer = headerParser.GetFormatVersion();
 
         {
-            wxLogTrace( traceAllegroParser, "Header linked lists (ver=%#010x):",
-                        board->m_Header->m_Magic );
-
-            dumpLL( "V18_1", board->m_Header->m_LL_V18_1 );
-            dumpLL( "V18_2", board->m_Header->m_LL_V18_2 );
-            dumpLL( "V18_3", board->m_Header->m_LL_V18_3 );
-            dumpLL( "V18_4", board->m_Header->m_LL_V18_4 );
-            dumpLL( "V18_5", board->m_Header->m_LL_V18_5 );
+            wxLogTrace( traceAllegroParser, "Header linked lists (ver=%#010x):", board->m_Header->m_Magic );
 
             dumpLL( "0x04", board->m_Header->m_LL_0x04 );
             dumpLL( "0x06", board->m_Header->m_LL_0x06 );
@@ -2833,13 +2964,17 @@ std::unique_ptr<BRD_DB> ALLEGRO::PARSER::Parse()
             dumpLL( "0x2C", board->m_Header->m_LL_0x2C );
             dumpLL( "0x0C_2", board->m_Header->m_LL_0x0C_2 );
             dumpLL( "Unknown3", board->m_Header->m_LL_Unknown3 );
-            dumpLL( "Unknown5", board->m_Header->m_LL_Unknown5_preV18 );
-            dumpLL( "Unknown5", board->m_Header->m_LL_Unknown5_V18 );
+
+            dumpLL( "0x35", board->m_Header->m_LL_0x35 );
             dumpLL( "0x36", board->m_Header->m_LL_0x36 );
-            dumpLL( "Unknown6", board->m_Header->m_LL_Unknown6 );
+            dumpLL( "Unknown4", board->m_Header->m_LL_Unknown4 );
+            dumpLL( "Unknown5", board->m_Header->m_LL_Unknown5 );
             dumpLL( "0x0A_2", board->m_Header->m_LL_0x0A_2 );
 
-            dumpLL( "V18_6", board->m_Header->m_LL_V18_6 );
+            dumpLL( "0x03_2", board->m_Header->m_LL_0x03_2 );
+
+            wxLogTrace( traceAllegroParser, "  LL trailing word       %#010x",
+                        board->m_Header->m_Unknown_LlTrailer );
         }
     }
     catch( const IO_ERROR& e )
@@ -2863,16 +2998,14 @@ std::unique_ptr<BRD_DB> ALLEGRO::PARSER::Parse()
         wxString verStr( board->m_Header->m_AllegroVersion.data(), 60 );
         verStr.Trim();
 
-        THROW_IO_ERROR( wxString::Format(
-                _( "This file was created with %s, which uses a binary format that "
-                   "predates Allegro 16.0 and is not supported by this importer.\n\n"
-                   "To import this design, open it in Cadence Allegro PCB Editor "
-                   "version 16.0 or later and re-save, then import the resulting file." ),
-                verStr ) );
+        THROW_IO_ERRORF( _( "This file was created with %s, which uses a binary format that predates Allegro 16.0 "
+                            "and is not supported by this importer.\n\n"
+                            "To import this design, open it in Cadence Allegro PCB Editor version 16.0 or later "
+                            "and re-save, then import the resulting file." ), verStr );
     }
 
     const uint32_t stringsCount = board->m_Header->GetStringsCount();
-    board->ReserveCapacity( board->m_Header->m_ObjectCount, stringsCount );
+    board->ReserveCapacity( board->m_Header->m_ObjectCount, stringsCount, m_stream.Size() );
 
     try
     {
@@ -2900,10 +3033,6 @@ std::unique_ptr<BRD_DB> ALLEGRO::PARSER::Parse()
         THROW_IO_ERROR( s );
     }
 
-    // Now the object are read, collect sentinel keys
-    board->ResolveAndValidate();
-
-    wxLogTrace( traceAllegroPerf, wxT( "  ResolveAndValidate: %.3f ms" ), parseTimer.msecs( true ) ); //format:allow
     wxLogTrace( traceAllegroPerf, wxT( "  Phase 1 total: %.3f ms" ), parseTimer.msecs() ); //format:allow
 
     return board;

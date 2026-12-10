@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <sch_io/diptrace/diptrace_sch_parser.h>
@@ -73,6 +69,19 @@ using namespace DIPTRACE;
 static constexpr int V31_CUTOVER = 34;
 
 static constexpr int SCHEMATIC_UTF16_STRING_VERSION = V31_CUTOVER;
+
+
+/// Decode a 4-byte big-endian biased integer from raw data at a given offset. The bytes are
+/// assembled in uint32_t and the bias subtracted in int64 so a value with the high bit set cannot
+/// trigger signed-shift or signed-subtraction overflow (UB). Callers must bounds-check aPos+4.
+static int ReadInt4At( const uint8_t* aData, size_t aPos )
+{
+    uint32_t raw = ( static_cast<uint32_t>( aData[aPos] ) << 24 )
+                   | ( static_cast<uint32_t>( aData[aPos + 1] ) << 16 )
+                   | ( static_cast<uint32_t>( aData[aPos + 2] ) << 8 )
+                   | static_cast<uint32_t>( aData[aPos + 3] );
+    return static_cast<int>( static_cast<int64_t>( raw ) - INT4_BIAS );
+}
 
 
 SCH_PARSER::SCH_PARSER( const wxString& aFileName, SCHEMATIC* aSchematic, SCH_SHEET* aRootSheet,
@@ -201,7 +210,7 @@ wxString SCH_PARSER::getLibName() const
         libName = wxT( "noname" );
 
     libName += wxT( "-diptrace-import" );
-    libName = LIB_ID::FixIllegalChars( libName, true ).wx_str();
+    libName = LIB_ID::FixIllegalLibNicknameChars( libName ).wx_str();
     return libName;
 }
 
@@ -221,10 +230,11 @@ void SCH_PARSER::Parse()
         if( m_numSheets > 0 )
             m_reader.DetectStringEncoding( m_reader.GetOffset() );
 
-        if( m_version < 1 )
-        {
-            THROW_IO_ERROR( wxString::Format( _( "Unsupported DipTrace schematic format version %d." ), m_version ) );
-        }
+        // Known formats run roughly 1..60; an out-of-range version (e.g. a misread/garbage header)
+        // would otherwise silently select the modern layout and walk the file with wrong field
+        // offsets. Reject up front rather than misparsing.
+        if( m_version < 1 || m_version > 200 )
+            THROW_IO_ERRORF( _( "Unsupported DipTrace schematic format version %d." ), m_version );
 
         parseSheetDefinitions();
         parseDisplaySettings();
@@ -246,9 +256,7 @@ void SCH_PARSER::Parse()
         }
 
         if( m_magicMajor != 1 && ( m_busSectionOffset == 0 || m_busSectionOffset >= m_reader.GetFileSize() ) )
-        {
             m_busSectionOffset = m_tailOffset;
-        }
 
         parseComponents( m_busSectionOffset );
 
@@ -269,8 +277,8 @@ void SCH_PARSER::Parse()
     }
     catch( const std::exception& e )
     {
-        THROW_IO_ERROR( wxString::Format( _( "DipTrace import: unexpected error at offset 0x%06zX: %s" ),
-                                          m_reader.GetOffset(), wxString::FromUTF8( e.what() ) ) );
+        THROW_IO_ERRORF( _( "DipTrace import: unexpected error at offset 0x%06zX: %s" ),
+                         m_reader.GetOffset(), wxString::FromUTF8( e.what() ) );
     }
 
     createKiCadObjects();
@@ -282,10 +290,7 @@ void SCH_PARSER::parseHeader()
     uint8_t magicLen = m_reader.ReadByte();
 
     if( magicLen != 7 && magicLen != 11 )
-    {
-        THROW_IO_ERROR( wxString::Format( _( "Invalid DipTrace schematic magic length: %d (expected 7 or 11)." ),
-                                          (int) magicLen ) );
-    }
+        THROW_IO_ERRORF( _( "Invalid DipTrace schematic magic length: %d (expected 7 or 11)." ), (int) magicLen );
 
     std::vector<uint8_t> magicBuf( magicLen );
     m_reader.ReadBytes( magicBuf.data(), magicLen );
@@ -319,9 +324,7 @@ void SCH_PARSER::parseHeader()
     m_numSheets = m_reader.ReadInt3();
 
     if( m_numSheets < 0 || m_numSheets > 100 )
-    {
-        THROW_IO_ERROR( wxString::Format( _( "Invalid DipTrace schematic sheet count: %d." ), m_numSheets ) );
-    }
+        THROW_IO_ERRORF( _( "Invalid DipTrace schematic sheet count: %d." ), m_numSheets );
 }
 
 
@@ -356,7 +359,9 @@ void SCH_PARSER::parseDisplaySettings()
         uint8_t extraHdr[4] = {};
         m_reader.ReadBytes( extraHdr, 4 );
 
-        uint32_t extraChars = ( extraHdr[0] << 24 ) | ( extraHdr[1] << 16 ) | ( extraHdr[2] << 8 ) | extraHdr[3];
+        uint32_t extraChars = ( static_cast<uint32_t>( extraHdr[0] ) << 24 )
+                              | ( static_cast<uint32_t>( extraHdr[1] ) << 16 )
+                              | ( static_cast<uint32_t>( extraHdr[2] ) << 8 ) | extraHdr[3];
 
         // Some modern files store an optional UTF-16 payload (e.g. "url")
         // after this 4-byte raw length field.
@@ -379,9 +384,7 @@ void SCH_PARSER::parseTextStyles()
     int numStyles = m_reader.ReadInt3();
 
     if( numStyles < 0 || numStyles > 2000 )
-    {
-        THROW_IO_ERROR( wxString::Format( _( "Invalid text style count: %d." ), numStyles ) );
-    }
+        THROW_IO_ERRORF( _( "Invalid text style count: %d." ), numStyles );
 
     for( int i = 0; i < numStyles; i++ )
     {
@@ -437,9 +440,7 @@ void SCH_PARSER::parsePreComponentSettings()
     }
 
     if( m_componentCount < 0 || m_componentCount > 100000 )
-    {
-        THROW_IO_ERROR( wxString::Format( _( "DipTrace import: invalid component count %d." ), m_componentCount ) );
-    }
+        THROW_IO_ERRORF( _( "DipTrace import: invalid component count %d." ), m_componentCount );
 }
 
 
@@ -464,9 +465,7 @@ size_t SCH_PARSER::findBusSection( size_t aSearchStart ) const
                 return off;
 
             if( count > 1000 && count <= 10000 )
-            {
-                THROW_IO_ERROR( wxString::Format( _( "DipTrace import: invalid bus count %d." ), count ) );
-            }
+                THROW_IO_ERRORF( _( "DipTrace import: invalid bus count %d." ), count );
         }
     }
 
@@ -544,9 +543,7 @@ bool SCH_PARSER::isShapeStart( size_t aOffset ) const
         if( z1 != 0 || z2 != 0 )
             return false;
 
-        int w = ( ( data[aOffset + 12] << 24 ) | ( data[aOffset + 13] << 16 ) | ( data[aOffset + 14] << 8 )
-                  | data[aOffset + 15] )
-                - INT4_BIAS;
+        int w = ReadInt4At( data, aOffset + 12 );
 
         if( w < 0 || w > 200000 )
             return false;
@@ -565,9 +562,7 @@ bool SCH_PARSER::isShapeStart( size_t aOffset ) const
             return false;
         }
 
-        int w = ( ( data[aOffset + 10] << 24 ) | ( data[aOffset + 11] << 16 ) | ( data[aOffset + 12] << 8 )
-                  | data[aOffset + 13] )
-                - INT4_BIAS;
+        int w = ReadInt4At( data, aOffset + 10 );
 
         if( w < 0 || w > 200000 )
             return false;
@@ -607,9 +602,7 @@ bool SCH_PARSER::isFontBearingShapeStart( size_t aOffset ) const
     if( data[aOffset + 20] != 0 || data[aOffset + 21] != 0 )
         return false;
 
-    int lineWidth = ( ( data[aOffset + 22] << 24 ) | ( data[aOffset + 23] << 16 ) | ( data[aOffset + 24] << 8 )
-                      | data[aOffset + 25] )
-                    - INT4_BIAS;
+    int lineWidth = ReadInt4At( data, aOffset + 22 );
 
     if( lineWidth < 0 || lineWidth > 200000 )
         return false;
@@ -686,17 +679,15 @@ void SCH_PARSER::parseComponents( size_t aBusSectionOffset )
         }
         catch( const std::exception& e )
         {
-            THROW_IO_ERROR(
-                    wxString::Format( _( "DipTrace import: failed to parse component %zu at offset 0x%06zX: %s" ), ci,
-                                      compStarts[ci], wxString::FromUTF8( e.what() ) ) );
+            THROW_IO_ERRORF( _( "DipTrace import: failed to parse component %zu at offset 0x%06zX: %s" ),
+                             ci, compStarts[ci], wxString::FromUTF8( e.what() ) );
         }
     }
 
     if( m_componentCount >= 0 && static_cast<int>( m_components.size() ) != m_componentCount )
     {
-        THROW_IO_ERROR(
-                wxString::Format( _( "DipTrace import: found %zu components, but the file header declares %d." ),
-                                  m_components.size(), m_componentCount ) );
+        THROW_IO_ERRORF( _( "DipTrace import: found %zu components, but the file header declares %d." ),
+                         m_components.size(), m_componentCount );
     }
 }
 
@@ -946,13 +937,14 @@ void SCH_PARSER::parseOneComponent( size_t aCompEnd, bool aUseCompEnd )
             uint8_t extraHdr[4] = {};
             m_reader.ReadBytes( extraHdr, 4 );
 
-            uint32_t extraChars = ( extraHdr[0] << 24 ) | ( extraHdr[1] << 16 ) | ( extraHdr[2] << 8 ) | extraHdr[3];
+            uint32_t extraChars = ( static_cast<uint32_t>( extraHdr[0] ) << 24 )
+                                  | ( static_cast<uint32_t>( extraHdr[1] ) << 16 )
+                                  | ( static_cast<uint32_t>( extraHdr[2] ) << 8 ) | extraHdr[3];
 
             if( extraChars >= 10000 && extraHdr[0] == 0 && extraHdr[1] == 0 )
             {
-                THROW_IO_ERROR( wxString::Format( _( "DipTrace import: invalid component extra-tail length %u at "
-                                                     "offset 0x%06zX." ),
-                                                  extraChars, extraStart ) );
+                THROW_IO_ERRORF( _( "DipTrace import: invalid component extra-tail length %u at offset 0x%06zX." ),
+                                 extraChars, extraStart );
             }
 
             if( extraChars > 0 )
@@ -1098,9 +1090,7 @@ void SCH_PARSER::parseOneComponent( size_t aCompEnd, bool aUseCompEnd )
             return;
         }
 
-        THROW_IO_ERROR( wxString::Format( _( "Invalid pin count %d at component offset "
-                                             "0x%06zX." ),
-                                          numPins, comp.fileOffset ) );
+        THROW_IO_ERRORF( _( "Invalid pin count %d at component offset 0x%06zX." ), numPins, comp.fileOffset );
     }
 
     for( int pinIdx = 0; pinIdx < numPins; pinIdx++ )
@@ -1174,10 +1164,8 @@ void SCH_PARSER::parseOneComponent( size_t aCompEnd, bool aUseCompEnd )
             if( aUseCompEnd && !simpleModernTail )
                 break;
 
-            THROW_IO_ERROR( wxString::Format( _( "DipTrace import: failed to parse pin %d in component at 0x%06zX "
-                                                 "(offset 0x%06zX): %s" ),
-                                              pinIdx, comp.fileOffset, m_reader.GetOffset(),
-                                              wxString::FromUTF8( e.what() ) ) );
+            THROW_IO_ERRORF( _( "DipTrace import: failed to parse pin %d in component at 0x%06zX (offset 0x%06zX): %s" ),
+                             pinIdx, comp.fileOffset, m_reader.GetOffset(), wxString::FromUTF8( e.what() ) );
         }
     }
 
@@ -1199,9 +1187,7 @@ void SCH_PARSER::parseOneComponent( size_t aCompEnd, bool aUseCompEnd )
             return false;
         }
 
-        int width = ( ( data[aOffset + 10] << 24 ) | ( data[aOffset + 11] << 16 ) | ( data[aOffset + 12] << 8 )
-                      | data[aOffset + 13] )
-                    - INT4_BIAS;
+        int width = ReadInt4At( data, aOffset + 10 );
 
         if( width < 0 || width > 200000 )
             return false;
@@ -1300,9 +1286,8 @@ void SCH_PARSER::parseOneComponent( size_t aCompEnd, bool aUseCompEnd )
             if( m_version >= V31_CUTOVER && readShapePointCountIfHeaderPrefix( shapeOffset, shapePointCount )
                 && ( shapePointCount < 1 || shapePointCount > 100 ) )
             {
-                THROW_IO_ERROR( wxString::Format( _( "DipTrace import: invalid component shape point count %d at "
-                                                     "offset 0x%06zX." ),
-                                                  shapePointCount, shapeOffset ) );
+                THROW_IO_ERRORF( _( "DipTrace import: invalid component shape point count %d at offset 0x%06zX." ),
+                                 shapePointCount, shapeOffset );
             }
 
             // End of the shape list (or a record layout not fully understood). The
@@ -1929,9 +1914,8 @@ void SCH_PARSER::parseEmbeddedPattern( DCH_COMPONENT& aComp, size_t aCompEnd )
 
             if( count < 0 || count > aMax )
             {
-                THROW_IO_ERROR( wxString::Format( _( "DipTrace import: invalid embedded pattern %s count %d at "
-                                                     "offset 0x%06zX." ),
-                                                  wxString::FromUTF8( aName ), count, startOffset ) );
+                THROW_IO_ERRORF( _( "DipTrace import: invalid embedded pattern %s count %d at offset 0x%06zX." ),
+                                 wxString::FromUTF8( aName ), count, startOffset );
             }
 
             return count;
@@ -2195,9 +2179,7 @@ void SCH_PARSER::parseBusSection()
     int busCount = m_reader.ReadInt3();
 
     if( busCount < 0 || busCount > 1000 )
-    {
-        THROW_IO_ERROR( wxString::Format( _( "DipTrace import: invalid bus count %d." ), busCount ) );
-    }
+        THROW_IO_ERRORF( _( "DipTrace import: invalid bus count %d." ), busCount );
 
     for( int i = 0; i < busCount; i++ )
     {
@@ -2219,11 +2201,7 @@ void SCH_PARSER::parseBusSection()
             int terminator = m_reader.ReadInt3();
 
             if( terminator != -1 )
-            {
-                THROW_IO_ERROR( wxString::Format( _( "DipTrace import: bus entry %d has "
-                                                     "unexpected terminator %d." ),
-                                                  i, terminator ) );
-            }
+                THROW_IO_ERRORF( _( "DipTrace import: bus entry %d has unexpected terminator %d." ), i, terminator );
 
             entry.name = m_reader.ReadString();
             m_reader.ReadByte();
@@ -2236,9 +2214,8 @@ void SCH_PARSER::parseBusSection()
         }
         catch( const std::exception& e )
         {
-            THROW_IO_ERROR( wxString::Format( _( "DipTrace import: failed to parse bus entry "
-                                                 "%d: %s" ),
-                                              i, wxString::FromUTF8( e.what() ) ) );
+            THROW_IO_ERRORF( _( "DipTrace import: failed to parse bus entry %d: %s" ),
+                             i, wxString::FromUTF8( e.what() ) );
         }
     }
 }
@@ -2254,7 +2231,9 @@ void SCH_PARSER::parseNetSection()
     if( searchStart >= searchEnd )
         return;
 
-    for( size_t off = searchStart; off < searchEnd - 5; off++ )
+    // Written as off + 5 < searchEnd (not searchEnd - 5) so a tiny searchEnd cannot underflow the
+    // size_t bound; the body reads data[off]..data[off+2].
+    for( size_t off = searchStart; off + 5 < searchEnd; off++ )
     {
         if( data[off] != 0x0F || data[off + 1] != 0x42 || data[off + 2] != 0x3F )
             continue;
@@ -2295,12 +2274,8 @@ void SCH_PARSER::parseNetSection()
 
             if( afterStr + 11 <= fileSize )
             {
-                entry.coordX = ( ( data[afterStr] << 24 ) | ( data[afterStr + 1] << 16 ) | ( data[afterStr + 2] << 8 )
-                                 | data[afterStr + 3] )
-                               - INT4_BIAS;
-                entry.coordY = ( ( data[afterStr + 4] << 24 ) | ( data[afterStr + 5] << 16 )
-                                 | ( data[afterStr + 6] << 8 ) | data[afterStr + 7] )
-                               - INT4_BIAS;
+                entry.coordX = ReadInt4At( data, afterStr );
+                entry.coordY = ReadInt4At( data, afterStr + 4 );
                 entry.field1 = ( ( data[afterStr + 8] << 16 ) | ( data[afterStr + 9] << 8 ) | data[afterStr + 10] )
                                - INT3_BIAS;
             }
@@ -2343,12 +2318,8 @@ void SCH_PARSER::parseNetSection()
 
             if( afterStr + 11 <= fileSize )
             {
-                entry.coordX = ( ( data[afterStr] << 24 ) | ( data[afterStr + 1] << 16 ) | ( data[afterStr + 2] << 8 )
-                                 | data[afterStr + 3] )
-                               - INT4_BIAS;
-                entry.coordY = ( ( data[afterStr + 4] << 24 ) | ( data[afterStr + 5] << 16 )
-                                 | ( data[afterStr + 6] << 8 ) | data[afterStr + 7] )
-                               - INT4_BIAS;
+                entry.coordX = ReadInt4At( data, afterStr );
+                entry.coordY = ReadInt4At( data, afterStr + 4 );
                 entry.field1 = ( ( data[afterStr + 8] << 16 ) | ( data[afterStr + 9] << 8 ) | data[afterStr + 10] )
                                - INT3_BIAS;
             }
@@ -2518,7 +2489,7 @@ wxString SCH_PARSER::componentSymbolName( const DCH_COMPONENT& aComp ) const
     if( !aComp.isMultiPart && aComp.rotationE4 != 0 )
         base += wxString::Format( wxT( "_r%d" ), aComp.rotationE4 );
 
-    return LIB_ID::FixIllegalChars( base, true ).wx_str();
+    return LIB_ID::FixIllegalLibItemChars( base ).wx_str();
 }
 
 
@@ -2718,7 +2689,7 @@ void SCH_PARSER::populateLibSymbolUnit( LIB_SYMBOL* aLibSymbol, const DCH_COMPON
 
             auto arc = std::make_unique<SCH_SHAPE>( SHAPE_T::ARC, LAYER_DEVICE, 0, FILL_T::NO_FILL );
             arc->SetParent( aLibSymbol );
-            arc->SetArcGeometry( start, mid, end );
+            arc->SetArcOrLine( start, mid, end );
             arc->SetStroke( STROKE_PARAMS( width, LINE_STYLE::SOLID ) );
             arc->SetUnit( aUnit );
             aLibSymbol->AddDrawItem( arc.release() );
@@ -2949,7 +2920,9 @@ bool SCH_PARSER::isComponentHeaderAt( size_t aOffset ) const
                                 : ( ( data[dataStart + static_cast<size_t>( k ) * 2] << 8 )
                                     | data[dataStart + static_cast<size_t>( k ) * 2 + 1] );
 
-            if( ch < 0x20 )
+            // Header strings are user text and may be multi-line, so tab, line feed and carriage
+            // return are valid. Any other control byte signals a misparse rather than a real header.
+            if( ch < 0x20 && ch != 0x09 && ch != 0x0A && ch != 0x0D )
                 return false;
         }
 
@@ -3727,9 +3700,8 @@ void SCH_PARSER::parseWireSection()
 
             if( !decodeWireNetName( nameOffset, candidateName, afterName, nameError ) )
             {
-                THROW_IO_ERROR( wxString::Format( _( "DipTrace import: invalid wire-net name for net index %d at "
-                                                     "offset 0x%06zX: %s." ),
-                                                  aExpectedIndex, nameOffset, nameError ) );
+                THROW_IO_ERRORF( _( "DipTrace import: invalid wire-net name for net index %d at offset 0x%06zX: %s." ),
+                                 aExpectedIndex, nameOffset, nameError );
             }
 
             if( isPlausibleNetName( data, nameOffset, sectionEnd ) )
@@ -3760,9 +3732,8 @@ void SCH_PARSER::parseWireSection()
 
         if( !decodeWireNetName( o, netName, afterName, nameError ) )
         {
-            THROW_IO_ERROR( wxString::Format( _( "DipTrace import: invalid wire-net name for net index %d at "
-                                                 "offset 0x%06zX: %s." ),
-                                              expectedWireNetIndex, o, nameError ) );
+            THROW_IO_ERRORF( _( "DipTrace import: invalid wire-net name for net index %d at offset 0x%06zX: %s." ),
+                             expectedWireNetIndex, o, nameError );
         }
 
         o = afterName;
@@ -3777,9 +3748,8 @@ void SCH_PARSER::parseWireSection()
 
         if( pinCount < 0 || pinCount > 4000 || o + static_cast<size_t>( pinCount ) * 6 + 3 > sectionEnd )
         {
-            THROW_IO_ERROR( wxString::Format( _( "DipTrace import: invalid wire-net pin count %d for net '%s' at "
-                                                 "offset 0x%06zX." ),
-                                              pinCount, netName, pinCountOffset ) );
+            THROW_IO_ERRORF( _( "DipTrace import: invalid wire-net pin count %d for net '%s' at offset 0x%06zX." ),
+                             pinCount, netName, pinCountOffset );
         }
 
         o += static_cast<size_t>( pinCount ) * 6;
@@ -3790,9 +3760,8 @@ void SCH_PARSER::parseWireSection()
 
         if( wireCount < 0 || wireCount > 100000 )
         {
-            THROW_IO_ERROR( wxString::Format( _( "DipTrace import: invalid wire count %d for net '%s' at offset "
-                                                 "0x%06zX." ),
-                                              wireCount, netName, wireCountOffset ) );
+            THROW_IO_ERRORF( _( "DipTrace import: invalid wire count %d for net '%s' at offset 0x%06zX." ),
+                             wireCount, netName, wireCountOffset );
         }
 
         bool brokeEarly = false;
@@ -3823,9 +3792,8 @@ void SCH_PARSER::parseWireSection()
 
             if( pointCount < 0 || pointCount > 4000 || o + static_cast<size_t>( pointCount ) * 11 + 8 > sectionEnd )
             {
-                THROW_IO_ERROR( wxString::Format( _( "DipTrace import: invalid wire point count %d for net '%s' at "
-                                                     "offset 0x%06zX." ),
-                                                  pointCount, netName, pointCountOffset ) );
+                THROW_IO_ERRORF( _( "DipTrace import: invalid wire point count %d for net '%s' at offset 0x%06zX." ),
+                                 pointCount, netName, pointCountOffset );
             }
 
             wire.points.reserve( pointCount );

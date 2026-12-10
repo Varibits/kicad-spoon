@@ -14,12 +14,13 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "panel_jobset.h"
 #include "dialog_destination.h"
+#include "dialog_archive_job_settings.h"
 #include "dialog_copyfiles_job_settings.h"
 #include <wx/aui/auibook.h>
 #include <jobs/jobset.h>
@@ -46,6 +47,8 @@
 
 #include <jobs/job_special_execute.h>
 #include <jobs/job_special_copyfiles.h>
+#include <jobs/job_special_archive.h>
+#include <jobs/job_pcb_drc.h>
 #include <dialogs/dialog_executecommand_job_settings.h>
 #include <common.h>
 
@@ -64,6 +67,9 @@ public:
             m_lastWidth( -1 ),
             m_marginsWidth( -1 )
     {
+        // Don't show stale output from last run
+        OptOut( m_textCtrlOutput );
+
         m_staticTextOutputName->SetLabel( wxString::Format( _( "Destination: %s" ),
                                                             aDestination->GetDescription() ) );
 
@@ -198,7 +204,9 @@ public:
             m_bitmapOutputType->SetBitmap( KiBitmapBundle( jobTypeInfo.bitmap ) );
         }
 
+#ifndef _WIN32
         m_pathInfo->SetFont( KIUI::GetSmallInfoFont( this ) );
+#endif
         UpdatePathInfo( aDestination->GetPathInfo() );
         UpdateStatus();
     }
@@ -263,7 +271,9 @@ public:
                 [this]()
                 {
                     PROJECT& project = m_frame->Kiway().Prj();
-                    m_panelParent->EnsurePcbSchFramesOpen();
+
+                    if( JOBSET_DESTINATION* destination = GetDestination() )
+                        m_panelParent->EnsureFramesOpenForJobs( m_jobsFile->GetJobsForDestination( destination ) );
 
                     wxFileName fn = project.GetProjectFullName();
                     wxSetWorkingDirectory( fn.GetPath() );
@@ -297,11 +307,8 @@ public:
         }
         else
         {
-            resolvedPath = ExpandTextVars( destination->GetPathInfo(), &m_frame->Prj() );
-            resolvedPath = ExpandEnvVarSubstitutions( resolvedPath, &m_frame->Prj() );
-
-            if( resolvedPath.StartsWith( "~" ) )
-                resolvedPath.Replace( "~", wxGetHomeDir(), false );
+            resolvedPath = JOBS_OUTPUT_HANDLER::ResolveOutputPath( destination->GetPathInfo(),
+                                                                   &m_frame->Prj() );
         }
 
         if( resolvedPath.IsEmpty() )
@@ -431,7 +438,9 @@ JOBS_GRID_TRICKS::JOBS_GRID_TRICKS( PANEL_JOBSET* aParent, WX_GRID* aGrid ) :
 
 void JOBS_GRID_TRICKS::showPopupMenu( wxMenu& menu, wxGridEvent& aEvent )
 {
-    wxArrayInt selectedRows = m_grid->GetSelectedRows();
+    // Snapshot the selection, PopupMenu() below can lose it before doPopupSelection() runs
+    m_selectedRows = m_grid->GetSelectedRows();
+    wxArrayInt& selectedRows = m_selectedRows;
 
     menu.Append( JOB_DESCRIPTION, _( "Edit Job Description" ) );
     menu.Append( JOB_PROPERTIES, _( "Edit Job Settings..." ) );
@@ -450,7 +459,7 @@ void JOBS_GRID_TRICKS::showPopupMenu( wxMenu& menu, wxGridEvent& aEvent )
 
 void JOBS_GRID_TRICKS::doPopupSelection( wxCommandEvent& event )
 {
-    wxArrayInt selectedRows = m_grid->GetSelectedRows();
+    wxArrayInt& selectedRows = m_selectedRows;
 
     if( event.GetId() == JOB_DESCRIPTION )
     {
@@ -663,7 +672,8 @@ bool PANEL_JOBSET::OpenJobOptionsForListItem( size_t aItemIndex )
 
     if( iface < KIWAY::KIWAY_FACE_COUNT )
     {
-        EnsurePcbSchFramesOpen();
+        ensureFrameOpenForFace( iface );
+        SetFocus();
         success = m_frame->Kiway().ProcessJobConfigDialog( iface, job.m_job.get(), m_frame );
     }
     else
@@ -673,7 +683,7 @@ bool PANEL_JOBSET::OpenJobOptionsForListItem( size_t aItemIndex )
         {
             JOB_SPECIAL_EXECUTE* specialJob = static_cast<JOB_SPECIAL_EXECUTE*>( job.m_job.get() );
 
-            DIALOG_EXECUTECOMMAND_JOB_SETTINGS dialog( m_frame, specialJob );
+            DIALOG_EXECUTECOMMAND_JOB_SETTINGS dialog( m_frame, specialJob, &m_frame->Prj() );
 
             // QuasiModal for Scintilla autocomplete
             if( dialog.ShowQuasiModal() == wxID_OK )
@@ -686,6 +696,20 @@ bool PANEL_JOBSET::OpenJobOptionsForListItem( size_t aItemIndex )
 
             if( dialog.ShowModal() == wxID_OK )
                 success = true;
+        }
+        else if( job.m_job->GetType() == "special_archive" )
+        {
+            JOB_SPECIAL_ARCHIVE*        specialJob = static_cast<JOB_SPECIAL_ARCHIVE*>( job.m_job.get() );
+            DIALOG_ARCHIVE_JOB_SETTINGS dialog( m_frame, specialJob );
+
+            if( dialog.ShowModal() == wxID_OK )
+                success = true;
+        }
+        else
+        {
+            DisplayErrorMessage( m_frame, wxString::Format( _( "This version of KiCad does not "
+                                                               "support the '%s' job type." ),
+                                                            job.m_type ) );
         }
     }
 
@@ -872,53 +896,73 @@ bool PANEL_JOBSET::GetCanClose()
 }
 
 
-void PANEL_JOBSET::EnsurePcbSchFramesOpen()
+std::vector<JOBSET_JOB> PANEL_JOBSET::jobsForAllDestinations()
 {
-    PROJECT&      project = m_frame->Kiway().Prj();
-    KIWAY_PLAYER* frame = m_frame->Kiway().Player( FRAME_PCB_EDITOR, false );
+    std::vector<JOBSET_JOB> jobs;
 
-    if( !frame )
+    for( JOBSET_DESTINATION& destination : m_jobsFile->GetDestinations() )
     {
-        frame = m_frame->Kiway().Player( FRAME_PCB_EDITOR, true );
-
-        // frame can be null if Cvpcb cannot be run. No need to show a warning
-        // Kiway() generates the error messages
-        if( !frame )
-            return;
-
-        wxFileName boardfn = project.GetProjectFullName();
-        boardfn.SetExt( FILEEXT::PcbFileExtension );
-
-        // Prevent our window from being closed during the open process
-        wxEventBlocker blocker( this );
-
-        frame->OpenProjectFiles( std::vector<wxString>( 1, boardfn.GetFullPath() ) );
-
-        if( !frame->IsVisible() )
-            frame->Show( true );
+        std::vector<JOBSET_JOB> forDestination = m_jobsFile->GetJobsForDestination( &destination );
+        jobs.insert( jobs.end(), forDestination.begin(), forDestination.end() );
     }
 
-    frame = m_frame->Kiway().Player( FRAME_SCH, false );
+    return jobs;
+}
 
+
+void PANEL_JOBSET::ensureFrameOpenForFace( KIWAY::FACE_T aFace )
+{
+    if( aFace != KIWAY::FACE_PCB && aFace != KIWAY::FACE_SCH )
+        return;
+
+    bool     isPcb = aFace == KIWAY::FACE_PCB;
+    FRAME_T  frameType = isPcb ? FRAME_PCB_EDITOR : FRAME_SCH;
+    wxString extension = isPcb ? FILEEXT::PcbFileExtension : FILEEXT::KiCadSchematicFileExtension;
+
+    if( m_frame->Kiway().Player( frameType, false ) )
+        return;
+
+    KIWAY_PLAYER* frame = m_frame->Kiway().Player( frameType, true );
+
+    // Kiway() has already reported why the editor could not be run
     if( !frame )
+        return;
+
+    wxFileName fn = m_frame->Kiway().Prj().GetProjectFullName();
+    fn.SetExt( extension );
+
+    // Prevent our window from being closed during the open process
+    wxEventBlocker blocker( this );
+
+    frame->OpenProjectFiles( std::vector<wxString>( 1, fn.GetFullPath() ) );
+
+    if( !frame->IsVisible() )
+        frame->Show( true );
+}
+
+
+void PANEL_JOBSET::EnsureFramesOpenForJobs( const std::vector<JOBSET_JOB>& aJobs )
+{
+    bool needPcb = false;
+    bool needSch = false;
+
+    for( const JOBSET_JOB& job : aJobs )
     {
-        frame = m_frame->Kiway().Player( FRAME_SCH, true );
+        KIWAY::FACE_T face = JOB_REGISTRY::GetKifaceType( job.m_type );
 
-        // frame can be null if Cvpcb cannot be run. No need to show a warning
-        // Kiway() generates the error messages
-        if( !frame )
-            return;
+        needPcb |= ( face == KIWAY::FACE_PCB );
+        needSch |= ( face == KIWAY::FACE_SCH );
 
-        wxFileName schFn = project.GetProjectFullName();
-        schFn.SetExt( FILEEXT::KiCadSchematicFileExtension );
-
-        wxEventBlocker blocker( this );
-
-        frame->OpenProjectFiles( std::vector<wxString>( 1, schFn.GetFullPath() ) );
-
-        if( !frame->IsVisible() )
-            frame->Show( true );
+        // A parity check reads its netlist out of the schematic editor
+        if( JOB_PCB_DRC* drcJob = dynamic_cast<JOB_PCB_DRC*>( job.m_job.get() ) )
+            needSch |= drcJob->m_parity;
     }
+
+    if( needPcb )
+        ensureFrameOpenForFace( KIWAY::FACE_PCB );
+
+    if( needSch )
+        ensureFrameOpenForFace( KIWAY::FACE_SCH );
 
     SetFocus();
 }
@@ -997,10 +1041,10 @@ void PANEL_JOBSET::OnGenerateAllDestinationsClick( wxCommandEvent& event )
 			[this]()
 			{
 				PROJECT& project = m_frame->Kiway().Prj();
-				EnsurePcbSchFramesOpen();
+                EnsureFramesOpenForJobs( jobsForAllDestinations() );
 
-				wxFileName fn = project.GetProjectFullName();
-				wxSetWorkingDirectory( fn.GetPath() );
+                wxFileName fn = project.GetProjectFullName();
+                wxSetWorkingDirectory( fn.GetPath() );
 
                 {
                     JOBS_PROGRESS_REPORTER progressReporter( m_frame, _( "Running Jobs" ) );

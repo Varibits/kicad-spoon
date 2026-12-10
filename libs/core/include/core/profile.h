@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -102,7 +98,8 @@ public:
      * The unit is automatically chosen from ns, us, ms and s, depending on the
      * size of the current count.
      *
-     * @param the stream to print to.
+
+     * @param aStream the stream to print to.
      */
     void Show( std::ostream& aStream = std::cerr )
     {
@@ -209,15 +206,17 @@ private:
  *
  * For example:
  *
+ * \code
  * DURATION duration; // select a duration type as needed
  * {
  *     SCOPED_PROF_TIMER<DURATION> timer( duration );
  *     timed_activity();
  * }
  * // duration is now the time timed activity took
+ * \endcode
  *
  * From C++17, with class template argument deduction, you should be able to
- * omit the <DURATION>.
+ * omit the \<DURATION\>.
  */
 template <typename DURATION>
 class SCOPED_PROF_TIMER : public PROF_TIMER
@@ -233,11 +232,15 @@ public:
         m_duration = m_counter.SinceStart<DURATION>();
     }
 
+    // No copying or it can lead to double or early updating of the duration.
+    SCOPED_PROF_TIMER( const SCOPED_PROF_TIMER& ) = delete;
+    SCOPED_PROF_TIMER& operator=( const SCOPED_PROF_TIMER& ) = delete;
+
 private:
-    ///< The counter to use to do the profiling
+    /// The counter to use to do the profiling
     PROF_TIMER m_counter;
 
-    ///< The duration to update at the end of the scope
+    /// The duration to update at the end of the scope
     DURATION& m_duration;
 };
 
@@ -313,7 +316,7 @@ class LATENCY_PROBE
             double timerDelta = 0;
         };
 
-        LATENCY_PROBE( const std::string& aName, int aStages = 8 ) : 
+        LATENCY_PROBE( const std::string& aName, int aStages = 8 ) :
             m_name( aName )
         {
             m_checkpoints.reserve( aStages );
@@ -349,9 +352,9 @@ class LATENCY_PROBE
             using DUR_MS = std::chrono::duration<double, std::milli>;
             return static_cast<DUR_MS>( a - b ).count();
         }
-    
+
     private:
-        
+
         TIME_POINT m_start;
         std::string m_name;
         std::vector<CHECKPOINT> m_checkpoints;

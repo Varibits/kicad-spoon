@@ -18,16 +18,11 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
-#ifndef __AR_AUTOPLACER_H
-#define __AR_AUTOPLACER_H
+#pragma once
 
 #include "ar_matrix.h"
 
@@ -64,23 +59,14 @@ public:
     /**
      * Set a VIEW overlay to draw items during a autoplace session.
      */
-    void SetOverlay( std::shared_ptr<KIGFX::VIEW_OVERLAY> aOverlay )
-    {
-        m_overlay = aOverlay;
-    }
+    void SetOverlay( std::shared_ptr<KIGFX::VIEW_OVERLAY> aOverlay ) { m_overlay = aOverlay; }
 
     /**
      * Callback to redraw on screen the view after changes, for instance after moving a footprint.
      */
-    void SetRefreshCallback( std::function<int( FOOTPRINT* aFootprint )> aCallback )
-    {
-        m_refreshCallback = aCallback;
-    }
+    void SetRefreshCallback( std::function<int( FOOTPRINT* aFootprint )> aCallback ) { m_refreshCallback = aCallback; }
 
-    void SetProgressReporter( PROGRESS_REPORTER* aReporter )
-    {
-        m_progressReporter = aReporter;
-    }
+    void SetProgressReporter( PROGRESS_REPORTER* aReporter ) { m_progressReporter = aReporter; }
 
 private:
     void drawPlacementRoutingMatrix();  // draw the working area (shows free and occupied areas)
@@ -121,7 +107,8 @@ private:
     // aFpClearance is a mechanical clearance.
     void buildFpAreas( FOOTPRINT* aFootprint, int aFpClearance );
 
-    AR_MATRIX m_matrix;
+private:
+    AR_MATRIX      m_matrix;
     SHAPE_POLY_SET m_topFreeArea;       // The polygonal description of the top side free areas;
     SHAPE_POLY_SET m_bottomFreeArea;    // The polygonal description of the bottom side free areas;
     SHAPE_POLY_SET m_boardShape;        // The polygonal description of the board;
@@ -130,16 +117,14 @@ private:
     SHAPE_POLY_SET m_fpAreaBottom;      // The polygonal description of the footprint to place,
                                         // bottom side;
 
-    BOARD* m_board;
+    BOARD*         m_board;
 
-    VECTOR2I m_curPosition;
-    double   m_minCost;
-    int      m_gridSize;
+    VECTOR2I       m_curPosition;
+    double         m_minCost;
+    int            m_gridSize;
 
     std::shared_ptr<KIGFX::VIEW_OVERLAY>        m_overlay;
     std::unique_ptr<CONNECTIVITY_DATA>          m_connectivity;
     std::function<int( FOOTPRINT* aFootprint )> m_refreshCallback;
     PROGRESS_REPORTER*                          m_progressReporter;
 };
-
-#endif

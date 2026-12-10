@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <wx/dir.h>
@@ -69,7 +65,11 @@ void KICAD_MANAGER_FRAME::UnarchiveFiles()
     wxString msg = wxString::Format( _( "\nOpen '%s'\n" ), zipfiledlg.GetPath() );
     PrintMsg( msg );
 
+#ifdef __WXMAC__
+    wxDirDialog dirDlg( this, _( "Target Folder" ), fn.GetPath(), wxDD_DEFAULT_STYLE );
+#else
     wxDirDialog dirDlg( this, _( "Target Directory" ), fn.GetPath(), wxDD_DEFAULT_STYLE );
+#endif
 
     if( dirDlg.ShowModal() == wxID_CANCEL )
         return;
@@ -84,7 +84,7 @@ void KICAD_MANAGER_FRAME::UnarchiveFiles()
             return;
     }
 
-    STATUSBAR_REPORTER reporter( GetStatusBar(), 1 );
+    STATUSBAR_REPORTER reporter( GetStatusBar(), 2 );
 
     if( PROJECT_ARCHIVER::Unarchive( zipfiledlg.GetPath(), unzipDir, reporter ) )
     {

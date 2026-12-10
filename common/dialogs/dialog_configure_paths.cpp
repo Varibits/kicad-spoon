@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <dialogs/dialog_configure_paths.h>
@@ -28,6 +24,7 @@
 #include <set>
 
 #include <bitmaps.h>
+#include <common.h>
 #include <confirm.h>
 #include <kidialog.h>
 #include <validators.h>
@@ -177,6 +174,17 @@ bool DIALOG_CONFIGURE_PATHS::TransferDataToWindow()
         {
             wxString value;
             bool isExternal = wxGetEnv( envvar, &value );
+
+            // Obsolete versioned vars (e.g. KICAD9_FOOTPRINT_DIR) resolve at runtime but show blank here
+            // Resolve the same way so the row matches what's actually used
+            if( value.IsEmpty() && !isExternal )
+            {
+                wxString token = wxString::Format( wxS( "${%s}" ), envvar );
+                wxString resolved = ExpandEnvVarSubstitutions( token, nullptr );
+
+                if( resolved != token )
+                    value = resolved;
+            }
 
             AppendEnvVar( envvar, value, isExternal );
         }

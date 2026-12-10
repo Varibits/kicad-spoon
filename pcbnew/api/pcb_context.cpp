@@ -14,13 +14,18 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <api/pcb_context.h>
 
+#include <netlist_reader/board_netlist_updater.h>
+#include <netlist_reader/pcb_netlist.h>
 #include <pcb_edit_frame.h>
+#include <reporter.h>
+#include <board.h>
+#include <project.h>
 
 
 class PCB_EDIT_FRAME_CONTEXT : public PCB_CONTEXT
@@ -51,6 +56,16 @@ public:
         return &m_frame->Kiway();
     }
 
+    bool IsContentModified() const override
+    {
+        return m_frame->GetScreen()->IsContentModified();
+    }
+
+    void SetContentModified( bool aModified = true ) override
+    {
+        m_frame->GetScreen()->SetContentModified( aModified );
+    }
+
     wxString GetCurrentFileName() const override
     {
         return m_frame->GetCurrentFileName();
@@ -66,9 +81,40 @@ public:
         return m_frame->SaveBoard();
     }
 
+    bool SaveBoardAs( const wxString& aFileName ) override
+    {
+        return false;
+    }
+
     bool SavePcbCopy( const wxString& aFileName, bool aCreateProject, bool aHeadless ) override
     {
         return m_frame->SavePcbCopy( aFileName, aCreateProject, aHeadless );
+    }
+
+    bool ReadNetlistFromFile( const wxString& aFilename, NETLIST& aNetlist, REPORTER& aReporter ) override
+    {
+        return m_frame->ReadNetlistFromFile( aFilename, aNetlist, aReporter );
+    }
+
+    std::unique_ptr<BOARD_NETLIST_UPDATER> MakeNetlistUpdater() override
+    {
+        return std::make_unique<BOARD_NETLIST_UPDATER>( m_frame, GetBoard() );
+    }
+
+    void OnNetlistChanged( BOARD_NETLIST_UPDATER& aUpdater, bool aInteractive = true ) override
+    {
+        bool runDragCommand = false;
+        m_frame->OnNetlistChanged( aUpdater, &runDragCommand, aInteractive );
+    }
+
+    bool RevertToSaved() override
+    {
+        wxFileName fn = m_frame->Prj().AbsolutePath( m_frame->GetBoard()->GetFileName() );
+
+        if( fn.GetFullPath().IsEmpty() || !wxFileExists( fn.GetFullPath() ) )
+            return false;
+
+        return m_frame->ReloadFromDisk();
     }
 
 private:

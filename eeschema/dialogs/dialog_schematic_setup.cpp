@@ -13,13 +13,18 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <confirm.h>
+#include <erc/erc_settings.h>
+#include <jobs/scratch_doc.h>
 #include <sch_edit_frame.h>
 #include <schematic.h>
+#include <sch_netchain.h>
+#include <connectivity/conn_netchain_manager.h>
+#include <schematic_settings.h>
 #include <kiface_base.h>
 #include <dialog_sch_import_settings.h>
 #include <dialogs/panel_setup_netclasses.h>
@@ -40,6 +45,8 @@
 #include <widgets/wx_infobar.h>
 #include <widgets/wx_progress_reporters.h>
 #include "dialog_schematic_setup.h"
+
+#include "panel_setup_symbol_parity.h"
 #include "panel_template_fieldnames.h"
 
 
@@ -76,8 +83,8 @@ DIALOG_SCHEMATIC_SETUP::DIALOG_SCHEMATIC_SETUP( SCH_EDIT_FRAME* aFrame ) :
     m_treebook->AddLazySubPage(
             [this]( wxWindow* aParent ) -> wxWindow*
             {
-                SCHEMATIC_SETTINGS& settings = m_frame->Schematic().Settings();
-                return new PANEL_TEMPLATE_FIELDNAMES( aParent, &settings.m_TemplateFieldNames );
+                PROJECT_FILE& project = m_frame->Prj().GetProjectFile();
+                return new PANEL_TEMPLATE_FIELDNAMES( aParent, &project.m_TemplateFieldNames );
             }, _( "Field Name Templates" ) );
 
     m_bomPresetsPage = m_treebook->GetPageCount();
@@ -100,6 +107,13 @@ DIALOG_SCHEMATIC_SETUP::DIALOG_SCHEMATIC_SETUP( SCH_EDIT_FRAME* aFrame ) :
                                                    ercSettings.m_ERCSeverities, m_pinToPinError.get() );
             }, _( "Violation Severity" ) );
 
+    m_symbolParityPage = m_treebook->GetPageCount();
+    m_treebook->AddLazySubPage(
+            [this]( wxWindow* aParent ) -> wxWindow*
+            {
+                return new PANEL_SETUP_SYMBOL_PARITY( aParent, m_frame );
+            }, _( "Compare Symbol with Library" ) );
+
     m_pinMapPage = m_treebook->GetPageCount();
     m_treebook->AddLazySubPage(
             [this]( wxWindow* aParent ) -> wxWindow*
@@ -114,8 +128,7 @@ DIALOG_SCHEMATIC_SETUP::DIALOG_SCHEMATIC_SETUP( SCH_EDIT_FRAME* aFrame ) :
             [this]( wxWindow* aParent ) -> wxWindow*
             {
                 SCHEMATIC& schematic = m_frame->Schematic();
-                return new PANEL_SETUP_NETCLASSES( aParent, m_frame,
-                                                   m_frame->Prj().GetProjectFile().NetSettings(),
+                return new PANEL_SETUP_NETCLASSES( aParent, m_frame, m_frame->Prj().GetProjectFile().NetSettings(),
                                                    schematic.GetNetClassAssignmentCandidates(), true );
             }, _( "Net Classes" ) );
 
@@ -153,6 +166,9 @@ DIALOG_SCHEMATIC_SETUP::DIALOG_SCHEMATIC_SETUP( SCH_EDIT_FRAME* aFrame ) :
     for( size_t i = 0; i < m_treebook->GetPageCount(); ++i )
         m_treebook->ExpandNode( i );
 
+    ReuseSearchLabels( wxS( "Schematic Setup" ), Prj().GetProjectFullName(),
+                       { m_busesPage, m_netChainsPage, m_textVarsPage, m_severitiesPage } );
+
     SetEvtHandlerEnabled( true );
 
     finishDialogSettings();
@@ -169,6 +185,68 @@ DIALOG_SCHEMATIC_SETUP::DIALOG_SCHEMATIC_SETUP( SCH_EDIT_FRAME* aFrame ) :
 }
 
 
+void DIALOG_SCHEMATIC_SETUP::AppendSearchTerms( size_t aPage, std::vector<wxString>& aTerms ) const
+{
+    wxWindow* page = m_treebook->GetResolvedPage( aPage );
+
+    // A page reusing the labels of an earlier opening is answered from the project
+    if( !page )
+    {
+        if( aPage == m_textVarsPage )
+        {
+            AppendTextVarSearchTerms( aTerms );
+            return;
+        }
+
+        if( aPage == m_busesPage )
+        {
+            const wxString heading = _( "Members of '%s'" );
+            aTerms.push_back( wxString::Format( heading, wxEmptyString ) );
+
+            for( const auto& [name, members] : m_frame->Prj().GetProjectFile().m_BusAliases )
+            {
+                aTerms.push_back( wxString::Format( heading, name ) );
+                aTerms.insert( aTerms.end(), members.begin(), members.end() );
+            }
+
+            return;
+        }
+
+        if( aPage == m_netChainsPage )
+        {
+            aTerms.push_back( _( "Member Nets" ) );
+
+            for( const std::unique_ptr<SCH_NETCHAIN>& chain : m_frame->Schematic().NetChains().GetCommittedNetChains() )
+            {
+                if( !chain )
+                    continue;
+
+                aTerms.push_back( chain->GetName() );
+                aTerms.push_back( chain->GetNetClass() );
+                aTerms.insert( aTerms.end(), chain->GetNets().begin(), chain->GetNets().end() );
+            }
+
+            for( const auto& [chain, className] : m_frame->Prj().GetProjectFile().NetSettings()->GetNetChainClasses() )
+            {
+                aTerms.push_back( chain );
+                aTerms.push_back( className );
+            }
+
+            return;
+        }
+
+        return;
+    }
+
+    if( aPage == m_netChainsPage )
+        static_cast<PANEL_SETUP_NET_CHAINS*>( page )->AppendSearchTerms( aTerms );
+    else if( aPage == m_busesPage )
+        static_cast<PANEL_SETUP_BUSES*>( page )->AppendSearchTerms( aTerms );
+    else
+        PAGED_DIALOG::AppendSearchTerms( aPage, aTerms );
+}
+
+
 void DIALOG_SCHEMATIC_SETUP::onPageChanged( wxBookCtrlEvent& aEvent )
 {
     PAGED_DIALOG::onPageChanged( aEvent );
@@ -182,58 +260,61 @@ void DIALOG_SCHEMATIC_SETUP::onPageChanged( wxBookCtrlEvent& aEvent )
 
 void DIALOG_SCHEMATIC_SETUP::onAuxiliaryAction( wxCommandEvent& event )
 {
-    DIALOG_SCH_IMPORT_SETTINGS importDlg( this, m_frame );
+    SETTINGS_MANAGER*          mgr = m_frame->GetSettingsManager();
+    DIALOG_SCH_IMPORT_SETTINGS importDlg( this );
 
     if( importDlg.ShowModal() == wxID_CANCEL )
         return;
 
     wxFileName projectFn( importDlg.GetFilePath() );
-    bool       alreadyLoaded = false;
 
-    if( m_frame->GetSettingsManager()->GetProject( projectFn.GetFullPath() ) )
-    {
-        alreadyLoaded = true;
-    }
-    else if( !m_frame->GetSettingsManager()->LoadProject( projectFn.GetFullPath(), false ) )
-    {
-        wxString msg = wxString::Format( _( "Error importing settings from project:\n"
-                                            "Project file %s could not be loaded." ),
-                                         projectFn.GetFullPath() );
-        DisplayErrorMessage( this, msg );
+    SCRATCH_PROJECT scratch( *mgr, projectFn.GetFullPath(), /*aRequireProjectFile=*/true );
 
+    if( !scratch.IsValid() )
+    {
+        DisplayErrorMessage( this, wxString::Format( _( "Error importing settings from project:\n"
+                                                        "Project file %s could not be loaded." ),
+                                                     projectFn.GetFullPath() ) );
         return;
     }
 
-    PROJECT*      otherPrj = m_frame->GetSettingsManager()->GetProject( projectFn.GetFullPath() );
-    SCHEMATIC     otherSch( otherPrj );
+    PROJECT*      otherPrj = scratch.GetProject();
     PROJECT_FILE& file = otherPrj->GetProjectFile();
 
-    wxASSERT( file.m_SchematicSettings );
+    SCHEMATIC_SETTINGS schematicSettings( &file, "schematic" );
+    ERC_SETTINGS       ercSettings( &file, "erc" );
 
-    file.m_SchematicSettings->LoadFromFile();
+    schematicSettings.LoadFromFile();
+    ercSettings.LoadFromFile();
 
     if( importDlg.m_FormattingOpt->GetValue() )
     {
         static_cast<PANEL_SETUP_FORMATTING*>( m_treebook->ResolvePage( m_formattingPage ) )
-                ->ImportSettingsFrom( *file.m_SchematicSettings );
+                ->ImportSettingsFrom( schematicSettings );
     }
 
     if( importDlg.m_FieldNameTemplatesOpt->GetValue() )
     {
         static_cast<PANEL_TEMPLATE_FIELDNAMES*>( m_treebook->ResolvePage( m_fieldNameTemplatesPage ) )
-                ->ImportSettingsFrom( &otherSch.Settings().m_TemplateFieldNames );
+                ->ImportSettingsFrom( &file.m_TemplateFieldNames );
+    }
+
+    if( importDlg.m_SymbolParityOpt->GetValue() )
+    {
+        static_cast<PANEL_SETUP_SYMBOL_PARITY*>( m_treebook->ResolvePage( m_symbolParityPage ) )
+                ->ImportSettingsFrom( schematicSettings.m_SymbolParity );
     }
 
     if( importDlg.m_PinMapOpt->GetValue() )
     {
         static_cast<PANEL_SETUP_PINMAP*>( m_treebook->ResolvePage( m_pinMapPage ) )
-                ->ImportSettingsFrom( file.m_ErcSettings->m_PinMap );
+                ->ImportSettingsFrom( ercSettings.m_PinMap );
     }
 
     if( importDlg.m_SeveritiesOpt->GetValue() )
     {
         static_cast<PANEL_SETUP_SEVERITIES*>( m_treebook->ResolvePage( m_severitiesPage ) )
-                ->ImportSettingsFrom( file.m_ErcSettings->m_ERCSeverities );
+                ->ImportSettingsFrom( ercSettings.m_ERCSeverities );
     }
 
     if( importDlg.m_NetClassesOpt->GetValue() )
@@ -245,19 +326,19 @@ void DIALOG_SCHEMATIC_SETUP::onAuxiliaryAction( wxCommandEvent& event )
     if( importDlg.m_BomPresetsOpt->GetValue() )
     {
         static_cast<PANEL_BOM_PRESETS*>( m_treebook->ResolvePage( m_bomPresetsPage ) )
-                ->ImportBomPresetsFrom( *file.m_SchematicSettings );
+                ->ImportBomPresetsFrom( schematicSettings );
     }
 
     if( importDlg.m_BomFmtPresetsOpt->GetValue() )
     {
         static_cast<PANEL_BOM_PRESETS*>( m_treebook->ResolvePage( m_bomPresetsPage ) )
-                ->ImportBomFmtPresetsFrom( *file.m_SchematicSettings );
+                ->ImportBomFmtPresetsFrom( schematicSettings );
     }
 
     if( importDlg.m_annotationOpt->GetValue() )
     {
         static_cast<PANEL_EESCHEMA_ANNOTATION_OPTIONS*>( m_treebook->ResolvePage( m_annotationPage ) )
-                ->ImportSettingsFrom( *file.m_SchematicSettings );
+                ->ImportSettingsFrom( schematicSettings );
     }
 
     if( importDlg.m_BusAliasesOpt->GetValue() )
@@ -271,7 +352,4 @@ void DIALOG_SCHEMATIC_SETUP::onAuxiliaryAction( wxCommandEvent& event )
         static_cast<PANEL_TEXT_VARIABLES*>( m_treebook->ResolvePage( m_textVarsPage ) )
                 ->ImportSettingsFrom( otherPrj );
     }
-
-    if( !alreadyLoaded )
-        m_frame->GetSettingsManager()->UnloadProject( otherPrj, false );
 }

@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -31,6 +27,7 @@
 // Code under test
 #include <bitmap_base.h>
 
+#include "gal/color4d.h"
 #include "wximage_test_utils.h"
 
 #include <wx/mstream.h>
@@ -57,13 +54,17 @@ static const std::vector<unsigned char> png_data_4tile = { //
     0x42, 0x60, 0x82
 };
 
-///< 4tile is an 8x8 image
+/// 4tile is an 8x8 image
 static const VECTOR2I size_4tile{ 8, 8 };
 
 static const KIGFX::COLOR4D col_red{ 1.0, 0.0, 0.0, 1.0 };
 static const KIGFX::COLOR4D col_green{ 0.0, 1.0, 0.0, 1.0 };
 static const KIGFX::COLOR4D col_blue{ 0.0, 0.0, 1.0, 1.0 };
 static const KIGFX::COLOR4D col_black{ 0.0, 0.0, 0.0, 1.0 };
+static const KIGFX::COLOR4D col_white{ 1.0, 1.0, 1.0, 1.0 };
+static const KIGFX::COLOR4D col_magenta{ 1.0, 0.0, 1.0, 1.0 };
+static const KIGFX::COLOR4D col_cyan{ 0.0, 1.0, 1.0, 1.0 };
+static const KIGFX::COLOR4D col_yellow{ 1.0, 1.0, 0.0, 1.0 };
 
 
 class TEST_BITMAP_BASE_FIXTURE
@@ -197,6 +198,10 @@ BOOST_AUTO_TEST_CASE( PPIFromNonIntegerPixelsPerCm )
 
     // 3780 PPM should give 96 PPI, not 94 (the old truncation result)
     BOOST_CHECK_EQUAL( bmp.GetPPI(), 96 );
+
+    // GetLegacyPPI() reproduces the truncated value so pre-fix designs can be migrated by
+    // the GetPPI()/GetLegacyPPI() ratio. Here that is 96/94.
+    BOOST_CHECK_EQUAL( bmp.GetLegacyPPI(), 94 );
 }
 
 
@@ -303,6 +308,38 @@ BOOST_AUTO_TEST_CASE( MirrorImage )
                 KI_TEST::IsImagePixelOfColor, ( *img_data )( c.m_x )( c.m_y )( c.m_color ) );
     }
 }
+
+/**
+ * Check the image is right after inverting the colours
+ */
+BOOST_AUTO_TEST_CASE( InvertImage )
+{
+    // Set one of the pixels to non-opaque to make sure the alpha channel is not modified
+    wxImage* img_data = m_4tile.GetImageData();
+    BOOST_REQUIRE_NE( img_data, nullptr );
+    img_data->SetAlpha( 1, 1, 42 );
+
+    m_4tile.InvertColors();
+
+    KIGFX::COLOR4D col_1_1 = col_magenta;
+    col_1_1.a = 42.0 / 255.0; // alpha channel should not be modified
+
+    // Original:        After inverting:
+    //   green, black,     magenta, white,
+    //   red,   blue       cyan,    yellow
+    const std::vector<TEST_PIXEL_CASE> exp_pixels = {
+        { 1, 1, col_1_1 },
+        { 6, 1, col_white },
+        { 1, 6, col_cyan },
+        { 6, 6, col_yellow },
+    };
+
+    for( const auto& c : exp_pixels )
+    {
+        BOOST_CHECK_PREDICATE( KI_TEST::IsImagePixelOfColor, ( *img_data )( c.m_x )( c.m_y )( c.m_color ) );
+    }
+}
+
 
 /**
  * Check setting image data by SetImage produces saveable data

@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 // The DXF reader lib (libdxfrw) comes from dxflib project used in QCAD
@@ -38,6 +34,7 @@
 #include <trigo.h>
 #include <macros.h>
 #include <cmath>    // isnan
+#include <vector>
 #include <board.h>
 #include "common.h"
 
@@ -137,26 +134,6 @@ bool DXF_IMPORT_PLUGIN::Load( const wxString& aFileName )
 }
 
 
-bool DXF_IMPORT_PLUGIN::LoadFromMemory( const wxMemoryBuffer& aMemBuffer )
-{
-    try
-    {
-        return ImportDxfFile( aMemBuffer );
-    }
-    catch( const std::bad_alloc& )
-    {
-        m_layers.clear();
-        m_blocks.clear();
-        m_styles.clear();
-
-        m_internalImporter.ClearShapes();
-
-        ReportMsg( _( "Memory was exhausted trying to load the DXF, it may be too large." ) );
-        return false;
-    }
-}
-
-
 bool DXF_IMPORT_PLUGIN::Import()
 {
     wxCHECK( m_importer, false );
@@ -225,23 +202,8 @@ bool DXF_IMPORT_PLUGIN::ImportDxfFile( const wxString& aFile )
     if( fp == nullptr )
         return false;
 
-    // Note the dxf reader takes care of switching to "C" locale before reading the file
-    // and will close the file after reading
+    // The DXF reader closes the file after reading.
     bool success = dxf_reader.in( fp, this );
-
-    return success;
-}
-
-
-bool DXF_IMPORT_PLUGIN::ImportDxfFile( const wxMemoryBuffer& aMemBuffer )
-{
-    DL_Dxf dxf_reader;
-
-    std::string str( reinterpret_cast<char*>( aMemBuffer.GetData() ), aMemBuffer.GetDataLen() );
-
-    // Note the dxf reader takes care of switching to "C" locale before reading the file
-    // and will close the file after reading
-    bool success = dxf_reader.in( str, this );
 
     return success;
 }
@@ -1067,6 +1029,39 @@ double DXF_IMPORT_PLUGIN::getCurrentUnitScale()
     }
 
     return scale;
+}
+
+
+static std::vector<std::pair<DXF_IMPORT_UNITS, wxString>> dxfImportUnitChoices()
+{
+    // Dialog state saving persists the selection index, so this order must stay stable
+    return { { DXF_IMPORT_UNITS::INCH, _( "Inches" ) },
+             { DXF_IMPORT_UNITS::FEET, _( "Feet" ) },
+             { DXF_IMPORT_UNITS::MM,   _( "Millimeters" ) },
+             { DXF_IMPORT_UNITS::CM,   _( "Centimeter" ) },
+             { DXF_IMPORT_UNITS::MILS, _( "Mils" ) } };
+}
+
+
+wxArrayString GetDxfImportUnitChoices()
+{
+    wxArrayString names;
+
+    for( const std::pair<DXF_IMPORT_UNITS, wxString>& choice : dxfImportUnitChoices() )
+        names.Add( choice.second );
+
+    return names;
+}
+
+
+DXF_IMPORT_UNITS DxfImportUnitFromChoice( int aSelection )
+{
+    std::vector<std::pair<DXF_IMPORT_UNITS, wxString>> choices = dxfImportUnitChoices();
+
+    if( aSelection < 0 || aSelection >= (int) choices.size() )
+        return DXF_IMPORT_UNITS::DEFAULT;
+
+    return choices[aSelection].first;
 }
 
 

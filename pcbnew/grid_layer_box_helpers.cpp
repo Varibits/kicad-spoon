@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <grid_layer_box_helpers.h>
@@ -141,12 +137,10 @@ wxString GRID_CELL_LAYER_SELECTOR::GetValue() const
 {
     if( LayerBox()->GetLayerSelection() != UNDEFINED_LAYER )
     {
-        PCB_LAYER_ID layer = ToLAYER_ID( LayerBox()->GetLayerSelection() );
-
         if( m_frame )
-            return m_frame->GetBoard()->GetLayerName( layer );
+            return m_frame->GetBoard()->GetLayerName( LayerBox()->GetLayerIDSelection() );
         else
-            return BOARD::GetStandardLayerName( layer );
+            return BOARD::GetStandardLayerName( LayerBox()->GetLayerIDSelection() );
     }
 
     return wxEmptyString;
@@ -211,8 +205,7 @@ void GRID_CELL_LAYER_SELECTOR::BeginEdit( int aRow, int aCol, wxGrid* aGrid )
 }
 
 
-bool GRID_CELL_LAYER_SELECTOR::EndEdit( int , int , const wxGrid* , const wxString& ,
-                                        wxString *newval )
+bool GRID_CELL_LAYER_SELECTOR::EndEdit( int , int , const wxGrid* , const wxString& , wxString *newval )
 {
     const int value = LayerBox()->GetLayerSelection();
 

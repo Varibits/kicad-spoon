@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef BOARD_CONNECTED_ITEM_H
@@ -40,7 +36,7 @@ class Net;
 
 /**
  * A base class derived from #BOARD_ITEM for items that can be connected and have a net, a
- * netname, a clearance ...
+ * netname, a clearance, etc.
  */
 class BOARD_CONNECTED_ITEM : public BOARD_ITEM
 {
@@ -73,14 +69,14 @@ public:
         }
     }
 
-    ///< @copydoc BOARD_ITEM::IsConnected()
+    /// @copydoc BOARD_ITEM::IsConnected()
     bool IsConnected() const override
     {
         return true;
     }
 
     /**
-     * Return #NET_INFO object for a given item.
+     * Return #NETINFO_ITEM object for a given item.
      */
     NETINFO_ITEM* GetNet() const
     {
@@ -123,8 +119,8 @@ public:
      *
      * @param aNetCode is a net code for the new net. It has to exist in #NETINFO_LIST held
      *                 by #BOARD.
-     * @param aNoAssert if true, do not assert that the net exists.  Otherwise, item is assigned
-     *                  to the unconnected net.
+     * @param aNoAssert if true, do not assert that the net exists.  Either way, a net that does
+     *                  not exist leaves the item on the unconnected net.
      * @return true on success, false if the net did not exist
      */
     virtual bool SetNetCode( int aNetCode, bool aNoAssert );

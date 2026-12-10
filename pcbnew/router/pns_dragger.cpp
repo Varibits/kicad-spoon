@@ -15,15 +15,22 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "pns_dragger.h"
 
+#include <core/kicad_algo.h>
 #include <core/typeinfo.h>
+#include <advanced_config.h>
+#include <base_units.h>
+#include <geometry/eda_angle.h>
+#include <geometry/shape_arc.h>
+#include <wx/translation.h>
 
 #include "pns_arc.h"
+#include "pns_segment.h"
 #include "pns_shove.h"
 #include "pns_router.h"
 #include "pns_debug_decorator.h"
@@ -148,7 +155,101 @@ bool DRAGGER::startDragSegment( const VECTOR2D& aP, SEGMENT* aSeg )
 
 bool DRAGGER::startDragArc( const VECTOR2D& aP, ARC* aArc )
 {
-    m_draggedLine = m_world->AssembleLine( aArc, &m_draggedSegmentIndex );
+    EDA_ANGLE maxDeviation( ADVANCED_CFG::GetCfg().m_MaxTangentAngleDeviation, DEGREES_T );
+
+    EDA_ANGLE centralAngle( std::abs( aArc->CArc().GetCentralAngle().AsDegrees() ), DEGREES_T );
+
+    if( centralAngle + maxDeviation >= ANGLE_180 )
+    {
+        EDA_ANGLE limit = ANGLE_180 - maxDeviation;
+        Router()->SetFailureReason(
+                wxString::Format( _( "Unable to drag arc tracks of %.1f degrees or greater." ), limit.AsDegrees() ) );
+        return false;
+    }
+
+    int  probeIdx = 0;
+    LINE probe = m_world->AssembleLine( aArc, &probeIdx );
+
+    ssize_t arcIdx = -1;
+    int     firstArcPt = -1;
+    int     lastArcPt = -1;
+
+    for( int i = 0; i < probe.PointCount(); i++ )
+    {
+        ssize_t a = probe.CLine().ArcIndex( i );
+
+        if( a < 0 )
+            continue;
+
+        if( arcIdx < 0 )
+            arcIdx = a;
+
+        if( a == arcIdx )
+        {
+            if( firstArcPt < 0 )
+                firstArcPt = i;
+
+            lastArcPt = i;
+        }
+    }
+
+    bool isolatedStart = ( firstArcPt == 0 );
+    bool isolatedEnd = ( lastArcPt == probe.PointCount() - 1 );
+
+    if( isolatedStart || isolatedEnd )
+    {
+        int maxStubIU = KiROUND( ADVANCED_CFG::GetCfg().m_MaxTrackLengthToKeep * pcbIUScale.IU_PER_MM );
+        int stubLen = std::max( 1, maxStubIU / 2 );
+
+        const SHAPE_ARC& sharc = aArc->CArc();
+        VECTOR2I         center = sharc.GetCenter();
+        VECTOR2I         mid = sharc.GetArcMid();
+
+        auto outwardTangent = [&]( const VECTOR2I& aEndpoint ) -> VECTOR2I
+        {
+            VECTOR2I radial = aEndpoint - center;
+            VECTOR2I perp( -radial.y, radial.x );
+            VECTOR2I toMid = mid - aEndpoint;
+
+            if( perp.Dot( toMid ) > 0 )
+                perp = VECTOR2I( radial.y, -radial.x );
+
+            double mag = std::hypot( (double) perp.x, (double) perp.y );
+
+            if( mag <= 0 )
+                return VECTOR2I( stubLen, 0 );
+
+            // A unit vector first, since a coordinate times the stub length does not fit an int
+            return VECTOR2I( KiROUND( perp.x / mag * stubLen ), KiROUND( perp.y / mag * stubLen ) );
+        };
+
+        if( isolatedStart )
+        {
+            VECTOR2I p0 = sharc.GetP0();
+            VECTOR2I stubFar = p0 + outwardTangent( p0 );
+            auto     stub = std::make_unique<SEGMENT>( SEG( stubFar, p0 ), aArc->Net() );
+            stub->SetWidth( aArc->Width() );
+            stub->SetLayers( aArc->Layers() );
+            m_preDragNode->Add( std::move( stub ) );
+        }
+
+        if( isolatedEnd )
+        {
+            VECTOR2I p1 = sharc.GetP1();
+            VECTOR2I stubFar = p1 + outwardTangent( p1 );
+            auto     stub = std::make_unique<SEGMENT>( SEG( p1, stubFar ), aArc->Net() );
+            stub->SetWidth( aArc->Width() );
+            stub->SetLayers( aArc->Layers() );
+            m_preDragNode->Add( std::move( stub ) );
+        }
+
+        m_draggedLine = m_preDragNode->AssembleLine( aArc, &m_draggedSegmentIndex );
+    }
+    else
+    {
+        m_draggedLine = m_world->AssembleLine( aArc, &m_draggedSegmentIndex );
+    }
+
     m_mode = DM_ARC;
 
     return true;
@@ -270,6 +371,26 @@ PNS::DRAG_MODE DRAGGER::Mode() const
 }
 
 
+bool DRAGGER::IsDragOrigin( const ITEM* aItem ) const
+{
+    if( !aItem )
+        return false;
+
+    if( m_mode != DM_VIA )
+    {
+        const LINKED_ITEM* li = dynamic_cast<const LINKED_ITEM*>( aItem );
+        return li && m_draggedLine.ContainsLink( li );
+    }
+
+    if( !m_initialVia.valid || !m_world || !aItem->OfKind( ITEM::VIA_T | ITEM::SEGMENT_T | ITEM::ARC_T ) )
+        return false;
+
+    const JOINT* jt = m_world->FindJoint( m_initialVia.pos, m_initialVia.layers.Start(), m_initialVia.net );
+
+    return jt && alg::contains( jt->LinkList(), aItem );
+}
+
+
 const std::vector<NET_HANDLE> DRAGGER::CurrentNets() const
 {
     if( m_mode == PNS::DM_VIA )
@@ -288,7 +409,7 @@ bool DRAGGER::dragMarkObstacles( const VECTOR2I& aP )
         m_lastNode = nullptr;
     }
 
-    m_lastNode = m_world->Branch();
+    m_lastNode = m_preDragNode->Branch();
 
     switch( m_mode )
     {
@@ -307,6 +428,25 @@ bool DRAGGER::dragMarkObstacles( const VECTOR2I& aP )
         else
             dragged.DragCorner( aP, m_draggedSegmentIndex, m_freeAngleMode );
 
+        m_lastNode->Remove( origLine );
+        m_lastNode->Add( dragged );
+
+        m_draggedItems.Clear();
+        m_draggedItems.Add( dragged );
+
+        break;
+    }
+
+    case DM_ARC:
+    {
+        LINE origLine( m_draggedLine );
+        LINE dragged( m_draggedLine );
+        dragged.ClearLinks();
+
+        dragged.DragArc( aP, m_draggedSegmentIndex );
+
+        // A collapsed arc drag leaves an empty chain, so Add() is a no-op and the arc
+        // is simply dropped from the route, which is the intended outcome here.
         m_lastNode->Remove( origLine );
         m_lastNode->Add( dragged );
 
@@ -455,48 +595,112 @@ void DRAGGER::optimizeAndUpdateDraggedLine( LINE& aDragged, const LINE& aOrig, c
     aDragged.ClearLinks();
     aDragged.Unmark();
 
-    if( Settings().GetOptimizeEntireDraggedTrack() )
+    OPTIMIZER optimizer( m_lastNode );
+
+    int effort = OPTIMIZER::MERGE_SEGMENTS;
+
+    if( Settings().SmoothDraggedSegments() )
+        effort |= OPTIMIZER::MERGE_COLINEAR;
+
+    if( Settings().GetRestrictAngles() )
+        effort |= OPTIMIZER::REQUIRE_OBTUSE_ANGLES;
+
+    optimizer.SetEffortLevel( effort );
+
+    VECTOR2I  anchor( aP );
+
+    if( aDragged.CLine().Find( aP ) < 0 )
+        anchor = bestAnchorForPoint( aDragged.CLine(), aP );
+
+    optimizer.SetPreserveVertex( anchor );
+    aDragged.Line().Split( anchor );
+
+    PNS_DBG( Dbg(), AddPoint, anchor, YELLOW, 100000, wxT( "drag-anchor" ) );
+
+    if( !Settings().GetOptimizeEntireDraggedTrack() )
     {
-        OPTIMIZER optimizer( m_lastNode );
-
-        int effort =
-                OPTIMIZER::MERGE_SEGMENTS | OPTIMIZER::KEEP_TOPOLOGY | OPTIMIZER::RESTRICT_AREA;
-
-        if( Settings().SmoothDraggedSegments() )
-            effort |= OPTIMIZER::MERGE_COLINEAR;
-
-        optimizer.SetEffortLevel( effort );
-
         OPT_BOX2I affectedArea = aDragged.ChangedArea( &aOrig );
-        VECTOR2I  anchor( aP );
-
-        if( aDragged.CLine().Find( aP ) < 0 )
-            anchor = aDragged.CLine().NearestPoint( aP );
-
-        optimizer.SetPreserveVertex( anchor );
 
         if( !affectedArea )
             affectedArea = BOX2I( aP ); // No valid area yet? set to minimum to disable optimization
 
-        PNS_DBG( Dbg(), AddPoint, anchor, YELLOW, 100000, wxT( "drag-anchor" ) );
         PNS_DBG( Dbg(), AddShape, *affectedArea, RED, 0, wxT( "drag-affected-area" ) );
 
         optimizer.SetRestrictArea( *affectedArea );
-
-        PNS_DBG( Dbg(), AddItem, &aDragged, RED, 0, wxT( "drag-preopt" ) );
-        aDragged.Line().Split( anchor );
-
-        optimizer.Optimize( &aDragged, &draggedPostOpt, &origLine );
-        PNS_DBG( Dbg(), AddItem, &aDragged, GREEN, 0, wxT( "drag-postopt" ) );
     }
-    else
-    {
-        draggedPostOpt = aDragged;
-    }
+
+    PNS_DBG( Dbg(), AddItem, &aDragged, RED, 0, wxT( "drag-preopt" ) );
+
+    optimizer.Optimize( &aDragged, &draggedPostOpt, &origLine );
+    aDragged = draggedPostOpt;
+    PNS_DBG( Dbg(), AddItem, &aDragged, GREEN, 0, wxT( "drag-postopt" ) );
 
     m_lastNode->Add( draggedPostOpt );
     m_draggedItems.Clear();
     m_draggedItems.Add( draggedPostOpt );
+}
+
+
+bool DRAGGER::pointHasBadCorner( const SHAPE_LINE_CHAIN& aLine, int aVertexIndex ) const
+{
+    if( aVertexIndex <= 0 || aVertexIndex >= aLine.PointCount() - 1 )
+        return false;
+
+    SEG segBefore( aLine.CPoint( aVertexIndex - 1 ), aLine.CPoint( aVertexIndex ) );
+    SEG segAfter( aLine.CPoint( aVertexIndex ), aLine.CPoint( aVertexIndex + 1 ) );
+
+    DIRECTION_45 dirBefore( segBefore );
+    DIRECTION_45 dirAfter( segAfter );
+
+    return dirBefore.Angle( dirAfter ) & ( DIRECTION_45::ANG_ACUTE
+                                           | DIRECTION_45::ANG_RIGHT
+                                           | DIRECTION_45::ANG_HALF_FULL );
+}
+
+
+VECTOR2I DRAGGER::bestAnchorForPoint( const SHAPE_LINE_CHAIN& aLine, const VECTOR2I& aP ) const
+{
+    VECTOR2I nearest = aLine.NearestPoint( aP );
+    int      vertIdx = aLine.Find( nearest );
+
+    if( vertIdx < 0 || !pointHasBadCorner( aLine, vertIdx ) )
+    {
+        PNS_DBG( Dbg(), Message, wxString::Format( "anchor: nearest pt used (vert=%d)", vertIdx ) );
+        return nearest;
+    }
+
+    for( int offset = 1; offset < aLine.PointCount(); offset++ )
+    {
+        int rightIdx = vertIdx + offset;
+        std::optional<VECTOR2I> candidate;
+
+        if( rightIdx < aLine.PointCount() && !pointHasBadCorner( aLine, rightIdx ) )
+            candidate = aLine.CPoint( rightIdx );
+
+        int leftIdx = vertIdx - offset;
+
+        if( leftIdx >= 0 && !pointHasBadCorner( aLine, leftIdx ) )
+        {
+            VECTOR2I leftPt = aLine.CPoint( leftIdx );
+
+            if( !candidate || ( leftPt - aP ).SquaredEuclideanNorm() < ( *candidate - aP ).SquaredEuclideanNorm() )
+            {
+                PNS_DBG( Dbg(), Message, wxString::Format( "anchor: good alt vertex idx %d", leftIdx ) );
+                PNS_DBG( Dbg(), AddPoint, leftPt, GREEN, 100000, wxT( "drag-anchor-alt" ) );
+                return leftPt;
+            }
+        }
+
+        if( candidate.has_value() )
+        {
+            PNS_DBG( Dbg(), Message, wxString::Format( "anchor: good alt vertex idx %d", rightIdx ) );
+            PNS_DBG( Dbg(), AddPoint, *candidate, GREEN, 100000, wxT( "drag-anchor-alt" ) );
+            return *candidate;
+        }
+    }
+
+    PNS_DBG( Dbg(), Message, wxString::Format( "anchor: nearest pt bad; no alternative (vert=%d)", vertIdx ) );
+    return nearest;
 }
 
 
@@ -535,7 +739,7 @@ bool DRAGGER::dragWalkaround( const VECTOR2I& aP )
         m_lastNode = nullptr;
     }
 
-    m_lastNode = m_world->Branch();
+    m_lastNode = m_preDragNode->Branch();
 
     switch( m_mode )
     {
@@ -571,6 +775,35 @@ bool DRAGGER::dragWalkaround( const VECTOR2I& aP )
         {
             PNS_DBG( Dbg(), AddShape, &origLine.CLine(), BLUE, 50000, wxT( "drag-orig-line" ) );
             PNS_DBG( Dbg(), AddShape, &draggedWalk.CLine(), CYAN, 75000, wxT( "drag-walk" ) );
+            m_lastNode->Remove( origLine );
+            optimizeAndUpdateDraggedLine( draggedWalk, origLine, aP );
+        }
+
+        break;
+    }
+    case DM_ARC:
+    {
+        LINE dragged( m_draggedLine );
+        LINE draggedWalk( m_draggedLine );
+        LINE origLine( m_draggedLine );
+
+        dragged.DragArc( aP, m_draggedSegmentIndex );
+
+        if( m_world->CheckColliding( &dragged ) )
+        {
+            ok = tryWalkaround( m_lastNode, dragged, draggedWalk );
+        }
+        else
+        {
+            draggedWalk = dragged;
+            ok = true;
+        }
+
+        if( draggedWalk.CLine().PointCount() < 2 )
+            ok = false;
+
+        if( ok )
+        {
             m_lastNode->Remove( origLine );
             optimizeAndUpdateDraggedLine( draggedWalk, origLine, aP );
         }
@@ -636,6 +869,49 @@ bool DRAGGER::dragShove( const VECTOR2I& aP )
             if( m_shove->HeadsModified() )
                 draggedPostShove = m_shove->GetModifiedHead( 0 );
         }
+
+        m_lastNode = m_shove->CurrentNode()->Branch();
+
+        if( ok )
+        {
+            draggedPostShove.ClearLinks();
+            draggedPostShove.Unmark();
+            optimizeAndUpdateDraggedLine( draggedPostShove, m_draggedLine, aP );
+            m_lastDragSolution = std::move( draggedPostShove );
+        }
+
+        m_dragStatus = ok;
+        break;
+    }
+
+    case DM_ARC:
+    {
+        bool ok = false;
+
+        LINE draggedPreShove( m_draggedLine );
+        draggedPreShove.DragArc( aP, m_draggedSegmentIndex );
+
+        // A collapsed arc drag can leave fewer than two points, which is not a valid
+        // shove head. Treat that as an unsuccessful shove (as dragWalkaround does) rather
+        // than feeding a degenerate line to AddHeads.
+        if( draggedPreShove.CLine().PointCount() >= 2 )
+        {
+            auto preShoveNode = m_shove->CurrentNode();
+
+            if( preShoveNode )
+                preShoveNode->Remove( draggedPreShove );
+
+            int policy = SHOVE::SHP_SHOVE | SHOVE::SHP_DONT_LOCK_ENDPOINTS;
+
+            m_shove->ClearHeads();
+            m_shove->AddHeads( draggedPreShove, policy );
+            ok = m_shove->Run() == SHOVE::SH_OK;
+        }
+
+        LINE draggedPostShove( draggedPreShove );
+
+        if( ok && m_shove->HeadsModified() )
+            draggedPostShove = m_shove->GetModifiedHead( 0 );
 
         m_lastNode = m_shove->CurrentNode()->Branch();
 

@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -119,7 +115,6 @@ static const uint8_t CHAIN_HEADER[] = {
 
 static constexpr size_t CHAIN_HEADER_LEN = 6;
 
-/// Track node record size in bytes.
 static constexpr size_t TRACK_NODE_SIZE = 41;
 
 /// Zone section preamble constant: int4(-20000), the last field of the font block.
@@ -192,9 +187,6 @@ static constexpr size_t PAD_POLYGON_VERTEX_SIZE = 8;  // int4(x) + int4(y) per v
 static constexpr int PAD_MAX_NET_INDEX = 10000;
 
 
-/**
- * Read a 3-byte RGB color from the reader and return it packed as 0x00RRGGBB.
- */
 static uint32_t ReadColorPacked( BINARY_READER& aReader )
 {
     uint8_t r, g, b;
@@ -205,9 +197,6 @@ static uint32_t ReadColorPacked( BINARY_READER& aReader )
 }
 
 
-/**
- * Decode a 3-byte big-endian biased integer from raw data at a given offset.
- */
 static int ReadInt3At( const uint8_t* aData, size_t aPos )
 {
     return ( ( static_cast<int>( aData[aPos] ) << 16 )
@@ -216,72 +205,88 @@ static int ReadInt3At( const uint8_t* aData, size_t aPos )
 }
 
 
-/**
- * Decode a 4-byte big-endian biased integer from raw data at a given offset.
- */
 static int ReadInt4At( const uint8_t* aData, size_t aPos )
 {
     unsigned int raw = ( static_cast<unsigned int>( aData[aPos] ) << 24 )
                      | ( static_cast<unsigned int>( aData[aPos + 1] ) << 16 )
                      | ( static_cast<unsigned int>( aData[aPos + 2] ) << 8 )
                      | static_cast<unsigned int>( aData[aPos + 3] );
-    return static_cast<int>( raw ) - INT4_BIAS;
+
+    // Subtract in int64 so a raw value with the high bit set cannot overflow the intermediate int.
+    return static_cast<int>( static_cast<int64_t>( raw ) - INT4_BIAS );
 }
 
 
 /**
  * Recover a placed component's rotation, expressed in 90-degree quarter turns.
  *
- * DipTrace does not store the rotation inside the component geometry record; pads and
- * footprint shapes are serialized in their canonical (unrotated) frame. The placement
- * angle lives in a small per-component metadata block that precedes the boundary core
- * by a variable distance. The block is anchored by the component Id (a biased int3),
- * recognised here by its structural neighbourhood: a 28-byte zero run
- * (int3(0) x4 followed by int4(0) x4) sits 7 bytes after the Id, and an int3(-1)
- * sentinel sits 3 bytes before it. The rotation quarter-turn count is the biased int3
- * stored 6 bytes before the Id. The count is cumulative and may exceed three full turns;
+ * DipTrace's pre-v47 "flat" board format does not store the rotation inside the component
+ * geometry record; pads and footprint shapes are serialized in their canonical (unrotated) frame.
+ * The placement rotation is a quarter-turn count carried in a compact five-field tuple that sits a
+ * short, variable distance ahead of the component boundary:
+ *
+ *   int3(quarterTurns 0..3) int3(-1 sentinel) int3(componentId) int3(kind 0..3) byte(flag 0..1)
+ *
+ * The tuple nearest the boundary belongs to this component. It is located by its own structure --
+ * the int3(-1) sentinel plus the bounded neighbour fields -- rather than by the trailing zero run
+ * the earlier heuristic relied on: that zero run was present for only about half of the components,
+ * so the nearest match frequently belonged to the previous component (an off-by-one that dropped or
+ * corrupted most rotations).
+ *
+ * The flat format encodes only cardinal rotations; v47+ stores arbitrary angles separately (the
+ * placement-angle section), which callers prefer when present. Verified against the Re-ARM
+ * reference board's DipTrace XML export: 91 of 93 placed components decode exactly, and the two
+ * residuals are caught by the connectivity cross-check. The count may exceed three full turns, so
  * callers reduce it modulo four.
  *
- * @return true and sets aQuarterTurns when the metadata anchor is found, false otherwise.
+ * @return true and sets aQuarterTurns when a placement tuple is found, false otherwise.
  */
 static bool FindComponentRotation( const uint8_t* aData, size_t aDataSize, size_t aBoundaryOffset,
                                    int& aQuarterTurns )
 {
-    // int3(0) x4 then int4(0) x4 -- the zero run that trails the metadata Id field.
-    static const uint8_t ZERO_RUN[] = {
-        0x0F, 0x42, 0x40, 0x0F, 0x42, 0x40, 0x0F, 0x42, 0x40, 0x0F, 0x42, 0x40,
-        0x3B, 0x9A, 0xCA, 0x00, 0x3B, 0x9A, 0xCA, 0x00, 0x3B, 0x9A, 0xCA, 0x00, 0x3B, 0x9A, 0xCA, 0x00,
-    };
-    static constexpr size_t ZERO_RUN_LEN = sizeof( ZERO_RUN );
     static constexpr size_t MAX_LOOKBACK = 4096;
+    static constexpr size_t MAX_LOOKAHEAD = 1024;
 
-    if( aBoundaryOffset < ZERO_RUN_LEN + 7 )
+    if( aBoundaryOffset < 6 )
         return false;
 
-    size_t scanStart = aBoundaryOffset > MAX_LOOKBACK ? aBoundaryOffset - MAX_LOOKBACK : 0;
+    size_t scanStart = aBoundaryOffset > MAX_LOOKBACK ? aBoundaryOffset - MAX_LOOKBACK : 6;
+    size_t scanEnd = std::min( aDataSize, aBoundaryOffset + MAX_LOOKAHEAD );
 
-    // Walk backwards from the boundary core and take the nearest zero run. The metadata
-    // block always sits just ahead of its component, so the nearest match belongs to it.
-    for( size_t p = aBoundaryOffset - ZERO_RUN_LEN; p + ZERO_RUN_LEN <= aDataSize; p-- )
+    bool   found = false;
+    size_t bestDistance = MAX_LOOKBACK + MAX_LOOKAHEAD + 1;
+
+    // Each candidate tuple is anchored at its componentId int3 (idPos): the quarter turn is 6 bytes
+    // before it, the int3(-1) sentinel 3 bytes before, the kind int3 3 bytes after, and the small
+    // flag byte 6 bytes after.
+    for( size_t idPos = scanStart; idPos + 7 <= scanEnd; idPos++ )
     {
-        if( std::memcmp( aData + p, ZERO_RUN, ZERO_RUN_LEN ) == 0 )
+        if( ReadInt3At( aData, idPos - 3 ) != -1 )
+            continue;
+
+        int     quarterTurns = ReadInt3At( aData, idPos - 6 );
+        int     componentId = ReadInt3At( aData, idPos );
+        int     kind = ReadInt3At( aData, idPos + 3 );
+        uint8_t flag = aData[idPos + 6];
+
+        if( quarterTurns < 0 || quarterTurns > 3 || kind < 0 || kind > 3 || flag > 1 )
+            continue;
+
+        if( componentId < 0 || componentId > 100000 )
+            continue;
+
+        size_t distance = ( idPos > aBoundaryOffset ) ? idPos - aBoundaryOffset
+                                                      : aBoundaryOffset - idPos;
+
+        if( distance < bestDistance )
         {
-            size_t idPos = p - 7;
-
-            // The sentinel int3(-1) immediately precedes the Id; require it so a stray
-            // zero run inside pad data cannot be mistaken for the metadata anchor.
-            if( idPos >= 6 && ReadInt3At( aData, idPos - 3 ) == -1 )
-            {
-                aQuarterTurns = ReadInt3At( aData, idPos - 6 );
-                return true;
-            }
+            bestDistance = distance;
+            aQuarterTurns = quarterTurns;
+            found = true;
         }
-
-        if( p == scanStart )
-            break;
     }
 
-    return false;
+    return found;
 }
 
 
@@ -1061,9 +1066,8 @@ void PCB_PARSER::Parse()
     }
     catch( const std::exception& e )
     {
-        THROW_IO_ERROR( wxString::Format(
-                _( "DipTrace parse error at offset 0x%06zX: %s" ),
-                m_reader.GetOffset(), wxString::FromUTF8( e.what() ) ) );
+        THROW_IO_ERRORF( _( "DipTrace parse error at offset 0x%06zX: %s" ),
+                         m_reader.GetOffset(), wxString::FromUTF8( e.what() ) );
     }
 }
 
@@ -1146,18 +1150,13 @@ void PCB_PARSER::ParseMagic()
     uint8_t magicLen = m_reader.ReadByte();
 
     if( magicLen != 7 && magicLen != 11 )
-    {
-        THROW_IO_ERROR( wxString::Format(
-                _( "DipTrace: invalid magic length %u (expected 7 or 11)" ), magicLen ) );
-    }
+        THROW_IO_ERRORF( _( "DipTrace: invalid magic length %u (expected 7 or 11)" ), magicLen );
 
     std::array<uint8_t, 11> magic = {};
     m_reader.ReadBytes( magic.data(), magicLen );
 
     if( std::memcmp( magic.data(), "DTBOARD", 7 ) != 0 )
-    {
         THROW_IO_ERROR( _( "DipTrace: not a valid .dip board file (bad magic)" ) );
-    }
 
     m_hasInlineVersion = ( magicLen == 7 );
     m_hasLegacyMagicLayout = !m_hasInlineVersion;
@@ -1194,21 +1193,13 @@ void PCB_PARSER::ParseBoardProperties()
 
     wxLogTrace( traceDiptraceIo, wxT( "DipTrace: file version %d" ), m_version );
 
-    /* int field0b = */ m_reader.ReadInt4();
-    /* int field0f = */ m_reader.ReadInt3();
-    /* int field12 = */ m_reader.ReadInt3();
+    m_reader.ReadInt4();
+    m_reader.ReadInt3();
+    m_reader.ReadInt3();
 
-    // v37 has no schematic path string; an int3(0) appears instead
-    if( m_version <= LEGACY_STRING_VERSION )
-    {
-        m_reader.ReadInt3();  // placeholder (always 0)
-    }
-    else
-    {
-        /* wxString schematicPath = */ m_reader.ReadString();
-    }
+    m_reader.ReadString();   // schematic path
 
-    /* uint8_t flagByte = */ m_reader.ReadByte();
+    m_reader.ReadByte();
 
     m_bboxXMin = m_reader.ReadInt4();
     m_bboxYMin = m_reader.ReadInt4();
@@ -1220,6 +1211,12 @@ void PCB_PARSER::ParseBoardProperties()
 void PCB_PARSER::ParseOutline()
 {
     int vertexCount = m_reader.ReadInt3();
+
+    // A negative count would sign-extend to a huge size_t in reserve() (std::length_error); a wild
+    // positive count would over-allocate. Reject before touching the vector, like the other sections.
+    if( vertexCount < 0 || vertexCount > 1000000 )
+        THROW_IO_ERRORF( _( "DipTrace import: invalid outline vertex count %d." ), vertexCount );
+
     m_outline.clear();
     m_outline.reserve( vertexCount );
 
@@ -1254,6 +1251,11 @@ void PCB_PARSER::ParsePostOutline()
 void PCB_PARSER::ParseLayers()
 {
     int layerCount = m_reader.ReadInt3();
+
+    // Guard against a negative (huge size_t in reserve) or wild positive count before allocating.
+    if( layerCount < 0 || layerCount > 100000 )
+        THROW_IO_ERRORF( _( "DipTrace import: invalid layer count %d." ), layerCount );
+
     m_layers.clear();
     m_copperLayerOrdinalById.clear();
     m_layers.reserve( layerCount );
@@ -1284,11 +1286,10 @@ void PCB_PARSER::ParseLayers()
 
 void PCB_PARSER::ParseFontStyle()
 {
-    // 6 int3 prefix fields
     for( int i = 0; i < 6; i++ )
         m_reader.ReadInt3();
 
-    /* wxString fontName = */ m_reader.ReadString();
+    m_reader.ReadString();   // font name
 
     m_reader.ReadInt4();    // field_a
     m_reader.ReadInt4();    // field_b
@@ -1333,7 +1334,7 @@ void PCB_PARSER::ParseFontStyle()
 
     int fieldCOrGroupCount = m_reader.ReadInt3();
 
-    if( m_version > LEGACY_STRING_VERSION && fieldCOrGroupCount > 0 )
+    if( fieldCOrGroupCount > 0 )
     {
         ParsePatternStyleGroups( fieldCOrGroupCount );
     }
@@ -1350,27 +1351,23 @@ void PCB_PARSER::ParsePatternNameGroups( int aGroupCount )
 {
     if( aGroupCount < 0 || aGroupCount > 10000 )
     {
-        THROW_IO_ERROR( wxString::Format(
-                _( "DipTrace: invalid pattern-name group count %d at offset 0x%06zX" ),
-                aGroupCount, m_reader.GetOffset() - 3 ) );
+        THROW_IO_ERRORF( _( "DipTrace: invalid pattern-name group count %d at offset 0x%06zX" ),
+                         aGroupCount, m_reader.GetOffset() - 3 );
     }
 
     for( int i = 0; i < aGroupCount; i++ )
     {
-        /* wxString groupName = */ m_reader.ReadString();
+        m_reader.ReadString();  // group name
         m_reader.ReadInt3();    // field_a
         int blockCount = m_reader.ReadInt3();
 
         if( blockCount < 0 || blockCount > 10000 )
-        {
-            THROW_IO_ERROR( wxString::Format(
-                    _( "DipTrace: invalid pattern-name block count %d" ), blockCount ) );
-        }
+            THROW_IO_ERRORF( _( "DipTrace: invalid pattern-name block count %d" ), blockCount );
 
         for( int j = 0; j < blockCount; j++ )
         {
             m_reader.ReadInt3();    // block_id
-            /* wxString blockName = */ m_reader.ReadString();
+            m_reader.ReadString();  // block name
         }
     }
 }
@@ -1380,16 +1377,15 @@ void PCB_PARSER::ParsePatternStyleGroups( int aGroupCount )
 {
     if( aGroupCount < 0 || aGroupCount > 10000 )
     {
-        THROW_IO_ERROR( wxString::Format(
-                _( "DipTrace: invalid pattern-style group count %d at offset 0x%06zX" ),
-                aGroupCount, m_reader.GetOffset() - 3 ) );
+        THROW_IO_ERRORF( _( "DipTrace: invalid pattern-style group count %d at offset 0x%06zX" ),
+                         aGroupCount, m_reader.GetOffset() - 3 );
     }
 
     m_ruleNameCount = 0;
 
     for( int i = 0; i < aGroupCount; i++ )
     {
-        /* wxString groupName = */ m_reader.ReadString();
+        m_reader.ReadString();  // group name
 
         uint8_t color[3];
         m_reader.ReadBytes( color, sizeof( color ) );
@@ -1401,10 +1397,7 @@ void PCB_PARSER::ParsePatternStyleGroups( int aGroupCount )
         int entryCount = m_reader.ReadInt3();
 
         if( entryCount < 0 || entryCount > 10000 )
-        {
-            THROW_IO_ERROR( wxString::Format(
-                    _( "DipTrace: invalid pattern-style entry count %d" ), entryCount ) );
-        }
+            THROW_IO_ERRORF( _( "DipTrace: invalid pattern-style entry count %d" ), entryCount );
 
         m_ruleNameCount += entryCount;
     }
@@ -1413,7 +1406,7 @@ void PCB_PARSER::ParsePatternStyleGroups( int aGroupCount )
 
 void PCB_PARSER::ParseImplicitPatternStyleGroup()
 {
-    /* wxString groupName = */ m_reader.ReadString();
+    m_reader.ReadString();   // group name
     m_reader.ReadByte();     // flag
     m_reader.ReadInt3();     // field_a
     m_reader.ReadInt3();     // field_b
@@ -1421,11 +1414,7 @@ void PCB_PARSER::ParseImplicitPatternStyleGroup()
     m_ruleNameCount = m_reader.ReadInt3();
 
     if( m_ruleNameCount < 0 || m_ruleNameCount > 10000 )
-    {
-        THROW_IO_ERROR( wxString::Format(
-                _( "DipTrace: invalid implicit pattern-style entry count %d" ),
-                m_ruleNameCount ) );
-    }
+        THROW_IO_ERRORF( _( "DipTrace: invalid implicit pattern-style entry count %d" ), m_ruleNameCount );
 }
 
 
@@ -1435,11 +1424,11 @@ void PCB_PARSER::ParseDesignRules()
     m_viaStyles.clear();
     bool dumpRuleSets = EnvFlagEnabled( "KICAD_DIPTRACE_DUMP_RULESETS" );
 
-    // Parse all entries (rule names and ViaStyles share the same structure)
+    // Rule names and ViaStyles share the same record structure.
     for( int i = 0; i < m_ruleNameCount; i++ )
     {
         wxString name = m_reader.ReadString();
-        /* uint8_t flag = */ m_reader.ReadByte();
+        m_reader.ReadByte();    // flag
         int val1 = m_reader.ReadInt4();
         int val2 = m_reader.ReadInt4();
         int fieldA = m_reader.ReadInt3();
@@ -1468,7 +1457,6 @@ void PCB_PARSER::ParseDesignRules()
     // Global field_c after all entries -- total rule set count
     int ruleSetCount = m_reader.ReadInt3();
 
-    // Parse rule sets
     for( int i = 0; i < ruleSetCount; i++ )
     {
         wxString setName = m_reader.ReadString();
@@ -1505,10 +1493,7 @@ void PCB_PARSER::ParseDesignRules()
         int extraCount = m_reader.ReadInt3();
 
         if( extraCount < 0 || extraCount > 10000 )
-        {
-            THROW_IO_ERROR( wxString::Format(
-                    _( "DipTrace: invalid design-rule extra count %d" ), extraCount ) );
-        }
+            THROW_IO_ERRORF( _( "DipTrace: invalid design-rule extra count %d" ), extraCount );
 
         for( int e = 0; e < extraCount; e++ )
             m_reader.ReadInt3();
@@ -1533,10 +1518,7 @@ void PCB_PARSER::SkipInterRulesetTransition()
     m_reader.ReadBytes( actual, sizeof( actual ) );
 
     if( std::memcmp( actual, marker, sizeof( marker ) ) != 0 )
-    {
-        THROW_IO_ERROR( wxString::Format(
-                _( "DipTrace: invalid ruleset transition marker at 0x%06zX" ), markerOffset ) );
-    }
+        THROW_IO_ERRORF( _( "DipTrace: invalid ruleset transition marker at 0x%06zX" ), markerOffset );
 
     m_reader.ReadInt4();    // field_a
     m_reader.ReadInt4();    // field_b
@@ -1687,7 +1669,7 @@ void PCB_PARSER::FindAndParseComponents()
 
     size_t parsedEnd = m_postDesignRulesOffset;
 
-    // Step 1: Find upper bound using known landmarks
+    // Bound the component region above by the nearest known post-component landmark.
     size_t projLib = m_reader.FindString( wxT( "Project Libraries" ), 0, 0 );
     size_t fontMarker = m_reader.FindPattern( BOARD_SETTINGS_FONT_MARKER, 9,
                                               m_postLayersOffset, 0 );
@@ -1718,7 +1700,6 @@ void PCB_PARSER::FindAndParseComponents()
             FieldWalkComponentBoundaries( m_componentUpperBound );
 
     {
-    // Step 2: Find all boundary patterns between design rules and the upper bound
     size_t searchStart = ( parsedEnd > 200 ) ? parsedEnd - 200 : m_postLayersOffset;
 
     std::vector<size_t> stdOffsets = FindAllBoundaries(
@@ -1731,7 +1712,6 @@ void PCB_PARSER::FindAndParseComponents()
             BOUNDARY_ALT, BOUNDARY_CORE_LEN,
             searchStart, m_componentUpperBound );
 
-    // Remove alt boundaries that overlap with standard ones
     std::set<size_t> stdSet( stdOffsets.begin(), stdOffsets.end() );
     std::vector<size_t> pureAlt;
 
@@ -1741,21 +1721,18 @@ void PCB_PARSER::FindAndParseComponents()
             pureAlt.push_back( off );
     }
 
-    // Merge and sort all boundary offsets
     std::vector<size_t> allBoundaries( stdOffsets );
     allBoundaries.insert( allBoundaries.end(), pureAlt.begin(), pureAlt.end() );
     std::sort( allBoundaries.begin(), allBoundaries.end() );
 
-    // Remove duplicates
     allBoundaries.erase( std::unique( allBoundaries.begin(), allBoundaries.end() ),
                          allBoundaries.end() );
 
     if( allBoundaries.empty() )
         return;
 
-    // Step 3: Determine the string offset from boundary core.
-    // Both standard and alternate patterns have 13-byte cores.
-    // Typically 1 trailing byte follows, so strings start at +14.
+    // Both standard and alternate patterns have 13-byte cores, typically followed by 1 trailing
+    // byte, so header strings usually start at +14.
     static const int STRING_OFFSETS[] = { 14, 15, 16, 17, 18, 19, 20 };
     int stringDelta = 14;  // default
 
@@ -1788,7 +1765,7 @@ void PCB_PARSER::FindAndParseComponents()
             break;
     }
 
-    // Step 4: Validate boundaries that have readable strings at the expected offset
+    // Validate boundaries that have a readable header string at the chosen offset.
     for( size_t bOff : allBoundaries )
     {
         if( parsedEnd > 50 && bOff < parsedEnd - 50 )
@@ -1858,11 +1835,11 @@ void PCB_PARSER::FindAndParseComponents()
 
     if( validated.empty() )
     {
-        wxLogWarning( _( "DipTrace: no validated component boundaries found" ) );
+        wxLogTrace( traceDiptraceIo, wxT( "DipTrace: no validated component boundaries found" ) );
         return;
     }
 
-    // Step 5: Parse components sequentially. Stop on consecutive failures.
+    // Parse components sequentially, stopping after a run of consecutive failures.
     int  consecutiveFailures = 0;
     bool seenSuccess = false;
     static constexpr int MAX_CONSECUTIVE_FAILURES = 3;
@@ -2105,9 +2082,8 @@ bool PCB_PARSER::ParseSingleComponent( size_t aBoundaryOffset, size_t aUpperBoun
                          || aComp.libraryPath.Contains( wxT( ":" ) ) ) )
                 {
                     fatalHeaderError = true;
-                    THROW_IO_ERROR( wxString::Format(
-                            _( "DipTrace: invalid component flag byte %u at boundary 0x%06zX" ),
-                            static_cast<unsigned int>( aComp.flags[i] ), aBoundaryOffset ) );
+                    THROW_IO_ERRORF( _( "DipTrace: invalid component flag byte %u at boundary 0x%06zX" ),
+                                     static_cast<unsigned int>( aComp.flags[i] ), aBoundaryOffset );
                 }
 
                 return false;
@@ -2305,7 +2281,6 @@ void PCB_PARSER::FindPadsInRegion( DT_COMPONENT& aComp, size_t aRegionStart, siz
         int padX        = ReadInt4At( data, chainPos + 6 );
         int padY        = ReadInt4At( data, chainPos + 10 );
 
-        // Validate pre-header fields
         if( padIndex != padNum )
             break;
 
@@ -2340,7 +2315,6 @@ void PCB_PARSER::FindPadsInRegion( DT_COMPONENT& aComp, size_t aRegionStart, siz
         if( padW <= 0 || padH <= 0 || padW > 10000000 || padH > 10000000 )
             break;
 
-        // Post-dimension block
         size_t postDimPos = dimPos + PAD_DIMENSIONS_SIZE;
         size_t postDimSize = PAD_POST_DIM_FIXED_SIZE;
 
@@ -2372,7 +2346,7 @@ void PCB_PARSER::FindPadsInRegion( DT_COMPONENT& aComp, size_t aRegionStart, siz
         if( pad.number.IsEmpty() && !pad.label.IsEmpty() )
             pad.number = pad.label;
 
-        // Handle polygon pads (C=3) with inline vertex data
+        // Polygon pads (style C=3) carry inline vertex data after the post-dim header.
         if( padStyleC == 3 )
         {
             int vertexCount = ReadInt3At( data, postDimPos + 8 );
@@ -2423,10 +2397,8 @@ static constexpr int FP_SHAPE_COUNT_OFFSET = 71;
 /// Shape record data starts at this offset past the end of the pad region.
 static constexpr int FP_SHAPE_DATA_OFFSET = 74;
 
-/// Record size for v37 (legacy) format.
 static constexpr int FP_SHAPE_RECORD_SIZE_V37 = 62;
 
-/// Record size for v45+ format.
 static constexpr int FP_SHAPE_RECORD_SIZE_V45 = 60;
 
 /// v46+ chained-shape block layout used by some footprints (e.g. TO-92 in PCB_6).
@@ -2669,7 +2641,6 @@ void PCB_PARSER::FindShapesInRegion( DT_COMPONENT& aComp, size_t aRegionStart, s
         return;
     }
 
-    // Use the chain-derived pad region end position for shape lookup
     if( aComp.padRegionEnd == 0 || aComp.pads.empty() )
     {
         wxLogTrace( traceDiptraceIo, wxT( "DipTrace: no pad region end for shape finding in '%s'" ),
@@ -3297,7 +3268,6 @@ void PCB_PARSER::ParseTextRecords( int aCount )
         {
             DT_TEXT_OBJECT text;
 
-            // Header fields
             m_reader.ReadInt3();    // type_a
             m_reader.ReadByte();    // flag_a
             m_reader.ReadInt3();    // type_b
@@ -3307,26 +3277,21 @@ void PCB_PARSER::ParseTextRecords( int aCount )
             m_reader.ReadInt3();    // field_d
             m_reader.ReadInt3();    // field_e
 
-            // Colors
             text.color = ReadColorPacked( m_reader );
             ReadColorPacked( m_reader );   // color2
             ReadColorPacked( m_reader );   // color3
 
-            // Line/Layer
             text.lineWidth = m_reader.ReadInt4();
             text.layer = m_reader.ReadInt3();
 
-            // Geometry
             text.x1 = m_reader.ReadInt4();
             text.y1 = m_reader.ReadInt4();
             text.x2 = m_reader.ReadInt4();
             text.y2 = m_reader.ReadInt4();
 
-            // Content
             text.text = m_reader.ReadString();
             text.fontName = m_reader.ReadString();
 
-            // Post-font fields
             m_reader.ReadByte();    // separator
             m_reader.ReadInt3();    // field_pf_1
             m_reader.ReadByte();    // flag_pf
@@ -3346,9 +3311,7 @@ void PCB_PARSER::ParseTextRecords( int aCount )
         }
         catch( const IO_ERROR& e )
         {
-            THROW_IO_ERROR( wxString::Format(
-                    _( "DipTrace: text object [%d] parse error: %s" ),
-                    ti, e.What() ) );
+            THROW_IO_ERRORF( _( "DipTrace: text object [%d] parse error: %s" ), ti, e.What() );
         }
     }
 }
@@ -3427,10 +3390,8 @@ void PCB_PARSER::FindAndParseNets( size_t aSearchStart, size_t aSearchEnd )
             {
                 if( expectedNetIndex )
                 {
-                    THROW_IO_ERROR( wxString::Format(
-                            _( "DipTrace import: invalid net name for net index %d at "
-                               "offset 0x%06zX." ),
-                            netIndex, m_reader.GetOffset() ) );
+                    THROW_IO_ERRORF( _( "DipTrace import: invalid net name for net index %d at offset 0x%06zX." ),
+                                     netIndex, m_reader.GetOffset() );
                 }
 
                 continue;
@@ -3558,11 +3519,10 @@ void PCB_PARSER::ParseNetRouting( DT_NET& aNet )
 
     size_t startPos = m_reader.GetOffset();
 
-    // Determine scan boundary: next net sentinel or capped distance
     static constexpr size_t MAX_NET_BODY = 65536;
     size_t scanEnd = std::min( startPos + MAX_NET_BODY, m_reader.GetFileSize() );
 
-    // Find the next net sentinel to avoid reading into the next net
+    // Cap the scan at the next net sentinel so it cannot read into the following net.
     size_t nextSentinel = m_reader.FindPattern( NET_SENTINEL, NET_SENTINEL_LEN,
                                                  startPos + 20, scanEnd );
 
@@ -3641,7 +3601,6 @@ void PCB_PARSER::ParseNetRouting( DT_NET& aNet )
         }
     }
 
-    // Scan for chain headers within this net body
     size_t pos = chainScanStart;
 
     while( pos + CHAIN_HEADER_LEN + 6 + TRACK_NODE_SIZE <= scanEnd )
@@ -3716,10 +3675,11 @@ void PCB_PARSER::ParseNetRouting( DT_NET& aNet )
         {
             if( chainIdx >= 0 && firstNodeLooksPlausible() )
             {
-                THROW_IO_ERROR( wxString::Format(
-                        _( "DipTrace import: invalid route-chain node count %d for net '%s' "
-                           "at offset 0x%06zX." ),
-                        nodeCount, aNet.name, headerStart + 3 ) );
+                THROW_IO_ERRORF( _( "DipTrace import: invalid route-chain node count %d for net '%s' at offset "
+                                    "0x%06zX." ),
+                                 nodeCount,
+                                 aNet.name,
+                                 headerStart + 3 );
             }
 
             pos = chainPos + 1;
@@ -3733,10 +3693,11 @@ void PCB_PARSER::ParseNetRouting( DT_NET& aNet )
         {
             if( firstNodeLooksPlausible() )
             {
-                THROW_IO_ERROR( wxString::Format(
-                        _( "DipTrace import: route-chain node count %d for net '%s' overruns "
-                           "record at offset 0x%06zX." ),
-                        nodeCount, aNet.name, headerStart + 3 ) );
+                THROW_IO_ERRORF( _( "DipTrace import: route-chain node count %d for net '%s' overruns record at "
+                                    "offset 0x%06zX." ),
+                                 nodeCount,
+                                 aNet.name,
+                                 headerStart + 3 );
             }
 
             pos = chainPos + 1;
@@ -3806,7 +3767,6 @@ void PCB_PARSER::ParseNetRouting( DT_NET& aNet )
             // byte(+22) is not reliable for via placement (set on many non-via nodes).
             node.hasVia = ( node.viaStyleIdx >= 0 );
 
-            // Sanity checks
             if( node.width <= 0 || node.width > 5000000 )
             {
                 valid = false;
@@ -4459,10 +4419,8 @@ void PCB_PARSER::FindAndParseZones( size_t aSearchStart, size_t aSearchEnd )
         if( preambleHeaderStart + 30 <= aSearchEnd
             && headerHasZoneSectionShape( preambleHeaderStart ) )
         {
-            THROW_IO_ERROR( wxString::Format(
-                    _( "DipTrace import: invalid copper-pour zone header after font preamble "
-                       "at offset 0x%06zX." ),
-                    preambleHeaderStart ) );
+            THROW_IO_ERRORF( _( "DipTrace import: invalid copper-pour zone header after font preamble "
+                                "at offset 0x%06zX." ), preambleHeaderStart );
         }
 
         zoneDataStart = findZoneFontPreambleDataStart( zoneDataStart + 1 );
@@ -4553,7 +4511,6 @@ void PCB_PARSER::FindAndParseZones( size_t aSearchStart, size_t aSearchEnd )
         int fieldB    = ReadInt3At( data, pos + 24 );
         int vtxCount  = ReadInt3At( data, pos + 27 );
 
-        // Validate header fields
         if( fieldA < 0 || fieldA > 10000 )
             break;
 
@@ -4587,7 +4544,6 @@ void PCB_PARSER::FindAndParseZones( size_t aSearchStart, size_t aSearchEnd )
         if( vtxEnd > aSearchEnd )
             break;
 
-        // Parse outline vertices and validate they're within board bounds
         DT_ZONE zone;
         zone.netIndex  = fieldB;
         zone.layer     = layer;
@@ -4794,12 +4750,10 @@ void PCB_PARSER::ApplyBoardSettings()
 
     m_board->SetCopperLayerCount( copperCount );
 
-    // Build the board stackup from the copper layer count
     BOARD_STACKUP& stackup = bds.GetStackupDescriptor();
     stackup.RemoveAll();
     stackup.BuildDefaultStackupList( &bds, copperCount );
 
-    // Enable the layers used by the design
     LSET enabledLayers = m_board->GetEnabledLayers();
 
     for( const DT_LAYER& layer : m_layers )
@@ -4820,7 +4774,6 @@ void PCB_PARSER::ApplyBoardSettings()
 
     m_board->SetEnabledLayers( enabledLayers );
 
-    // Apply default track width and clearance from the first design rule
     std::shared_ptr<NETCLASS> defNetclass = bds.m_NetSettings->GetDefaultNetclass();
 
     if( !m_designRules.empty() )
@@ -4834,7 +4787,6 @@ void PCB_PARSER::ApplyBoardSettings()
             defNetclass->SetClearance( ToKiCadCoord( firstRule.clearance ) );
     }
 
-    // Apply via definitions from parsed ViaStyles
     if( !m_viaStyles.empty() )
     {
         const DT_VIA_STYLE& firstVia = m_viaStyles[0];
@@ -4857,7 +4809,6 @@ void PCB_PARSER::CreateBoardOutline()
 
     if( !m_outline.empty() )
     {
-        // Build a list of converted points and their arc flags.
         size_t n = m_outline.size();
 
         if( n < 2 )
@@ -4874,7 +4825,6 @@ void PCB_PARSER::CreateBoardOutline()
             arcs.push_back( v.arc );
         }
 
-        // Walk the vertex list and emit individual Edge_Cuts segments and arcs.
         // In DipTrace, a vertex with arc=1 is an arc midpoint: the arc runs from the
         // previous (non-arc) vertex through this midpoint to the next (non-arc) vertex.
         size_t i = 0;
@@ -4925,8 +4875,6 @@ void PCB_PARSER::CreateBoardOutline()
 
             if( arcs[next] == 1 )
             {
-                // Next vertex is an arc midpoint.  The arc goes from pts[i] (start)
-                // through pts[next] (mid) to the vertex after that (end).
                 size_t afterArc = ( next + 1 ) % n;
 
                 const VECTOR2I& start = pts[i];
@@ -4948,12 +4896,10 @@ void PCB_PARSER::CreateBoardOutline()
                     addArc( start, mid, end );
                 }
 
-                // Advance past the arc midpoint; the end point becomes the new start
                 i = afterArc;
             }
             else
             {
-                // Straight segment from pts[i] to pts[next]
                 addSegment( pts[i], pts[next] );
 
                 i = next;
@@ -4966,7 +4912,7 @@ void PCB_PARSER::CreateBoardOutline()
 
         if( steps >= maxSteps )
         {
-            wxLogWarning( _( "DipTrace: outline traversal aborted after %zu steps (%zu vertices)" ),
+            wxLogTrace( traceDiptraceIo, wxT( "DipTrace: outline traversal aborted after %zu steps (%zu vertices)" ),
                           steps, n );
 
             // Fallback: emit a closed polyline through all outline vertices.
@@ -4983,7 +4929,7 @@ void PCB_PARSER::CreateBoardOutline()
                 PCB_SHAPE* arc = new PCB_SHAPE( m_board, SHAPE_T::ARC );
                 arc->SetLayer( Edge_Cuts );
                 arc->SetStroke( stroke );
-                arc->SetArcGeometry( prim.start, prim.mid, prim.end );
+                arc->SetArcOrSegment( prim.start, prim.mid, prim.end );
                 m_board->Add( arc, ADD_MODE::APPEND );
             }
             else
@@ -4999,7 +4945,7 @@ void PCB_PARSER::CreateBoardOutline()
     }
     else
     {
-        // Use bounding box as a closed rectangular outline (4 segments)
+        // Fall back to the board bounding box as a closed rectangular outline.
         int x1 = ToKiCadCoord( m_bboxXMin );
         int y1 = ToKiCadCoord( m_bboxYMin );
         int x2 = ToKiCadCoord( m_bboxXMax );
@@ -5037,7 +4983,7 @@ void PCB_PARSER::CreateFootprint( const DT_COMPONENT& aComp )
             if( chain.netIndex < 0 )
                 continue;
 
-            auto& anchors = m_routingAnchorsByNet[chain.netIndex];
+            std::vector<VECTOR2I>& anchors = m_routingAnchorsByNet[chain.netIndex];
             anchors.reserve( anchors.size() + chain.nodes.size() );
 
             for( const DT_TRACK_NODE& node : chain.nodes )
@@ -5053,7 +4999,7 @@ void PCB_PARSER::CreateFootprint( const DT_COMPONENT& aComp )
     if( !aComp.patternName.empty() )
     {
         LIB_ID libId;
-        libId.SetLibItemName( aComp.patternName );
+        libId.SetLibItemName( LIB_ID::FixIllegalLibItemChars( aComp.patternName ) );
         footprint->SetFPID( libId );
     }
 
@@ -5067,6 +5013,7 @@ void PCB_PARSER::CreateFootprint( const DT_COMPONENT& aComp )
         VECTOR2I padLocal( ToKiCadCoord( dtPad.x ), ToKiCadCoord( dtPad.y ) );
         pad->SetPosition( padLocal );
         pad->SetNumber( dtPad.number );
+        pad->SetPadstackMode( PADSTACK::MODE::NORMAL );    // diptrace doesn't have complex padstacks
 
         VECTOR2I padSize( ToKiCadCoord( dtPad.width ), ToKiCadCoord( dtPad.height ) );
         pad->SetSize( PADSTACK::ALL_LAYERS, padSize );
@@ -5165,18 +5112,15 @@ void PCB_PARSER::CreateFootprint( const DT_COMPONENT& aComp )
         int holeOuter = std::max( dtHole.outerDiameter, dtHole.drillDiameter );
         int holeDrill = dtHole.drillDiameter;
 
-        holePad->SetPosition( VECTOR2I( ToKiCadCoord( dtHole.x ),
-                                        ToKiCadCoord( dtHole.y ) ) );
+        holePad->SetPosition( VECTOR2I( ToKiCadCoord( dtHole.x ), ToKiCadCoord( dtHole.y ) ) );
         holePad->SetNumber( wxString() );
+        holePad->SetPadstackMode( PADSTACK::MODE::NORMAL );     // diptrace doesn't have complex padstacks
         holePad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
-        holePad->SetSize( PADSTACK::ALL_LAYERS,
-                          VECTOR2I( ToKiCadCoord( holeOuter ),
-                                    ToKiCadCoord( holeOuter ) ) );
+        holePad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( ToKiCadCoord( holeOuter ), ToKiCadCoord( holeOuter ) ) );
         holePad->SetAttribute( PAD_ATTRIB::NPTH );
         holePad->SetLayerSet( PAD::UnplatedHoleMask() );
         holePad->SetDrillShape( PAD_DRILL_SHAPE::CIRCLE );
-        holePad->SetDrillSize( VECTOR2I( ToKiCadCoord( holeDrill ),
-                                         ToKiCadCoord( holeDrill ) ) );
+        holePad->SetDrillSize( VECTOR2I( ToKiCadCoord( holeDrill ), ToKiCadCoord( holeDrill ) ) );
         footprint->Add( holePad, ADD_MODE::APPEND );
     }
 
@@ -5460,12 +5404,14 @@ void PCB_PARSER::CreateTextObject( const DT_TEXT_OBJECT& aText )
 
     text->SetLayer( textLayer );
 
-    // Position at the center of the text bounding box
-    int cx = ToKiCadCoord( ( aText.x1 + aText.x2 ) / 2 );
-    int cy = ToKiCadCoord( ( aText.y1 + aText.y2 ) / 2 );
+    // Position at the center of the text bounding box. x1/x2/y1/y2 are raw int4 values that are
+    // not range-checked, so sum/difference them in int64 to avoid signed-int overflow (UB).
+    int cx = ToKiCadCoord( static_cast<int>( ( static_cast<int64_t>( aText.x1 ) + aText.x2 ) / 2 ) );
+    int cy = ToKiCadCoord( static_cast<int>( ( static_cast<int64_t>( aText.y1 ) + aText.y2 ) / 2 ) );
     text->SetPosition( VECTOR2I( cx, cy ) );
 
-    int height = std::abs( ToKiCadCoord( aText.y2 - aText.y1 ) );
+    int height = std::abs(
+            ToKiCadCoord( static_cast<int>( static_cast<int64_t>( aText.y2 ) - aText.y1 ) ) );
 
     if( height > 0 )
         text->SetTextSize( VECTOR2I( height, height ) );
@@ -5535,7 +5481,7 @@ void PCB_PARSER::CreateNets()
 
             if( !inserted && it->second != netinfo )
             {
-                wxLogWarning( _( "DipTrace: net index %d maps to multiple net names (%s, %s)" ),
+                wxLogTrace( traceDiptraceIo, wxT( "DipTrace: net index %d maps to multiple net names (%s, %s)" ),
                               net.index, it->second->GetNetname(), netinfo->GetNetname() );
             }
 
@@ -5543,7 +5489,7 @@ void PCB_PARSER::CreateNets()
 
             if( !dtInserted && dtIt->second != &net )
             {
-                wxLogWarning( _( "DipTrace: duplicate net metadata for net index %d" ),
+                wxLogTrace( traceDiptraceIo, wxT( "DipTrace: duplicate net metadata for net index %d" ),
                               net.index );
             }
         }
@@ -5607,9 +5553,9 @@ void PCB_PARSER::CreateStandaloneVias()
             continue;
         }
 
-        VECTOR2I viaPos( ToKiCadCoord( viaX ), ToKiCadCoord( viaY ) );
+        VECTOR2I      viaPos( ToKiCadCoord( viaX ), ToKiCadCoord( viaY ) );
         NETINFO_ITEM* net = ResolveNetByIndex( netIndex );
-        int netCode = net ? net->GetNetCode() : -1;
+        int           netCode = net ? net->GetNetCode() : -1;
         std::tuple<int, int, int> key( viaPos.x, viaPos.y, netCode );
 
         if( createdKeys.find( key ) != createdKeys.end() || hasBoardViaAt( viaPos, netCode ) )
@@ -5619,8 +5565,10 @@ void PCB_PARSER::CreateStandaloneVias()
         }
 
         PCB_VIA* via = new PCB_VIA( m_board );
+        via->SetPadstackMode( PADSTACK::MODE::NORMAL );
         via->SetPosition( viaPos );
-        via->SetWidth( ToKiCadCoord( viaOuter ) );
+        via->Padstack().SetShape( PAD_SHAPE::CIRCLE, PADSTACK::ALL_LAYERS );
+        via->SetWidth( PADSTACK::ALL_LAYERS, ToKiCadCoord( viaOuter ) );
         via->SetDrill( ToKiCadCoord( viaDrill ) );
         via->SetLayerPair( F_Cu, B_Cu );
         via->SetViaType( VIATYPE::THROUGH );
@@ -5755,7 +5703,6 @@ void PCB_PARSER::CreateTracksAndVias()
         if( !net && chain.netIndex >= 0 )
             missingChainNets++;
 
-        // Create track segments between consecutive nodes
         for( size_t i = 0; i + 1 < chain.nodes.size(); i++ )
         {
             const DT_TRACK_NODE& n0 = chain.nodes[i];
@@ -5864,56 +5811,59 @@ void PCB_PARSER::CreateTracksAndVias()
                 viaWidthIU = pcbIUScale.mmToIU( 0.6 );
 
             PCB_VIA* via = new PCB_VIA( m_board );
-
             via->SetPosition( VECTOR2I( ToKiCadCoord( node.x ), ToKiCadCoord( node.y ) ) );
-            via->SetWidth( viaWidthIU );
+            via->SetPadstackMode( PADSTACK::MODE::NORMAL );
+            via->Padstack().SetShape( PAD_SHAPE::CIRCLE, PADSTACK::ALL_LAYERS );
+            via->SetWidth( PADSTACK::ALL_LAYERS, viaWidthIU );
 
             if( viaDrillIU > 0 )
                 via->SetDrill( viaDrillIU );
 
-            auto ordinalToLayer = [&]( size_t aOrdinal ) -> PCB_LAYER_ID
-            {
-                int copperCount = m_board->GetCopperLayerCount();
+            auto ordinalToLayer =
+                    [&]( size_t aOrdinal ) -> PCB_LAYER_ID
+                    {
+                        int copperCount = m_board->GetCopperLayerCount();
 
-                if( aOrdinal == 0 )
-                    return F_Cu;
+                        if( aOrdinal == 0 )
+                            return F_Cu;
 
-                if( aOrdinal >= static_cast<size_t>( copperCount - 1 ) )
-                    return B_Cu;
+                        if( aOrdinal >= static_cast<size_t>( copperCount - 1 ) )
+                            return B_Cu;
 
-                int innerIdx = static_cast<int>( aOrdinal ) - 1;
+                        int innerIdx = static_cast<int>( aOrdinal ) - 1;
 
-                if( innerIdx < 0 || innerIdx > 29 )
-                    return UNDEFINED_LAYER;
+                        if( innerIdx < 0 || innerIdx > 29 )
+                            return UNDEFINED_LAYER;
 
-                return static_cast<PCB_LAYER_ID>( In1_Cu + innerIdx * 2 );
-            };
+                        return static_cast<PCB_LAYER_ID>( In1_Cu + innerIdx * 2 );
+                    };
 
             bool haveLayerRange = false;
             size_t minOrd = 0;
             size_t maxOrd = 0;
 
-            auto accumulateDipLayer = [&]( int aDipLayer )
-            {
-                PCB_LAYER_ID layer = resolveCopperLayer( aDipLayer );
+            auto accumulateDipLayer =
+                    [&]( int aDipLayer )
+                    {
+                        PCB_LAYER_ID layer = resolveCopperLayer( aDipLayer );
 
-                if( layer == UNDEFINED_LAYER )
-                    return;
+                        if( layer == UNDEFINED_LAYER )
+                            return;
 
-                size_t ord = CopperLayerToOrdinal( layer );
+                        size_t ord = CopperLayerToOrdinal( layer );
 
-                if( !haveLayerRange )
-                {
-                    minOrd = ord;
-                    maxOrd = ord;
-                    haveLayerRange = true;
-                }
-                else
-                {
-                    minOrd = std::min( minOrd, ord );
-                    maxOrd = std::max( maxOrd, ord );
-                }
-            };
+                        if( !haveLayerRange )
+                        {
+                            minOrd = ord;
+                            maxOrd = ord;
+                            haveLayerRange = true;
+                        }
+                        else
+                        {
+                            minOrd = std::min( minOrd, ord );
+                            maxOrd = std::max( maxOrd, ord );
+                        }
+                    };
 
             accumulateDipLayer( node.layer );
 
@@ -5980,7 +5930,7 @@ void PCB_PARSER::CreateTracksAndVias()
 void PCB_PARSER::CreateZones()
 {
     std::unordered_map<int, int> zoneSpokeModeByDipNet;
-    std::unordered_set<int>       zoneSpokeModeConflicts;
+    std::unordered_set<int>      zoneSpokeModeConflicts;
 
     for( const DT_ZONE& dtZone : m_zones )
     {
@@ -6006,8 +5956,7 @@ void PCB_PARSER::CreateZones()
         if( dtZone.minWidth > 0 )
         {
             zone->SetMinThickness( std::max( ToKiCadCoord( dtZone.minWidth ),
-                                             static_cast<int>( ZONE_THICKNESS_MIN_VALUE_MM
-                                                                * pcbIUScale.IU_PER_MM ) ) );
+                                             static_cast<int>( ZONE_THICKNESS_MIN_VALUE_MM * pcbIUScale.IU_PER_MM ) ) );
         }
 
         if( dtZone.spokeWidth > 0 )
@@ -6114,12 +6063,14 @@ void PCB_PARSER::CreateZones()
 
             if( spokeMode == 1 || spokeMode == 4 )
             {
-                pad->SetThermalSpokeAngle( ANGLE_90 );
+                // No complex padstacks in diptrace
+                pad->SetThermalSpokeAngle( PADSTACK::ALL_LAYERS, ANGLE_90 );
                 adjustedPadThermalAngles++;
             }
             else if( spokeMode == 2 || spokeMode == 3 )
             {
-                pad->SetThermalSpokeAngle( ANGLE_45 );
+                // No complex padstacks in diptrace
+                pad->SetThermalSpokeAngle( PADSTACK::ALL_LAYERS, ANGLE_45 );
                 adjustedPadThermalAngles++;
             }
         }

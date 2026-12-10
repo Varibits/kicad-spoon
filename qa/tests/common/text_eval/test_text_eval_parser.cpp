@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -26,6 +22,7 @@
  * Test suite for text_eval_parser routines
  */
 
+#include <qa_utils/timing.h>
 #include <qa_utils/wx_utils/unit_test_utils.h>
 
 // Code under test
@@ -635,17 +632,26 @@ BOOST_AUTO_TEST_CASE( Performance )
         largeExpression += "@{" + std::to_string(i) + " * 2} ";
     }
 
-    auto start = std::chrono::high_resolution_clock::now();
-    auto result = evaluator.Evaluate( largeExpression );
-    auto end = std::chrono::high_resolution_clock::now();
+    wxString result;
 
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>( end - start );
+    long long duration = KI_TEST::ProcessCpuMsOf(
+            [&]()
+            {
+                result = evaluator.Evaluate( largeExpression );
+            } );
 
     BOOST_CHECK( !evaluator.HasErrors() );
     BOOST_CHECK( !result.empty() );
 
-    // Should complete in reasonable time (less than 1 second)
-    BOOST_CHECK_LT( duration.count(), 1000 );
+    // Sanitizer instrumentation changes execution cost, not the evaluation contract
+#if defined( KICAD_SANITIZE_THREADS ) || defined( KICAD_SANITIZE_ADDRESS )
+    BOOST_TEST_MESSAGE( "Instrumented large expression evaluation: " << duration << " ms" );
+#else
+    BOOST_TEST_MESSAGE( "large expression evaluation: " << duration << " ms" );
+
+    if( KI_TEST::TimingBoundsApply() )
+        BOOST_CHECK_LT( duration, 1000 );
+#endif
 }
 
 BOOST_AUTO_TEST_SUITE_END()

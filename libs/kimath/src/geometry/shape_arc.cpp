@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <core/kicad_algo.h>
@@ -258,6 +254,56 @@ bool SHAPE_ARC::IsEffectiveLine() const
 }
 
 
+bool SHAPE_ARC::CollisionUsesFullCircle( int aClearance ) const
+{
+    // A stroked arc is measured against its stroke, and the circle only knows the centerline
+    return m_width == 0 && GetCentralAngle().AsDegrees() > 180.0
+           && ( m_start - m_end ).SquaredEuclideanNorm() < SEG::Square( aClearance );
+}
+
+
+// Report the closest colliding candidate, not just the last one that collided
+static bool collideClosestCandidate( const SHAPE_ARC& aArc, const std::vector<VECTOR2I>& aCandidates, int aClearance,
+                                     int* aActual, VECTOR2I* aLocation )
+{
+    bool     collides = false;
+    int      closest = std::numeric_limits<int>::max();
+    VECTOR2I nearest;
+
+    for( const VECTOR2I& candidate : aCandidates )
+    {
+        int      actual = 0;
+        VECTOR2I location;
+
+        if( !aArc.Collide( candidate, aClearance, &actual, &location ) )
+            continue;
+
+        collides = true;
+
+        if( actual < closest )
+        {
+            closest = actual;
+            nearest = location;
+        }
+
+        // Zero cannot be beaten, and if we're not looking for aActual then any collision will do
+        if( closest == 0 || !aActual )
+            break;
+    }
+
+    if( collides )
+    {
+        if( aActual )
+            *aActual = closest;
+
+        if( aLocation )
+            *aLocation = nearest;
+    }
+
+    return collides;
+}
+
+
 bool SHAPE_ARC::Collide( const SEG& aSeg, int aClearance, int* aActual, VECTOR2I* aLocation ) const
 {
     VECTOR2I center = GetCenter();
@@ -281,26 +327,12 @@ bool SHAPE_ARC::Collide( const SEG& aSeg, int aClearance, int* aActual, VECTOR2I
         candidatePts.push_back( aSeg.A );
         candidatePts.push_back( aSeg.B );
 
-        bool any_collides = false;
-
-        for( const VECTOR2I& candidate : candidatePts )
-        {
-            bool collides = Collide( candidate, aClearance, aActual, aLocation );
-            any_collides |= collides;
-
-            if( collides && ( !aActual || *aActual == 0 ) )
-                return true;
-        }
-
-        return any_collides;
+        return collideClosestCandidate( *this, candidatePts, aClearance, aActual, aLocation );
     }
 
     SHAPE_CIRCLE circle( center, radius );
-    ecoord   clearance_sq = SEG::Square( aClearance );
 
-    // Circle or at least an arc with less space remaining than the clearance
-    if( GetCentralAngle().AsDegrees() > 180.0
-        && ( m_start - m_end ).SquaredEuclideanNorm() < clearance_sq )
+    if( CollisionUsesFullCircle( aClearance ) )
     {
         ecoord   a_dist_sq = ( aSeg.A - center ).SquaredEuclideanNorm();
         ecoord   b_dist_sq = ( aSeg.B - center ).SquaredEuclideanNorm();
@@ -327,18 +359,7 @@ bool SHAPE_ARC::Collide( const SEG& aSeg, int aClearance, int* aActual, VECTOR2I
     candidatePts.push_back( aSeg.A );
     candidatePts.push_back( aSeg.B );
 
-    bool any_collides = false;
-
-    for( const VECTOR2I& candidate : candidatePts )
-    {
-        bool collides = Collide( candidate, aClearance, aActual, aLocation );
-        any_collides |= collides;
-
-        if( collides && ( !aActual || *aActual == 0 ) )
-            return true;
-    }
-
-    return any_collides;
+    return collideClosestCandidate( *this, candidatePts, aClearance, aActual, aLocation );
 }
 
 
@@ -560,6 +581,7 @@ bool SHAPE_ARC::NearestPoints( const SHAPE_CIRCLE& aCircle, VECTOR2I& aPtA, VECT
 bool SHAPE_ARC::NearestPoints( const SEG& aSeg, VECTOR2I& aPtA, VECTOR2I& aPtB,
                                int64_t& aDistSq ) const
 {
+    // Point A belongs to this arc and point B to the segment, in every case below
     aDistSq = std::numeric_limits<int64_t>::max();
     CIRCLE circle( GetCenter(), GetRadius() );
 
@@ -581,13 +603,13 @@ bool SHAPE_ARC::NearestPoints( const SEG& aSeg, VECTOR2I& aPtA, VECTOR2I& aPtB,
     {
         if( sliceContainsPoint( pt ) )
         {
-            VECTOR2I nearestPt = circle.NearestPoint( pt );
-            int64_t distSq = pt.SquaredDistance( nearestPt );
+            VECTOR2I ptOnArc = circle.NearestPoint( pt );
+            int64_t  distSq = pt.SquaredDistance( ptOnArc );
 
             if( distSq < aDistSq )
             {
                 aDistSq = distSq;
-                aPtA = nearestPt;
+                aPtA = ptOnArc;
                 aPtB = pt;
             }
         }
@@ -596,41 +618,45 @@ bool SHAPE_ARC::NearestPoints( const SEG& aSeg, VECTOR2I& aPtA, VECTOR2I& aPtB,
     // Check the endpoints of the arc against the nearest point on the segment
     for( const VECTOR2I& pt : { m_start, m_end } )
     {
-        VECTOR2I nearestPt = aSeg.NearestPoint( pt );
-        int64_t distSq = pt.SquaredDistance( nearestPt );
+        VECTOR2I ptOnSeg = aSeg.NearestPoint( pt );
+        int64_t  distSq = pt.SquaredDistance( ptOnSeg );
 
         if( distSq < aDistSq )
         {
             aDistSq = distSq;
             aPtA = pt;
-            aPtB = nearestPt;
+            aPtB = ptOnSeg;
         }
     }
 
     // Check the closest points on the segment to the circle (for segments outside the arc)
-    VECTOR2I segNearestPt = aSeg.NearestPoint( GetCenter() );
+    VECTOR2I ptOnSeg = aSeg.NearestPoint( GetCenter() );
 
-    if( sliceContainsPoint( segNearestPt ) )
+    if( sliceContainsPoint( ptOnSeg ) )
     {
-        VECTOR2I circleNearestPt = circle.NearestPoint( segNearestPt );
-        int64_t distSq = segNearestPt.SquaredDistance( circleNearestPt );
+        VECTOR2I ptOnArc = circle.NearestPoint( ptOnSeg );
+        int64_t  distSq = ptOnSeg.SquaredDistance( ptOnArc );
 
         if( distSq < aDistSq )
         {
             aDistSq = distSq;
-            aPtA = segNearestPt;
-            aPtB = circleNearestPt;
+            aPtA = ptOnArc;
+            aPtB = ptOnSeg;
         }
     }
 
-    // Adjust point A by half the arc width towards point B
-    VECTOR2I dir = ( aPtB - aPtA ).Resize( GetWidth() / 2 );
-    aPtA += dir;
-
+    // A point inside the stroke touches the arc, so do not push point A past it
     if( aDistSq < SEG::Square( GetWidth() / 2 ) )
+    {
+        aPtA = aPtB;
         aDistSq = 0;
+    }
     else
+    {
+        // Adjust point A by half the arc width towards point B
+        aPtA += ( aPtB - aPtA ).Resize( GetWidth() / 2 );
         aDistSq = aPtA.SquaredDistance( aPtB );
+    }
 
     return true;
 }
@@ -639,8 +665,6 @@ bool SHAPE_ARC::NearestPoints( const SEG& aSeg, VECTOR2I& aPtA, VECTOR2I& aPtB,
 bool SHAPE_ARC::NearestPoints( const SHAPE_RECT& aRect, VECTOR2I& aPtA, VECTOR2I& aPtB,
                                int64_t& aDistSq ) const
 {
-    aDistSq = std::numeric_limits<int64_t>::max();
-
     SHAPE_LINE_CHAIN lineChain( aRect.Outline() );
 
     // Reverse the output points to match the rect_outline/arc order
@@ -761,11 +785,37 @@ bool SHAPE_ARC::NearestPoints( const SHAPE_ARC& aArc, VECTOR2I& aPtA, VECTOR2I& 
         }
     }
 
-    // Check for the closest points on the circles
-    VECTOR2I pt1 = circle1.NearestPoint( center2 );
-    VECTOR2I pt2 = circle2.NearestPoint( center1 );
-    bool     pt1InSlice = sliceContainsPoint( pt1 );
-    bool     pt2InSlice = aArc.sliceContainsPoint( pt2 );
+    // Closest pair of points on the two full circles. For external the pair
+    // faces each other between the centers, so each is the nearest point on
+    // its circle to the other center. For one circle strictly inside the
+    // other the pair lies on the same side, so the outer circle's pt is
+    // nearest to the inner center and the inner circle's pt is furthest
+    // from the outer center. Intersecting is handled by Intersect() above.
+    double r1 = GetRadius();
+    double r2 = aArc.GetRadius();
+    bool   contained = double( center_dist_sq ) < ( r1 - r2 ) * ( r1 - r2 );
+
+    VECTOR2I pt1;
+    VECTOR2I pt2;
+
+    if( contained && r1 > r2 )
+    {
+        pt1 = circle1.NearestPoint( center2 );
+        pt2 = circle2.FurthestPoint( center1 );
+    }
+    else if( contained )
+    {
+        pt1 = circle1.FurthestPoint( center2 );
+        pt2 = circle2.NearestPoint( center1 );
+    }
+    else
+    {
+        pt1 = circle1.NearestPoint( center2 );
+        pt2 = circle2.NearestPoint( center1 );
+    }
+
+    bool pt1InSlice = sliceContainsPoint( pt1 );
+    bool pt2InSlice = aArc.sliceContainsPoint( pt2 );
 
     if( pt1InSlice && pt2InSlice )
     {
@@ -935,10 +985,14 @@ const VECTOR2I& SHAPE_ARC::GetCenter() const
 
 double SHAPE_ARC::GetLength() const
 {
-    double radius = GetRadius();
     EDA_ANGLE includedAngle = GetCentralAngle();
 
-    return std::abs( radius * includedAngle.AsRadians() );
+    // A straight arc sweeps nothing, so radius times angle would report zero for a run of
+    // real length.  The chord is all the length it has
+    if( includedAngle == ANGLE_0 )
+        return GetChord().Length();
+
+    return std::abs( GetRadius() * includedAngle.AsRadians() );
 }
 
 
@@ -949,6 +1003,12 @@ EDA_ANGLE SHAPE_ARC::GetCentralAngle() const
     // So return 360 degrees as central arc:
     if( m_start == m_end )
         return ANGLE_360;
+
+    // A straight arc has no circumcircle, so CalcArcCenter() hands back a bounded stand-in and
+    // any angle measured about it is fabricated.  The chord midpoint stand-in in particular
+    // puts start and end antipodal, which reads as a clean half turn
+    if( IsEffectiveLine() )
+        return ANGLE_0;
 
     VECTOR2L  center = GetCenter();
     EDA_ANGLE angle = EDA_ANGLE( m_end - center ) - EDA_ANGLE( m_start - center );
@@ -996,7 +1056,8 @@ const SHAPE_LINE_CHAIN SHAPE_ARC::ConvertToPolyline( int aMaxError, int* aActual
     double external_radius = r + ( m_width / 2.0 );
     double effectiveError;
 
-    if( external_radius < halfMaxError
+    // A zero sweep would divide by zero below, and there is no curve left to approximate anyway
+    if( external_radius < halfMaxError || ca == ANGLE_0
         || startToEnd.Distance( GetArcMid() ) < halfMaxError ) // Should be a very rare case
     {
         // In this case, the arc is approximated by one segment, with a effective error

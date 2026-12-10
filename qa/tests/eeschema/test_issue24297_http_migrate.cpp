@@ -14,8 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * https://www.gnu.org/licenses/gpl-3.0.en.html
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -35,6 +34,18 @@
 #include <wx/wfstream.h>
 
 #include <sch_io/sch_io_mgr.h>
+
+
+namespace
+{
+
+void removeIfPresent( const wxFileName& aFile )
+{
+    if( aFile.FileExists() )
+        wxRemoveFile( aFile.GetFullPath() );
+}
+
+} // namespace
 
 
 BOOST_AUTO_TEST_SUITE( Issue24297HttpMigrate )
@@ -74,7 +85,7 @@ BOOST_AUTO_TEST_CASE( HttpLibraryRejectedByConvertLibrary )
 
     wxFileName outLib( settings );
     outLib.SetExt( "kicad_sym" );
-    wxRemoveFile( outLib.GetFullPath() );
+    removeIfPresent( outLib );
 
     // Previously this returned true and wrote an empty .kicad_sym, clobbering the table entry.
     BOOST_CHECK( !SCH_IO_MGR::ConvertLibrary( nullptr, settings.GetFullPath(),
@@ -84,7 +95,7 @@ BOOST_AUTO_TEST_CASE( HttpLibraryRejectedByConvertLibrary )
     BOOST_CHECK( !outLib.Exists() );
 
     wxRemoveFile( settings.GetFullPath() );
-    wxRemoveFile( outLib.GetFullPath() );
+    removeIfPresent( outLib );
 }
 
 
@@ -114,14 +125,47 @@ BOOST_AUTO_TEST_CASE( DatabaseLibraryRejectedByConvertLibrary )
 
     wxFileName outLib( settings );
     outLib.SetExt( "kicad_sym" );
-    wxRemoveFile( outLib.GetFullPath() );
+    removeIfPresent( outLib );
 
     BOOST_CHECK( !SCH_IO_MGR::ConvertLibrary( nullptr, settings.GetFullPath(),
                                               outLib.GetFullPath() ) );
     BOOST_CHECK( !outLib.Exists() );
 
     wxRemoveFile( settings.GetFullPath() );
-    wxRemoveFile( outLib.GetFullPath() );
+    removeIfPresent( outLib );
+}
+
+
+/// Issue #23291: a sym-lib-table file is a nested table, not a symbol library, and must be
+/// rejected by ConvertLibrary rather than written out as an empty .kicad_sym.
+BOOST_AUTO_TEST_CASE( NestedTableRejectedByConvertLibrary )
+{
+    wxFileName table( wxFileName::CreateTempFileName( "kicad_qa_issue23291_sym_" ) );
+
+    {
+        wxFFileOutputStream out( table.GetFullPath() );
+        BOOST_REQUIRE( out.IsOk() );
+        const char* contents =
+                "(sym_lib_table\n"
+                "  (version 7)\n"
+                "  (lib (name \"Device\") (type \"KiCad\")"
+                " (uri \"${KICAD9_SYMBOL_DIR}/Device.kicad_sym\") (options \"\") (descr \"\"))\n"
+                ")\n";
+        out.WriteAll( contents, std::strlen( contents ) );
+    }
+
+    BOOST_REQUIRE_EQUAL( SCH_IO_MGR::GuessPluginTypeFromLibPath( table.GetFullPath() ),
+                         SCH_IO_MGR::SCH_NESTED_TABLE );
+
+    wxFileName outLib( table );
+    outLib.SetExt( "kicad_sym" );
+    removeIfPresent( outLib );
+
+    BOOST_CHECK( !SCH_IO_MGR::ConvertLibrary( nullptr, table.GetFullPath(), outLib.GetFullPath() ) );
+    BOOST_CHECK( !outLib.Exists() );
+
+    wxRemoveFile( table.GetFullPath() );
+    removeIfPresent( outLib );
 }
 
 

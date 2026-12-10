@@ -16,9 +16,7 @@
 #  GNU General Public License for more details.
 #
 #  You should have received a copy of the GNU General Public License
-#  along with this program; if not, write to the Free Software
-#  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
-#  MA 02110-1301, USA.
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
 import utils
@@ -28,6 +26,41 @@ import re
 from typing import List, Tuple
 from conftest import KiTestFixture
 import sys
+
+
+@pytest.mark.parametrize("rule", [
+    '(rule test (condition "A.intersectsFrontCourtyard(B.Parent)") '
+    '(constraint assertion "A.Type == \'Graphic\'"))',
+    '(rule test (constraint assertion "A.intersectsFrontCourtyard(B.Parent)"))',
+])
+def test_pcb_drc_rejects_unavailable_second_item(kitest: KiTestFixture, tmp_path: Path, rule: str):
+    source = kitest.get_data_file_path("cli/basic_test/basic_test.kicad_pcb")
+    board = tmp_path / source.name
+    board.write_bytes(source.read_bytes())
+    board.with_suffix(".kicad_dru").write_text("(version 1)\n" + rule, encoding="utf-8")
+    report = tmp_path / "drc.json"
+
+    stdout, stderr, exitcode = utils.run_and_capture([
+        utils.kicad_cli(), "pcb", "drc", "--format", "json", "-o", str(report), str(board)
+    ])
+
+    assert exitcode == 3
+    assert "Item 'B' is not available" in stdout + stderr
+    assert not report.exists()
+
+
+def test_pcb_drc_refills_tied_legacy_zones(kitest: KiTestFixture, tmp_path: Path):
+    # Legacy (tstamp 0) zones share a UUID, so equal-priority zones tie both ways
+    source = kitest.get_data_file_path("cli/tied_legacy_zones/bb-tb6612fng.kicad_pcb")
+    board = tmp_path / source.name
+    board.write_bytes(source.read_bytes())
+    report = tmp_path / "drc.json"
+
+    _, _, exitcode = utils.run_and_capture([
+        utils.kicad_cli(), "pcb", "drc", "--refill-zones", "--format", "json", "-o", str(report), str(board)
+    ], timeout=60)
+
+    assert exitcode == 0
 
 
 def get_generated_path(kitest: KiTestFixture,
@@ -281,3 +314,48 @@ def test_pcb_export_drill( kitest: KiTestFixture,
 
     compare_filepath = kitest.get_data_file_path( "cli/basic_test/{}".format( golden_name ) )
     assert utils.textdiff_files( compare_filepath, output_drill_path, skip_line_count )
+
+
+def test_pcb_export_pos_exclude_bom(kitest: KiTestFixture, tmp_path: Path):
+    source = kitest.get_data_file_path("pcbnew/issue5830.kicad_pcb")
+    board = tmp_path / source.name
+
+    # Flag D2 as excluded from BOM, the stock board has no such footprint
+    text = source.read_text(encoding="utf-8")
+    d2 = text.index('(property "Reference" "D2"')
+    attr = text.index("(attr smd)", d2)
+    board.write_text(text[:attr] + "(attr smd exclude_from_bom)" + text[attr + len("(attr smd)"):], encoding="utf-8")
+
+    def export(*options: str) -> str:
+        out = tmp_path / "pos.pos"
+        out.unlink(missing_ok=True)
+        stdout, stderr, exitcode = utils.run_and_capture(
+            [utils.kicad_cli(), "pcb", "export", "pos", *options, "-o", str(out), str(board)])
+        assert exitcode == 0, stdout + stderr
+        return out.read_text(encoding="utf-8")
+
+    plain = export()
+    assert re.search(r"^D1 ", plain, re.M) and re.search(r"^D2 ", plain, re.M)
+
+    excluded = export("--exclude-bom")
+    assert re.search(r"^D1 ", excluded, re.M) and not re.search(r"^D2 ", excluded, re.M)
+
+
+@pytest.mark.parametrize("mode", [[], ["--use-contours"]])
+def test_pcb_export_dxf_exclude_value(kitest: KiTestFixture, tmp_path: Path, mode: List[str]):
+    board = kitest.get_data_file_path("pcbnew/issue5830.kicad_pcb")
+
+    def export(name: str, *options: str) -> int:
+        out = tmp_path / name
+        stdout, stderr, exitcode = utils.run_and_capture(
+            [utils.kicad_cli(), "pcb", "export", "dxf", "--layers", "F.Fab", *mode, *options, "-o", str(out),
+             str(board)])
+        assert exitcode == 0, stdout + stderr
+        return (out / "issue5830-F_Fab.dxf").stat().st_size
+
+    # Value and reference text are plotted on F.Fab, so each exclusion shrinks the file
+    both = export("both")
+    no_value = export("no_value", "--exclude-value")
+    neither = export("neither", "--exclude-value", "--exclude-refdes")
+
+    assert both > no_value > neither

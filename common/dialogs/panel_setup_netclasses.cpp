@@ -16,26 +16,25 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+
+#include "dialogs/panel_setup_netclasses.h"
 
 #include <algorithm>
 #include <limits>
+
 #include <wx/wupdlock.h>
+
 #include <pgm_base.h>
 #include <eda_draw_frame.h>
 #include <bitmaps.h>
 #include <netclass.h>
 #include <gal/painter.h>
 #include <grid_tricks.h>
-#include <dialogs/panel_setup_netclasses.h>
 #include <tool/tool_manager.h>
 #include <pcb_painter.h>
-#include <board_design_settings.h>
+#include <board_design_settings_defaults.h>
 #include <string_utils.h>
 #include <view/view.h>
 #include <widgets/grid_color_swatch_helpers.h>
@@ -554,17 +553,46 @@ bool PANEL_SETUP_NETCLASSES::TransferDataFromWindow()
 }
 
 
-bool PANEL_SETUP_NETCLASSES::validateNetclassName( int aRow, const wxString& aName, bool focusFirst )
+bool PANEL_SETUP_NETCLASSES::validateNetclassName( int aRow, const wxString& aName, bool focusFirst,
+                                                   bool aDeferError )
 {
     wxString tmp = aName;
 
     tmp.Trim( true );
     tmp.Trim( false );
 
+    // Re-opening the cell editor inside a CELL_CHANGING handler leaves wx 3.3 with a freed active editor
+    auto report =
+            [&]( const wxString& aMsg, int aErrorRow )
+            {
+                if( aDeferError )
+                {
+                    // The row may be deleted or moved before this runs, so only report on the same netclass
+                    wxString rowName = m_netclassGrid->GetCellValue( aErrorRow, GRID_NAME );
+
+                    CallAfter(
+                            [this, aMsg, aErrorRow, rowName]()
+                            {
+                                PAGED_DIALOG* dialog = PAGED_DIALOG::GetDialog( this );
+
+                                if( !dialog || !dialog->IsShown() || aErrorRow >= m_netclassGrid->GetNumberRows()
+                                    || m_netclassGrid->GetCellValue( aErrorRow, GRID_NAME ) != rowName )
+                                {
+                                    return;
+                                }
+
+                                dialog->SetError( aMsg, this, m_netclassGrid, aErrorRow, GRID_NAME );
+                            } );
+                }
+                else
+                {
+                    PAGED_DIALOG::GetDialog( this )->SetError( aMsg, this, m_netclassGrid, aErrorRow, GRID_NAME );
+                }
+            };
+
     if( tmp.IsEmpty() )
     {
-        wxString msg =  _( "Netclass must have a name." );
-        PAGED_DIALOG::GetDialog( this )->SetError( msg, this, m_netclassGrid, aRow, GRID_NAME );
+        report( _( "Netclass must have a name." ), aRow );
         return false;
     }
 
@@ -572,9 +600,7 @@ bool PANEL_SETUP_NETCLASSES::validateNetclassName( int aRow, const wxString& aNa
     {
         if( ii != aRow && m_netclassGrid->GetCellValue( ii, GRID_NAME ).CmpNoCase( tmp ) == 0 )
         {
-            wxString msg = _( "Netclass name already in use." );
-            PAGED_DIALOG::GetDialog( this )->SetError( msg, this, m_netclassGrid, focusFirst ? aRow : ii,
-                                                       GRID_NAME );
+            report( _( "Netclass name already in use." ), focusFirst ? aRow : ii );
             return false;
         }
     }
@@ -607,7 +633,7 @@ void PANEL_SETUP_NETCLASSES::OnNetclassGridCellChanging( wxGridEvent& event )
 {
     if( event.GetCol() == GRID_NAME )
     {
-        if( validateNetclassName( event.GetRow(), event.GetString() ) )
+        if( validateNetclassName( event.GetRow(), event.GetString(), true, true ) )
         {
             wxString oldName = m_netclassGrid->GetCellValue( event.GetRow(), GRID_NAME );
             wxString newName = event.GetString();
@@ -1028,4 +1054,18 @@ void PANEL_SETUP_NETCLASSES::UpdateDelayProfileNames( const std::vector<wxString
     wxGridCellAttr* attr = new wxGridCellAttr;
     attr->SetEditor( new wxGridCellChoiceEditor( profileNames, false ) );
     m_netclassGrid->SetColAttr( GRID_DELAY_PROFILE, attr );
+}
+
+
+void PANEL_SETUP_NETCLASSES::RemapDelayProfileNames( const std::map<wxString, wxString>& aRenames ) const
+{
+    for( int row = 0; row < m_netclassGrid->GetNumberRows(); ++row )
+    {
+        const wxString profileName = m_netclassGrid->GetCellValue( row, GRID_DELAY_PROFILE );
+
+        auto it = aRenames.find( profileName );
+
+        if( it != aRenames.end() )
+            m_netclassGrid->SetCellValue( row, GRID_DELAY_PROFILE, it->second );
+    }
 }

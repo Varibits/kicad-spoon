@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef BACKGROUND_JOBS_MONITOR_H
@@ -27,9 +23,12 @@
 
 #include <kicommon.h>
 #include <widgets/progress_reporter_base.h>
+#include <wx/gdicmn.h>
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <vector>
 
@@ -41,7 +40,7 @@ class BACKGROUND_JOB_REPORTER;
 class BACKGROUND_JOB_LIST;
 class BACKGROUND_JOBS_MONITOR;
 class wxWindow;
-class wxCloseEvent;
+class wxWindowDestroyEvent;
 
 class KICOMMON_API BACKGROUND_JOB_REPORTER : public PROGRESS_REPORTER_BASE
 {
@@ -67,7 +66,9 @@ private:
     bool updateUI() override;
 
     BACKGROUND_JOBS_MONITOR* m_monitor;
-    std::shared_ptr<BACKGROUND_JOB> m_job;
+
+    // The job owns its reporter so a strong reference here would leak both
+    std::weak_ptr<BACKGROUND_JOB> m_job;
     wxString m_title;
     wxString m_report;
 };
@@ -76,12 +77,30 @@ private:
 struct KICOMMON_API BACKGROUND_JOB
 {
 public:
+    /**
+     * Worker threads write the status and the UI reads it so it needs a lock
+     */
+    wxString GetStatus() const
+    {
+        std::lock_guard<std::mutex> lock( m_statusMutex );
+        return m_status;
+    }
+
+    void SetStatus( const wxString& aStatus )
+    {
+        std::lock_guard<std::mutex> lock( m_statusMutex );
+        m_status = aStatus;
+    }
+
     wxString m_name;
-    wxString m_status;
     std::shared_ptr<BACKGROUND_JOB_REPORTER> m_reporter;
 
     std::atomic<int> m_maxProgress;
     std::atomic<int> m_currentProgress;
+
+private:
+    mutable std::mutex m_statusMutex;
+    wxString           m_status;
 };
 
 
@@ -122,14 +141,27 @@ public:
 
 private:
     /**
-     * Handles removing the shown list window from our list of shown windows
+     * Handles removing a destroyed list window from our list of shown windows
      */
-    void onListWindowClosed( wxCloseEvent& aEvent );
+    void onListWindowDestroyed( wxWindowDestroyEvent& aEvent );
+
+    /**
+     * Removes a list window from m_shownDialogs
+     *
+     * @param aWindow can be partly destroyed so only its address is used
+     */
+    void removeShownDialog( wxObject* aWindow );
 
     /**
      * Handles job status updates, intended to be called by BACKGROUND_JOB_REPORTER only
      */
     void jobUpdated( std::shared_ptr<BACKGROUND_JOB> aJob );
+
+    /**
+     * Post a refresh of aStatusBar from the front job unless one is already queued.
+     * Call with m_mutex held so the status bar cannot be unregistered and freed meanwhile.
+     */
+    void queueStatusBarUpdate( KISTATUSBAR* aStatusBar );
 
     /**
      * Holds a reference to all active background jobs
@@ -141,8 +173,12 @@ private:
 
     std::vector<KISTATUSBAR*> m_statusBars;
 
-    /// Mutex to protect access to the m_jobs vector
+    /// Mutex to protect access to m_jobs, m_shownDialogs and m_statusBars
     mutable std::shared_mutex m_mutex;
+
+    /// Status bars with a refresh queued, so a burst of job updates costs each one a single refresh
+    std::set<KISTATUSBAR*> m_pendingStatusBars;
+    std::mutex             m_pendingMutex;
 };
 
 #endif

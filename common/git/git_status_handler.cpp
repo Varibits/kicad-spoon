@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "git_status_handler.h"
@@ -33,15 +29,10 @@ GIT_STATUS_HANDLER::~GIT_STATUS_HANDLER()
 {}
 
 
-bool GIT_STATUS_HANDLER::HasChangedFiles()
+std::map<wxString, FileStatus> GIT_STATUS_HANDLER::GetFileStatus( const wxString& aPathspec, bool aChangedOnly,
+                                                                  bool* aReadOk )
 {
-    return GetGitBackend()->HasChangedFiles( this );
-}
-
-
-std::map<wxString, FileStatus> GIT_STATUS_HANDLER::GetFileStatus( const wxString& aPathspec )
-{
-    return GetGitBackend()->GetFileStatus( this, aPathspec );
+    return GetGitBackend()->GetFileStatus( this, aPathspec, aChangedOnly, aReadOk );
 }
 
 
@@ -86,6 +77,10 @@ KIGIT_COMMON::GIT_STATUS GIT_STATUS_HANDLER::ConvertStatus( unsigned int aGitSta
     else if( aGitStatus & ( GIT_STATUS_CONFLICTED ) )
     {
         return KIGIT_COMMON::GIT_STATUS::GIT_STATUS_CONFLICTED;
+    }
+    else if( aGitStatus & ( GIT_STATUS_INDEX_TYPECHANGE | GIT_STATUS_WT_TYPECHANGE ) )
+    {
+        return KIGIT_COMMON::GIT_STATUS::GIT_STATUS_MODIFIED;
     }
     else
     {

@@ -17,30 +17,29 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "dialogs/panel_maintenance.h"
 #include "kicad_manager_frame.h"
 #include <eda_base_frame.h>
+#include <kiway_player.h>
 #include <nlohmann/json.hpp>
 
 #include <advanced_config.h>
+#include <api/api_plugin_manager.h>
+#include <api/api_server.h>
 #include <bitmaps.h>
 #include <bitmap_store.h>
 #include <dialog_shim.h>
 #include <dialogs/dialog_autosave_recovery.h>
 #include <dialogs/git/panel_git_repos.h>
 #include <dialogs/panel_common_settings.h>
+#include <dialogs/panel_workspace_settings.h>
 #include <dialogs/panel_mouse_settings.h>
 #include <dialogs/panel_spacemouse.h>
 #include <dialogs/panel_data_collection.h>
 #include <dialogs/panel_plugin_settings.h>
-#include <eda_dde.h>
 #include <file_history.h>
 #include <id.h>
 #include <kiface_base.h>
@@ -51,6 +50,7 @@
 #include <confirm.h>
 #include <panel_packages_and_updates.h>
 #include <pgm_base.h>
+#include <scoped_set_reset.h>
 #include <settings/app_settings.h>
 #include <settings/common_settings.h>
 #include <settings/settings_manager.h>
@@ -71,9 +71,11 @@
 #include <widgets/wx_aui_art_providers.h>
 #include <widgets/wx_grid.h>
 #include <widgets/wx_treebook.h>
+#include <ui_events.h>
 #include <wx/app.h>
 #include <wx/config.h>
 #include <wx/display.h>
+#include <wx/evtloop.h>
 #include <wx/stdpaths.h>
 #include <wx/string.h>
 #include <wx/msgdlg.h>
@@ -87,9 +89,10 @@
 #include <functional>
 #include <kiface_ids.h>
 
-#ifdef KICAD_IPC_API
-#include <api/api_server.h>
-#endif
+
+
+// How long input must pause before an autosave may freeze the frame
+static constexpr long AUTOSAVE_INPUT_IDLE_MS = 2000;
 
 
 // Minimum window size
@@ -150,6 +153,7 @@ void EDA_BASE_FRAME::commonInit( FRAME_T aFrameType )
     m_autoSavePending   = false;
     m_undoRedoCountMax  = DEFAULT_MAX_UNDO_ITEMS;
     m_isClosing         = false;
+    m_closeInProgress   = false;
     m_isNonUserClose    = false;
     m_autoSaveTimer     = new wxTimer( this, ID_AUTO_SAVE_TIMER );
     m_autoSaveRequired  = false;
@@ -169,12 +173,42 @@ void EDA_BASE_FRAME::commonInit( FRAME_T aFrameType )
     // Store dimensions of the user area of the main window.
     GetClientSize( &m_frameSize.x, &m_frameSize.y );
 
-    Connect( ID_AUTO_SAVE_TIMER, wxEVT_TIMER,
-             wxTimerEventHandler( EDA_BASE_FRAME::onAutoSaveTimer ) );
+    Connect( ID_AUTO_SAVE_TIMER, wxEVT_TIMER, wxTimerEventHandler( EDA_BASE_FRAME::onAutoSaveTimer ) );
 
     // hook wxEVT_CLOSE_WINDOW so we can call SaveSettings().  This function seems
     // to be called before any other hook for wxCloseEvent, which is necessary.
     Connect( wxEVT_CLOSE_WINDOW, wxCloseEventHandler( EDA_BASE_FRAME::windowClosing ) );
+
+    auto showInfoBar = [this]( wxCommandEvent& aEvent, int aIcon )
+    {
+        // A notice already showing is not replaced, so the sender keeps this one
+        if( !m_infoBar || m_infoBar->IsShown() )
+        {
+            // Unhandled must reach the sender, not a parent frame's infobar
+            aEvent.Skip();
+            aEvent.StopPropagation();
+            return;
+        }
+
+        // Stays until closed so it cannot vanish unread
+        m_infoBar->RemoveAllButtons();
+        m_infoBar->AddCloseButton();
+        m_infoBar->ShowMessage( aEvent.GetString(), aIcon );
+    };
+
+    Bind( EDA_EVT_SHOW_ERROR_INFOBAR,
+          [showInfoBar]( wxCommandEvent& aEvent )
+          {
+              showInfoBar( aEvent, wxICON_ERROR );
+          } );
+
+    Bind( EDA_EVT_SHOW_WARNING_INFOBAR,
+          [showInfoBar]( wxCommandEvent& aEvent )
+          {
+              showInfoBar( aEvent, wxICON_WARNING );
+          } );
+
+    KIPLATFORM::UI::SetWMClass( this, Pgm().GetDesktopAppId() );
 
     initExitKey();
 }
@@ -262,6 +296,53 @@ wxWindow* EDA_BASE_FRAME::findQuasiModalDialog()
 }
 
 
+static wxDialog* findBlockingModalDialog( const wxWindow* aFrame, bool aFrameIsModal )
+{
+    const std::vector<void*>& modals = Pgm().m_ModalDialogs;
+
+    for( auto it = modals.rbegin(); it != modals.rend(); ++it )
+    {
+        wxDialog* dlg = static_cast<wxDialog*>( *it );
+
+        // A stale entry must not veto every close with nothing to raise
+        if( !wxTopLevelWindows.Find( dlg ) )
+            continue;
+
+        // A modal frame is not destroyed, but closing it under its own dialog would exit the wrong loop
+        if( !aFrameIsModal )
+            return dlg;
+
+        for( const wxWindow* win = dlg; win; win = win->GetParent() )
+        {
+            if( win == aFrame )
+                return dlg;
+        }
+    }
+
+    return nullptr;
+}
+
+
+FRAME_CLOSE_BLOCK GetFrameCloseBlock( bool aFrameIsModal, bool aCanVeto, bool aNestedLoop, bool aUnderLoopOwner,
+                                      bool aModalDialog, bool aQuasiModal )
+{
+    if( aQuasiModal )
+        return FRAME_CLOSE_BLOCK::QUASI_MODAL;
+
+    // Closing a window inside the loop owner frees nothing the loop runs on, so even a forced close goes through
+    const bool inLoopUi = aNestedLoop && !aFrameIsModal && aUnderLoopOwner;
+
+    if( aModalDialog && !inLoopUi )
+        return FRAME_CLOSE_BLOCK::MODAL_DIALOG;
+
+    // Forced and end-session closes are not held back by the loop alone
+    if( aNestedLoop && !aFrameIsModal && !inLoopUi && aCanVeto )
+        return FRAME_CLOSE_BLOCK::NESTED_LOOP;
+
+    return FRAME_CLOSE_BLOCK::NONE;
+}
+
+
 void EDA_BASE_FRAME::windowClosing( wxCloseEvent& event )
 {
     // Guard against re-entrant close events. GTK can deliver a second wxEVT_CLOSE_WINDOW
@@ -270,14 +351,67 @@ void EDA_BASE_FRAME::windowClosing( wxCloseEvent& event )
     if( m_isClosing )
         return;
 
-    // Don't allow closing when a quasi-modal is open.
-    wxWindow* quasiModal = findQuasiModalDialog();
+    // The unsaved-changes prompt in canCloseWindow() pumps messages, so a second close event
+    // (queued title-bar click, Alt+F4 repeat, session end) can arrive while the first close is
+    // still deciding.  m_isClosing is not set until canCloseWindow() succeeds, so without this
+    // guard the second event would run the entire prompt and teardown re-entrantly and the
+    // first close would then resume against a demolished frame.
+    //
+    // A non-vetoable session end that lands during the prompt is dropped here rather than run
+    // re-entrantly. That trades a rare failure to persist settings on forced logoff for not
+    // crashing; the durable fix keeps the close off the OS default-window-proc stack entirely and
+    // needs Windows verification.
+    if( m_closeInProgress )
+    {
+        if( event.CanVeto() )
+            event.Veto();
 
-    if( quasiModal )
+        return;
+    }
+
+    // Refuse while a quasi-modal or modal dialog is open, since destroying the frame would free the tool
+    // coroutine stack a modal loop may be running on
+    wxWindow*  quasiModal = findQuasiModalDialog();
+    wxDialog*  modalDlg = findBlockingModalDialog( this, IsModal() );
+    const bool nestedLoop = wxTheApp && wxEventLoopBase::GetActive() != wxTheApp->GetMainLoop();
+
+    // Quasi-modals, modal frames and a loop whose dialog hid without exiting are not in the registry
+    wxWindow* loopOwner = nullptr;
+    bool      underLoopOwner = false;
+
+    if( nestedLoop && !IsModal() )
+    {
+        for( wxWindow* win : wxTopLevelWindows )
+        {
+            const EDA_BASE_FRAME* frame = dynamic_cast<const EDA_BASE_FRAME*>( win );
+            const DIALOG_SHIM*    shim = dynamic_cast<const DIALOG_SHIM*>( win );
+            const wxDialog*       dlg = dynamic_cast<const wxDialog*>( win );
+
+            if( win != this && win->IsShown()
+                && ( ( shim && shim->IsQuasiModal() ) || ( dlg && dlg->IsModal() ) || ( frame && frame->IsModal() ) ) )
+            {
+                loopOwner = win;
+            }
+        }
+
+        for( const wxWindow* win = GetParent(); win && loopOwner; win = win->GetParent() )
+            underLoopOwner |= win == loopOwner;
+    }
+
+    const FRAME_CLOSE_BLOCK block = GetFrameCloseBlock( IsModal(), event.CanVeto(), nestedLoop, underLoopOwner,
+                                                        modalDlg != nullptr, quasiModal != nullptr );
+
+    if( block != FRAME_CLOSE_BLOCK::NONE )
     {
         // Raise and notify; don't give the user a warning regarding "quasi-modal dialogs"
         // when they have no idea what those are.
-        quasiModal->Raise();
+        wxWindow* blockingDlg = block == FRAME_CLOSE_BLOCK::QUASI_MODAL    ? quasiModal
+                                : block == FRAME_CLOSE_BLOCK::MODAL_DIALOG ? static_cast<wxWindow*>( modalDlg )
+                                                                           : loopOwner;
+
+        if( blockingDlg )
+            blockingDlg->Raise();
+
         wxBell();
 
         if( event.CanVeto() )
@@ -287,12 +421,10 @@ void EDA_BASE_FRAME::windowClosing( wxCloseEvent& event )
     }
 
 
-    if( event.GetId() == wxEVT_QUERY_END_SESSION
-        || event.GetId() == wxEVT_END_SESSION )
-    {
-        // End session means the OS is going to terminate us
-        m_isNonUserClose = true;
-    }
+    // End session means the OS is going to terminate us
+    SCOPED_SET_RESET<bool> nonUserClose( m_isNonUserClose, m_isNonUserClose || Pgm().IsSessionEnding() );
+
+    SCOPED_SET_RESET<bool> closeGuard( m_closeInProgress, true );
 
     if( canCloseWindow( event ) )
     {
@@ -321,18 +453,21 @@ void EDA_BASE_FRAME::windowClosing( wxCloseEvent& event )
 }
 
 
+bool EDA_BASE_FRAME::isBlockableSessionEnd() const
+{
+    return KIPLATFORM::APP::SupportsShutdownBlockReason() && Pgm().IsSessionEnding();
+}
+
+
 EDA_BASE_FRAME::~EDA_BASE_FRAME()
 {
-    Disconnect( ID_AUTO_SAVE_TIMER, wxEVT_TIMER,
-                wxTimerEventHandler( EDA_BASE_FRAME::onAutoSaveTimer ) );
+    Disconnect( ID_AUTO_SAVE_TIMER, wxEVT_TIMER, wxTimerEventHandler( EDA_BASE_FRAME::onAutoSaveTimer ) );
     Disconnect( wxEVT_CLOSE_WINDOW, wxCloseEventHandler( EDA_BASE_FRAME::windowClosing ) );
 
     delete m_autoSaveTimer;
     delete m_fileHistory;
 
     ClearUndoRedoList();
-
-    SocketCleanup();
 
     KIPLATFORM::APP::RemoveShutdownBlockReason( this );
 }
@@ -381,6 +516,11 @@ bool EDA_BASE_FRAME::ProcessEvent( wxEvent& aEvent )
             wxLogTrace( traceAutoSave, wxT( "Starting auto save timer." ) );
             m_autoSaveTimer->Start( GetAutoSaveInterval() * 1000, wxTIMER_ONE_SHOT );
             m_autoSavePending = true;
+
+            // A fresh cycle starts here (a prior snapshot completed or an explicit save cleared
+            // the pending state), so drop any deferral streak left over from that cycle; otherwise
+            // its stale start time could force the next snapshot to run mid-interaction.
+            m_autoSaveDeferredSince = wxInvalidDateTime;
         }
         else if( m_autoSaveTimer->IsRunning() )
         {
@@ -409,8 +549,23 @@ void EDA_BASE_FRAME::onAutoSaveTimer( wxTimerEvent& aEvent )
         return;
     }
 
-    if( !doAutoSave() )
+    // A one-shot tick can already be queued when the frame starts closing; running the saver batch
+    // then would serialize documents whose editors are mid-teardown, so bail once closing begins.
+    if( m_isClosing )
+        return;
+
+    // When the save is deferred (an interactive operation is in progress) keep the timer armed so
+    // a later tick retries.  Maintaining m_autoSavePending here preserves the "pending == timer
+    // running" invariant that ProcessEvent() relies on to avoid re-arming the timer on every event.
+    if( !doAutoSave() && isAutoSaveRequired() && GetAutoSaveInterval() > 0 )
+    {
         m_autoSaveTimer->Start( GetAutoSaveInterval() * 1000, wxTIMER_ONE_SHOT );
+        m_autoSavePending = true;
+    }
+    else
+    {
+        m_autoSavePending = false;
+    }
 }
 
 
@@ -424,22 +579,16 @@ static wxString buildRecoveredFileName( const wxFileName& aSrcFn, const wxDateTi
     int seq = 1;
 
     while( recovered.FileExists() )
-    {
         recovered.SetName( aSrcFn.GetName() + wxS( ".recovered." ) + stamp + wxString::Format( wxS( ".%d" ), seq++ ) );
-    }
 
     return recovered.GetFullPath();
 }
 
 
-void EDA_BASE_FRAME::CheckForAutosaveFiles( const wxString& aProjectPath, const std::vector<wxString>& aExtensions )
+void EDA_BASE_FRAME::CheckForAutosaveFiles( const wxString& aProjectPath, const std::vector<wxString>& aExtensions,
+                                            int aCtl )
 {
-    COMMON_SETTINGS* cs = Pgm().GetCommonSettings();
-
-    if( cs->m_Backup.format != BACKUP_FORMAT::ZIP )
-        return;
-
-    auto stale = Kiway().LocalHistory().FindStaleAutosaveFiles( aProjectPath, aExtensions );
+    auto stale = Kiway().LocalHistory().ResolveAutosavesForLoad( aProjectPath, aExtensions, aCtl & KICTL_REVERT );
 
     if( stale.empty() )
         return;
@@ -500,8 +649,40 @@ void EDA_BASE_FRAME::CheckForAutosaveFiles( const wxString& aProjectPath, const 
 
 bool EDA_BASE_FRAME::doAutoSave()
 {
+    // Defer the snapshot if the user is mid-interaction.  Serializing a large document on the
+    // UI thread freezes the editor for seconds; deferring keeps the dirty flags set so the
+    // rescheduled timer tick will pick the work up once the operation completes.  To avoid
+    // starving the snapshot when the user parks in an interactive tool, the deferral is bounded
+    // and the save is forced once it has been outstanding for longer than the cap.
+    // Saving a large document takes a second or more, so wait for a pause in the user's input
+    bool inputActive = m_toolDispatcher
+                       && wxGetLocalTimeMillis() - m_toolDispatcher->GetLastInputTime() < AUTOSAVE_INPUT_IDLE_MS;
+
+    if( !canRunAutoSave() || inputActive )
+    {
+        wxDateTime now = wxDateTime::Now();
+
+        if( !m_autoSaveDeferredSince.IsValid() )
+            m_autoSaveDeferredSince = now;
+
+        wxTimeSpan maxDeferral = wxTimeSpan::Seconds( std::max( 60, GetAutoSaveInterval() * 12 ) );
+
+        if( now - m_autoSaveDeferredSince < maxDeferral )
+        {
+            wxLogTrace( traceAutoSave, wxT( "Deferring auto save; an interactive operation is in progress." ) );
+            return false;
+        }
+
+        wxLogTrace( traceAutoSave, wxT( "Auto save deferral exceeded; saving despite interactive operation." ) );
+    }
+
+    // The deferral is resolved (either the user went idle or the cap forced the snapshot), so the
+    // cycle is now consumed regardless of the saver outcome.  The snapshot is best effort: a
+    // droppable cycle (a prior autosave still writing) is recaptured by the next edit's OnModify,
+    // so clear the flags here rather than re-arming on the saver result, which would poll forever
+    // in degenerate states such as no registered savers.
+    m_autoSaveDeferredSince = wxInvalidDateTime;
     m_autoSaveRequired = false;
-    m_autoSavePending = false;
 
     COMMON_SETTINGS* cs = Pgm().GetCommonSettings();
 
@@ -511,15 +692,10 @@ bool EDA_BASE_FRAME::doAutoSave()
     if( cs->m_Backup.location == BACKUP_LOCATION::PROJECT_DIR && Prj().IsReadOnly() )
         return true;
 
-    if( cs->m_Backup.format == BACKUP_FORMAT::INCREMENTAL )
-    {
-        Kiway().LocalHistory().RunRegisteredSaversAndCommit( Prj().GetProjectPath(),
-                                                             wxS( "Autosave" ) );
-    }
+    if( cs->AutosaveUsesLocalHistory() )
+        Kiway().LocalHistory().RunRegisteredSaversAndCommit( Prj().GetProjectPath(), wxS( "Autosave" ) );
     else
-    {
         Kiway().LocalHistory().RunRegisteredSaversAsAutosaveFiles( Prj().GetProjectPath() );
-    }
 
     return true;
 }
@@ -581,7 +757,7 @@ void EDA_BASE_FRAME::onUpdateUI( wxUpdateUIEvent& aEvent )
 
 
 void EDA_BASE_FRAME::HandleUpdateUIEvent( wxUpdateUIEvent& aEvent, EDA_BASE_FRAME* aFrame,
-                                          ACTION_CONDITIONS aCond )
+                                          ACTION_CONDITIONS& aCond )
 {
     bool       checkRes  = false;
     bool       enableRes = true;
@@ -709,7 +885,7 @@ void EDA_BASE_FRAME::RecreateToolbars()
 {
     wxWindowUpdateLocker dummy( this );
 
-    wxASSERT( m_toolbarSettings );
+    wxCHECK2( m_toolbarSettings, return );
 
     if( m_tbRight )
         m_tbRight->ClearToolbar();
@@ -732,9 +908,9 @@ void EDA_BASE_FRAME::RecreateToolbars()
     {
         if( !m_tbRight )
         {
-            m_tbRight =
-                    new ACTION_TOOLBAR( this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                                        KICAD_AUI_TB_STYLE | wxAUI_TB_VERTICAL | wxAUI_TB_TEXT | wxAUI_TB_OVERFLOW );
+            m_tbRight = new ACTION_TOOLBAR( this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                            KICAD_AUI_TB_STYLE | wxAUI_TB_VERTICAL | wxAUI_TB_TEXT
+                                                    | wxAUI_TB_OVERFLOW );
             m_tbRight->SetAuiManager( &m_auimgr );
         }
 
@@ -787,6 +963,13 @@ void EDA_BASE_FRAME::RecreateToolbars()
 
         m_tbTopAux->ApplyConfiguration( tbConfig.value() );
     }
+
+    syncToolbarSelections();
+
+    // Realize() grows each toolbar to fit all its tools, so put docked ones back in their panes to overflow
+    // there instead of painting over the status bar
+    if( m_auimgr.GetManagedWindow() )
+        m_auimgr.Update();
 }
 
 
@@ -836,8 +1019,23 @@ void EDA_BASE_FRAME::ReCreateMenuBar()
 
     CallAfter( [this]()
                {
-                   if( !m_isClosing )
-                       doReCreateMenuBar();
+                   if( m_isClosing )
+                       return;
+
+                   doReCreateMenuBar();
+
+                   // A submenu entry gets a new automatic id in each menubar, and its handler
+                   // is registered under that id, so the ones of the old menubar are dead
+                   wxMenuBar* menuBar = GetMenuBar();
+
+                   std::erase_if( m_uiUpdateMap,
+                                  [menuBar]( const auto& aEntry )
+                                  {
+                                      int id = aEntry.first;
+
+                                      return id >= wxID_AUTO_LOWEST && id <= wxID_AUTO_HIGHEST
+                                             && !( menuBar && menuBar->FindItem( id ) );
+                                  } );
                } );
 }
 
@@ -907,14 +1105,17 @@ void EDA_BASE_FRAME::CommonSettingsChanged( int aFlags )
 
     COMMON_SETTINGS* settings = Pgm().GetCommonSettings();
 
-#ifdef KICAD_IPC_API
     bool running = Pgm().GetApiServer().Running();
 
     if( running && !settings->m_Api.enable_server )
+    {
         Pgm().GetApiServer().Stop();
+    }
     else if( !running && settings->m_Api.enable_server )
+    {
         Pgm().GetApiServer().Start();
-#endif
+        Pgm().GetPluginManager().ReloadPlugins();
+    }
 
     if( m_fileHistory )
     {
@@ -922,7 +1123,7 @@ void EDA_BASE_FRAME::CommonSettingsChanged( int aFlags )
         m_fileHistory->SetMaxFiles( (unsigned) std::max( 0, historySize ) );
     }
 
-    if( Pgm().GetCommonSettings()->m_Backup.enabled )
+    if( Pgm().GetCommonSettings()->AutosaveUsesLocalHistory() )
         Kiway().LocalHistory().Init( Prj().GetProjectPath() );
 
     GetBitmapStore()->ThemeChanged();
@@ -978,12 +1179,8 @@ void EDA_BASE_FRAME::LoadWindowState( const wxString& aFileName )
     if( !Pgm().GetCommonSettings()->m_Session.remember_open_files )
         return;
 
-    const PROJECT_FILE_STATE* state = Prj().GetLocalSettings().GetFileState( aFileName );
-
-    if( state != nullptr )
-    {
+    if( const PROJECT_FILE_STATE* state = Prj().GetLocalSettings().GetFileState( aFileName ) )
         LoadWindowState( state->window );
-    }
 }
 
 
@@ -1007,8 +1204,7 @@ void EDA_BASE_FRAME::LoadWindowState( const WINDOW_STATE& aState )
         m_frameSize = defaultSize( m_ident, this );
         wasDefault  = true;
 
-        wxLogTrace( traceDisplayLocation, wxS( "Using minimum size (%d, %d)" ),
-                    m_frameSize.x, m_frameSize.y );
+        wxLogTrace( traceDisplayLocation, wxS( "Using minimum size (%d, %d)" ), m_frameSize.x, m_frameSize.y );
     }
 
     wxLogTrace( traceDisplayLocation, wxS( "Number of displays: %d" ), wxDisplay::GetCount() );
@@ -1058,16 +1254,14 @@ void EDA_BASE_FRAME::LoadWindowState( const WINDOW_STATE& aState )
         // larger external monitor that is no longer attached.
         if( m_frameSize.x > clientSize.width )
         {
-            wxLogTrace( traceDisplayLocation,
-                        wxS( "Clamping window width %d to display width %d" ),
+            wxLogTrace( traceDisplayLocation, wxS( "Clamping window width %d to display width %d" ),
                         m_frameSize.x, clientSize.width );
             m_frameSize.x = clientSize.width;
         }
 
         if( m_frameSize.y > clientSize.height )
         {
-            wxLogTrace( traceDisplayLocation,
-                        wxS( "Clamping window height %d to display height %d" ),
+            wxLogTrace( traceDisplayLocation, wxS( "Clamping window height %d to display height %d" ),
                         m_frameSize.y, clientSize.height );
             m_frameSize.y = clientSize.height;
         }
@@ -1108,23 +1302,20 @@ void EDA_BASE_FRAME::ensureWindowIsOnScreen()
     wxPoint   pos        = GetPosition();
     wxSize    size       = GetWindowSize();
 
-    wxLogTrace( traceDisplayLocation,
-                wxS( "ensureWindowIsOnScreen: clientArea (%d, %d) w %d h %d" ),
+    wxLogTrace( traceDisplayLocation, wxS( "ensureWindowIsOnScreen: clientArea (%d, %d) w %d h %d" ),
                 clientSize.x, clientSize.y,
                 clientSize.width, clientSize.height );
 
     if( pos.y < clientSize.y )
     {
-        wxLogTrace( traceDisplayLocation,
-                    wxS( "ensureWindowIsOnScreen: y pos %d below minimum, setting to %d" ), pos.y,
-                    clientSize.y );
+        wxLogTrace( traceDisplayLocation, wxS( "ensureWindowIsOnScreen: y pos %d below minimum, setting to %d" ),
+                    pos.y, clientSize.y );
         pos.y = clientSize.y;
     }
 
     if( pos.x < clientSize.x )
     {
-        wxLogTrace( traceDisplayLocation,
-                    wxS( "ensureWindowIsOnScreen: x pos %d is off the client rect, setting to %d" ),
+        wxLogTrace( traceDisplayLocation, wxS( "ensureWindowIsOnScreen: x pos %d below minimum, setting to %d" ),
                     pos.x, clientSize.x );
         pos.x = clientSize.x;
     }
@@ -1132,18 +1323,16 @@ void EDA_BASE_FRAME::ensureWindowIsOnScreen()
     if( pos.x + size.x - clientSize.x > clientSize.width )
     {
         int newWidth = clientSize.width - ( pos.x - clientSize.x );
-        wxLogTrace( traceDisplayLocation,
-                    wxS( "ensureWindowIsOnScreen: effective width %d above available %d, setting "
-                         "to %d" ), pos.x + size.x, clientSize.width, newWidth );
+        wxLogTrace( traceDisplayLocation, wxS( "ensureWindowIsOnScreen: width %d above available %d, setting to %d" ),
+                    pos.x + size.x, clientSize.width, newWidth );
         size.x = newWidth;
     }
 
     if( pos.y + size.y - clientSize.y > clientSize.height )
     {
         int newHeight = clientSize.height - ( pos.y - clientSize.y );
-        wxLogTrace( traceDisplayLocation,
-                    wxS( "ensureWindowIsOnScreen: effective height %d above available %d, setting "
-                         "to %d" ), pos.y + size.y, clientSize.height, newHeight );
+        wxLogTrace( traceDisplayLocation, wxS( "ensureWindowIsOnScreen: height %d above available %d, setting to %d" ),
+                    pos.y + size.y, clientSize.height, newHeight );
         size.y = newHeight;
     }
 
@@ -1227,8 +1416,7 @@ void EDA_BASE_FRAME::LoadSettings( APP_SETTINGS_BASE* aCfg )
     int fileHistorySize = Pgm().GetCommonSettings()->m_System.file_history_size;
 
     // Load the recently used files into the history menu
-    m_fileHistory = new FILE_HISTORY( (unsigned) std::max( 1, fileHistorySize ),
-                                      ID_FILE1, ID_FILE_LIST_CLEAR );
+    m_fileHistory = new FILE_HISTORY( (unsigned) std::max( 1, fileHistorySize ), ID_FILE1, ID_FILE_LIST_CLEAR );
     m_fileHistory->Load( *aCfg );
 }
 
@@ -1295,29 +1483,17 @@ void EDA_BASE_FRAME::PrintMsg( const wxString& text )
 
 void EDA_BASE_FRAME::CreateInfoBar()
 {
-#if defined( __WXOSX_MAC__ )
-    m_infoBar = new WX_INFOBAR( GetToolCanvas() );
-#else
-    m_infoBar = new WX_INFOBAR( this, &m_auimgr );
+    wxWindow* canvas = GetToolCanvas();
 
-    m_auimgr.AddPane( m_infoBar, EDA_PANE().InfoBar().Name( wxS( "InfoBar" ) ).Top().Layer(1) );
-#endif
+    wxCHECK( canvas, /* void */ );
+
+    m_infoBar = new WX_INFOBAR( canvas, wxID_ANY, true );
 }
 
 
 void EDA_BASE_FRAME::FinishAUIInitialization()
 {
-#if defined( __WXOSX_MAC__ )
     m_auimgr.Update();
-#else
-    // Call Update() to fix all pane default sizes, especially the "InfoBar" pane before
-    // hiding it.
-    m_auimgr.Update();
-
-    // We don't want the infobar displayed right away
-    m_auimgr.GetPane( wxS( "InfoBar" ) ).Hide();
-    m_auimgr.Update();
-#endif
 }
 
 
@@ -1364,6 +1540,8 @@ void EDA_BASE_FRAME::RestoreAuiLayout()
 void EDA_BASE_FRAME::ShowInfoBarError( const wxString& aErrorMsg, bool aShowCloseButton,
                                        INFOBAR_MESSAGE_TYPE aType )
 {
+    wxCHECK( m_infoBar, /* void */ );
+
     m_infoBar->RemoveAllButtons();
 
     if( aShowCloseButton )
@@ -1376,6 +1554,8 @@ void EDA_BASE_FRAME::ShowInfoBarError( const wxString& aErrorMsg, bool aShowClos
 void EDA_BASE_FRAME::ShowInfoBarError( const wxString& aErrorMsg, bool aShowCloseButton,
                                        std::function<void(void)> aCallback )
 {
+    wxCHECK( m_infoBar, /* void */ );
+
     m_infoBar->RemoveAllButtons();
 
     if( aShowCloseButton )
@@ -1390,6 +1570,8 @@ void EDA_BASE_FRAME::ShowInfoBarError( const wxString& aErrorMsg, bool aShowClos
 
 void EDA_BASE_FRAME::ShowInfoBarWarning( const wxString& aWarningMsg, bool aShowCloseButton )
 {
+    wxCHECK( m_infoBar, /* void */ );
+
     m_infoBar->RemoveAllButtons();
 
     if( aShowCloseButton )
@@ -1401,6 +1583,8 @@ void EDA_BASE_FRAME::ShowInfoBarWarning( const wxString& aWarningMsg, bool aShow
 
 void EDA_BASE_FRAME::ShowInfoBarMsg( const wxString& aMsg, bool aShowCloseButton )
 {
+    wxCHECK( m_infoBar, /* void */ );
+
     m_infoBar->RemoveAllButtons();
 
     if( aShowCloseButton )
@@ -1415,7 +1599,7 @@ void EDA_BASE_FRAME::UpdateFileHistory( const wxString& FullFileName, FILE_HISTO
     if( !aFileHistory )
         aFileHistory = m_fileHistory;
 
-    wxASSERT( aFileHistory );
+    wxCHECK2( aFileHistory, return );
 
     aFileHistory->AddFileToHistory( FullFileName );
 
@@ -1433,7 +1617,7 @@ wxString EDA_BASE_FRAME::GetFileFromHistory( int cmdId, const wxString& type, FI
     if( !aFileHistory )
         aFileHistory = m_fileHistory;
 
-    wxASSERT( aFileHistory );
+    wxCHECK( aFileHistory, wxEmptyString );
 
     int baseId = aFileHistory->GetBaseId();
 
@@ -1470,7 +1654,7 @@ wxString EDA_BASE_FRAME::GetFileFromHistory( int cmdId, const wxString& type, FI
 
 void EDA_BASE_FRAME::ClearFileHistory()
 {
-    wxASSERT( m_fileHistory );
+    wxCHECK2( m_fileHistory, return );
 
     m_fileHistory->ClearFileHistory();
 
@@ -1496,11 +1680,13 @@ void EDA_BASE_FRAME::OnPreferences( wxCommandEvent& event )
 }
 
 
-void EDA_BASE_FRAME::ShowPreferences( wxString aStartPage, wxString aStartParentPage )
+void EDA_BASE_FRAME::ShowPreferences( const wxString& aStartPage, const wxString& aStartParentPage )
 {
     PAGED_DIALOG dlg( this, _( "Preferences" ), true, true, wxEmptyString,
                       wxWindow::FromDIP( wxSize( 980, 560 ), nullptr ) );
 
+    // Each page is built by its own kiface and refers to no other, so search need not keep them
+    dlg.ReleasePagesAfterIndexing();
     dlg.SetEvtHandlerEnabled( false );
 
     {
@@ -1549,6 +1735,12 @@ void EDA_BASE_FRAME::ShowPreferences( wxString aStartPage, wxString aStartParent
                     return new PANEL_GIT_REPOS( aParent );
                 }, _( "Version Control" ) );
 
+        book->AddLazyPage(
+                []( wxWindow* aParent ) -> wxWindow*
+                {
+                    return new PANEL_WORKSPACE_SETTINGS( aParent );
+                }, _( "Design Workspace" ) );
+
 #ifdef KICAD_USE_SENTRY
         book->AddLazyPage(
                 []( wxWindow* aParent ) -> wxWindow*
@@ -1577,6 +1769,7 @@ void EDA_BASE_FRAME::ShowPreferences( wxString aStartPage, wxString aStartParent
                 book->AddPage( new wxPanel( book ), _( "Symbol Editor" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_SYM_DISP_OPTIONS ), _( "Display Options" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_SYM_EDIT_GRIDS ), _( "Grids" ) );
+                book->AddLazySubPage( LAZY_CTOR( PANEL_SYM_SNAPPING ), _( "Snapping" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_SYM_EDIT_OPTIONS ), _( "Editing Options" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_SYM_COLORS ), _( "Colors" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_SYM_TOOLBARS ), _( "Toolbars" ) );
@@ -1587,6 +1780,7 @@ void EDA_BASE_FRAME::ShowPreferences( wxString aStartPage, wxString aStartParent
                 book->AddPage( new wxPanel( book ), _( "Schematic Editor" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_SCH_DISP_OPTIONS ), _( "Display Options" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_SCH_GRIDS ), _( "Grids" ) );
+                book->AddLazySubPage( LAZY_CTOR( PANEL_SCH_SNAPPING ), _( "Snapping" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_SCH_EDIT_OPTIONS ), _( "Editing Options" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_SCH_COLORS ), _( "Colors" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_SCH_TOOLBARS ), _( "Toolbars" ) );
@@ -1611,6 +1805,7 @@ void EDA_BASE_FRAME::ShowPreferences( wxString aStartPage, wxString aStartParent
                 book->AddPage( new wxPanel( book ), _( "Footprint Editor" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_FP_DISPLAY_OPTIONS ), _( "Display Options" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_FP_GRIDS ), _( "Grids" ) );
+                book->AddLazySubPage( LAZY_CTOR( PANEL_FP_SNAPPING ), _( "Snapping" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_FP_ORIGINS_AXES ), _( "Origins & Axes" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_FP_EDIT_OPTIONS ), _( "Editing Options" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_FP_COLORS ), _( "Colors" ) );
@@ -1625,9 +1820,11 @@ void EDA_BASE_FRAME::ShowPreferences( wxString aStartPage, wxString aStartParent
                 book->AddPage( new wxPanel( book ), _( "PCB Editor" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_DISPLAY_OPTS ), _( "Display Options" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_GRIDS ), _( "Grids" ) );
+                book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_SNAPPING ), _( "Snapping" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_ORIGINS_AXES ), _( "Origins & Axes" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_EDIT_OPTIONS ), _( "Editing Options" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_COLORS ), _( "Colors" ) );
+                book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_PROJECT_DEFAULTS ), _( "Project Defaults" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_TOOLBARS ), _( "Toolbars" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_ACTION_PLUGINS ), _( "Plugins" ) );
 
@@ -1659,6 +1856,7 @@ void EDA_BASE_FRAME::ShowPreferences( wxString aStartPage, wxString aStartParent
                 book->AddLazySubPage( LAZY_CTOR( PANEL_GBR_COLORS ), _( "Colors" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_GBR_TOOLBARS ), _( "Toolbars" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_GBR_GRIDS ), _( "Grids" ) );
+                book->AddLazySubPage( LAZY_CTOR( PANEL_GBR_SNAPPING ), _( "Snapping" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_GBR_EXCELLON_OPTIONS ), _( "Excellon Options" ) );
             }
         }
@@ -1678,6 +1876,7 @@ void EDA_BASE_FRAME::ShowPreferences( wxString aStartPage, wxString aStartParent
                 book->AddPage( new wxPanel( book ), _( "Drawing Sheet Editor" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_DS_DISPLAY_OPTIONS ), _( "Display Options" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_DS_GRIDS ), _( "Grids" ) );
+                book->AddLazySubPage( LAZY_CTOR( PANEL_DS_SNAPPING ), _( "Snapping" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_DS_COLORS ), _( "Colors" ) );
                 book->AddLazySubPage( LAZY_CTOR( PANEL_DS_TOOLBARS ), _( "Toolbars" ) );
 
@@ -1692,9 +1891,7 @@ void EDA_BASE_FRAME::ShowPreferences( wxString aStartPage, wxString aStartParent
         {
         }
 
-#ifdef KICAD_IPC_API
         book->AddPage( new PANEL_PLUGIN_SETTINGS( book ), _( "Plugins" ) );
-#endif
 
         book->AddPage( new PANEL_MAINTENANCE( book, this ), _( "Maintenance" ) );
 
@@ -1772,11 +1969,9 @@ bool EDA_BASE_FRAME::IsWritable( const wxFileName& aFileName, bool aVerbose )
     if( fn.GetPath().IsEmpty() && fn.HasName() )
         fn.MakeAbsolute();
 
-    wxCHECK_MSG( fn.IsOk(), false,
-                 wxT( "File name object is invalid.  Bad programmer!" ) );
+    wxCHECK_MSG( fn.IsOk(), false, wxT( "File name object is invalid.  Bad programmer!" ) );
     wxCHECK_MSG( !fn.GetPath().IsEmpty(), false,
-                 wxT( "File name object path <" ) + fn.GetFullPath() +
-                 wxT( "> is not set.  Bad programmer!" ) );
+                 wxT( "File name object path <" ) + fn.GetFullPath() + wxT( "> is not set.  Bad programmer!" ) );
 
     if( fn.IsDir() && !fn.IsDirWritable() )
     {
@@ -1904,6 +2099,13 @@ void EDA_BASE_FRAME::ChangeUserUnits( EDA_UNITS aUnits )
 }
 
 
+void EDA_BASE_FRAME::Raise()
+{
+    if( !KIPLATFORM::UI::ActivateWithoutPresenting( this ) )
+        wxFrame::Raise();
+}
+
+
 void EDA_BASE_FRAME::OnMaximize( wxMaximizeEvent& aEvent )
 {
     // When we maximize the window, we want to save the old information
@@ -1917,8 +2119,7 @@ void EDA_BASE_FRAME::OnMaximize( wxMaximizeEvent& aEvent )
     {
         m_normalFrameSize = GetWindowSize();
         m_normalFramePos  = GetPosition();
-        wxLogTrace( traceDisplayLocation,
-                    "Maximizing window - Saving position (%d, %d) with size (%d, %d)",
+        wxLogTrace( traceDisplayLocation, "Maximizing window - Saving position (%d, %d) with size (%d, %d)",
                     m_normalFramePos.x, m_normalFramePos.y,
                     m_normalFrameSize.x, m_normalFrameSize.y );
     }
@@ -1954,8 +2155,6 @@ wxSize EDA_BASE_FRAME::GetWindowSize()
 
 void EDA_BASE_FRAME::HandleSystemColorChange()
 {
-    // Update the icon theme when the system theme changes and update the toolbars
-    GetBitmapStore()->ThemeChanged();
     ThemeChanged();
 
     // This isn't handled by ThemeChanged()
@@ -2021,10 +2220,8 @@ void EDA_BASE_FRAME::AddMenuLanguageList( ACTION_MENU* aMasterMenu, TOOL_INTERAC
         else
             label = wxGetTranslation( LanguagesList[ii].m_Lang_Label );
 
-        wxMenuItem* item =
-                new wxMenuItem( langsMenu,
-                                LanguagesList[ii].m_KI_Lang_Identifier, // wxMenuItem wxID
-                                label, tooltip, wxITEM_CHECK );
+        wxMenuItem* item = new wxMenuItem( langsMenu, LanguagesList[ii].m_KI_Lang_Identifier, // wxMenuItem wxID
+                                           label, tooltip, wxITEM_CHECK );
 
         langsMenu->Append( item );
     }

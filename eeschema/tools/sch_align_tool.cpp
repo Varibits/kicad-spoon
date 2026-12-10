@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html,
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <algorithm>
@@ -31,9 +27,11 @@
 #include <sch_item.h>
 #include <sch_selection.h>
 #include <sch_selection_tool.h>
+#include <sch_symbol.h>
 #include <tool/conditional_menu.h>
 #include <tool/selection_conditions.h>
 #include <tool/tool_event.h>
+#include <tool/tool_manager.h>
 #include <tools/ee_grid_helper.h>
 #include <tools/sch_align_tool.h>
 #include <view/view_controls.h>
@@ -151,6 +149,12 @@ void SCH_ALIGN_TOOL::moveItem( SCH_ITEM* aItem, const VECTOR2I& aDelta, SCH_COMM
 
     if( delta == VECTOR2I( 0, 0 ) )
         return;
+
+    if( aItem->Type() == SCH_FIELD_T && aItem->GetParent() && aItem->GetParent()->Type() == SCH_SYMBOL_T )
+    {
+        SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( aItem->GetParent() );
+        delta = symbol->GetTransform().InverseTransform().TransformCoordinate( delta );
+    }
 
     aCommit.Modify( aItem, m_frame->GetScreen(), RECURSE_MODE::RECURSE );
     aItem->Move( delta );

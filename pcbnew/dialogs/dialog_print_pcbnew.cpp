@@ -18,11 +18,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <kiface_base.h>
@@ -57,7 +53,7 @@ private:
 
     PCBNEW_PRINTOUT_SETTINGS* settings() const
     {
-        wxASSERT( dynamic_cast<PCBNEW_PRINTOUT_SETTINGS*>( m_settings ) );
+        wxCHECK( dynamic_cast<PCBNEW_PRINTOUT_SETTINGS*>( m_settings ), nullptr );
         return static_cast<PCBNEW_PRINTOUT_SETTINGS*>( m_settings );
     }
 
@@ -71,7 +67,7 @@ private:
     void onColorModeClicked( wxCommandEvent& event );
     void onPopUpLayers( wxCommandEvent& event );
 
-    ///< Update layerset basing on the selected layers.
+    /// Update layerset basing on the selected layers.
     int setLayerSetFromList();
 
     void saveSettings() override;

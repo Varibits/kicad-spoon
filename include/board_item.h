@@ -15,29 +15,31 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
 
+#include <map>
 
 #include <core/mirror.h>
 #include <eda_item.h>
 #include <geometry/approximation.h>
+#include <geometry/seg.h>
 #include <layer_ids.h>
 #include <properties/property.h>
 #include <lseq.h>
 #include <lset.h>
 #include <stroke_params.h>
 #include <geometry/eda_angle.h>
+#include <macros.h>
+#include <drc/drc_constraint_types.h>
+
 
 class BOARD;
 class BOARD_DESIGN_SETTINGS;
 class BOARD_ITEM_CONTAINER;
+class BOARD_ITEM_INDEX;
 class BOARD_COMMIT;
 class SHAPE_POLY_SET;
 class SHAPE_SEGMENT;
@@ -48,6 +50,7 @@ class FOOTPRINT;
 namespace KIGFX
 {
     class RENDER_SETTINGS;
+    class VIEW;
 };
 
 namespace KIFONT
@@ -74,6 +77,18 @@ enum ZONE_LAYER_OVERRIDE
     ZLO_FORCE_FLASHED,
     ZLO_FORCE_NO_ZONE_CONNECTION
 };
+
+/**
+ * @return the axis an axis-aligned mirror about aCentre in aFlipDirection uses, as the infinite
+ *         line through the two points of the returned segment.
+ */
+inline SEG MIRROR_AXIS( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
+{
+    if( aFlipDirection == FLIP_DIRECTION::LEFT_RIGHT )
+        return SEG( aCentre, aCentre + VECTOR2I( 0, 1 ) );
+
+    return SEG( aCentre, aCentre + VECTOR2I( 1, 0 ) );
+}
 
 /**
  * A base class for any item which can be embedded within the #BOARD container class, and
@@ -109,8 +124,22 @@ public:
         m_layer = aOther.m_layer;
         m_isKnockout = aOther.m_isKnockout;
         m_isLocked = aOther.m_isLocked;
+        // Owner stays with the target, do not copy it
         return *this;
     }
+
+    // A default move would copy the owner. Do not move it.
+    BOARD_ITEM( BOARD_ITEM&& aOther ) :
+            BOARD_ITEM( static_cast<const BOARD_ITEM&>( aOther ) )
+    {
+    }
+
+    BOARD_ITEM& operator=( BOARD_ITEM&& aOther )
+    {
+        return operator=( static_cast<const BOARD_ITEM&>( aOther ) );
+    }
+
+    ~BOARD_ITEM() override;
 
     virtual void CopyFrom( const BOARD_ITEM* aOther );
 
@@ -174,7 +203,20 @@ public:
      */
     virtual bool IsOnCopperLayer() const
     {
-        return IsCopperLayer( GetLayer() );
+        if( IsSingleLayerType( Type() ) )
+        {
+            return IsCopperLayer( GetLayer() );
+        }
+        else
+        {
+            for( PCB_LAYER_ID layer : GetLayerSet() )
+            {
+                if( IsCopperLayer( layer ) )
+                    return true;
+            }
+
+            return false;
+        }
     }
 
     virtual bool HasHole() const
@@ -218,11 +260,16 @@ public:
      * @param aFlash optional parameter allowing a caller to force the pad to be flashed (or not
      *               flashed) on the current layer (default is to honour the pad's setting and
      *               the current connections for the given layer).
+     * @param aUsage optional parameter specifying the query type.  This can, for instance, allow
+     *               backdrilling, countersinking, etc. to affect the shape used for resolving the
+     *               physical_clearance.
      */
     virtual std::shared_ptr<SHAPE> GetEffectiveShape( PCB_LAYER_ID aLayer = UNDEFINED_LAYER,
-                                                      FLASHING aFlash = FLASHING::DEFAULT ) const;
+                                                      FLASHING aFlash = FLASHING::DEFAULT,
+                                                      DRC_CONSTRAINT_T aUsage = NULL_CONSTRAINT ) const;
 
-    virtual std::shared_ptr<SHAPE_SEGMENT> GetEffectiveHoleShape() const;
+    virtual std::shared_ptr<SHAPE_SEGMENT> GetEffectiveHoleShape( PCB_LAYER_ID aLayer = UNDEFINED_LAYER,
+                                                                  DRC_CONSTRAINT_T aUsage = NULL_CONSTRAINT ) const;
 
     /**
      * Invoke a function on all children.
@@ -247,6 +294,13 @@ public:
     void SetUuid( const KIID& aUuid );
     void ResetUuid() { SetUuid( KIID() ); }
 
+    /**
+     * Remap KIIDs this item stores to reference other items (e.g. constraint members) through
+     * @p aIdMap (old -> new), after a paste/duplicate has re-UUIDed the referenced items.  KIIDs
+     * absent from the map are left unchanged.  The default does nothing.
+     */
+    virtual void RemapKIIDs( const std::map<KIID, KIID>& aIdMap ) {}
+
     VECTOR2I GetFPRelativePosition() const;
     void SetFPRelativePosition( const VECTOR2I& aPos );
 
@@ -257,6 +311,25 @@ public:
      */
     virtual bool HasLineStroke() const { return false; }
 
+    /**
+     * Check if this item's layer set must not be confined to a board's enabled layers.
+     *
+     * A container's layer set is its members', and those are confined individually; a footprint's
+     * children come from a library that knows no board's layers and must survive those layers being
+     * re-enabled; a geometric constraint has no layer at all.  Masking any of them would corrupt
+     * the item.  Whether the board accepts it at all is #FitsEnabledLayers.
+     */
+    virtual bool IsLayerAgnostic() const { return false; }
+
+    /**
+     * Check if a board offering \a aEnabledLayers can hold this item.
+     *
+     * A layer-agnostic item always fits; anything else needs at least one of its own layers
+     * enabled.  \a aCopperLayerCount is passed rather than read from the item because the item may
+     * still belong to the board it is being copied from.
+     */
+    virtual bool FitsEnabledLayers( const LSET& aEnabledLayers, int aCopperLayerCount ) const;
+
     virtual STROKE_PARAMS GetStroke() const;
     virtual void SetStroke( const STROKE_PARAMS& aStroke );
 
@@ -265,7 +338,15 @@ public:
     /**
      * Return the primary layer this item is on.
      */
-    virtual PCB_LAYER_ID GetLayer() const { return m_layer; }
+    virtual PCB_LAYER_ID GetLayer() const;
+
+    /**
+     * Return the layer paired with \a aLayer on the opposite side of the board.
+     *
+     * Uses the parent board's layer mapping when available.  Library items and other detached
+     * items use the standard front/back layer pairs.
+     */
+    PCB_LAYER_ID GetFlippedLayer( PCB_LAYER_ID aLayer ) const;
 
     /**
      * Return the total number of layers for the board that this item resides on.
@@ -301,7 +382,7 @@ public:
             return;
         }
 
-        wxFAIL_MSG( wxT( "Attempted to SetLayerSet() on a single-layer object." ) );
+        UNIMPLEMENTED_FOR( GetClass() );
 
         // Derived classes which support multiple layers must implement this
     }
@@ -323,8 +404,20 @@ public:
      *
      * @param addToParentGroup Indicates whether or not the new item is added to the group
      *                         containing the old item.  If true, aCommit must be provided.
+     * @param aCommit is the commit object for undo/redo.
      */
     virtual BOARD_ITEM* Duplicate( bool addToParentGroup, BOARD_COMMIT* aCommit = nullptr ) const;
+
+    /**
+     * Give a copy of this item this item's group, or no group.
+     *
+     * A copy carries this item's group pointer without being a member of that group.
+     *
+     * @param aDupe is the copy.
+     * @param addToParentGroup adds the copy to this item's group.  If true, aCommit must be provided.
+     * @param aCommit is the commit object for undo/redo.
+     */
+    void SetDuplicateGroup( BOARD_ITEM* aDupe, bool addToParentGroup, BOARD_COMMIT* aCommit ) const;
 
     /**
      * Swap data between \a aItem and \a aImage.
@@ -358,6 +451,8 @@ public:
     bool IsLocked() const override;
     void SetLocked( bool aLocked ) override { m_isLocked = aLocked; }
 
+    bool IsIndexedInBoard() const { return m_owningIndex != nullptr; }
+
     int GetMaxError() const;
 
     virtual void StyleFromSettings( const BOARD_DESIGN_SETTINGS& settings, bool aCheckSide ) { }
@@ -381,8 +476,30 @@ public:
      * Rotate this object.
      *
      * @param aRotCentre the rotation center point.
+     * @param aAngle the amount to rotation around the center point.
      */
     virtual void Rotate( const VECTOR2I& aRotCentre, const EDA_ANGLE& aAngle );
+
+    /**
+     * Apply a parent footprint scale to this item. Default is a no-op. Items
+     * with sizable geometry (PAD, PCB_SHAPE, PCB_TEXT, ZONE) override.
+     *
+     * @param aRatioX        new Sx / old Sx (multiply X-axis-aligned values by this).
+     * @param aRatioY        same for Y.
+     * @param aLinearFactor  weighted factor for stroke / thickness.
+     * @param aAnchor        scale anchor (the parent footprint's translate).
+     * @param aParentRotate  current parent rotation. Needed by POLY / BEZIER
+     *                       to unrotate before scaling and rotate back.
+     */
+    virtual void OnFootprintRescaled( double aRatioX, double aRatioY, double aLinearFactor, const VECTOR2I& aAnchor,
+                                      const EDA_ANGLE& aParentRotate )
+    {}
+
+    /**
+     * Hook for items inside a footprint to refresh after the FP transform
+     * changes (translate, rotate, flip). Scaling uses OnFootprintRescaled.
+     */
+    virtual void OnFootprintTransformed() {}
 
     /**
      * Flip this object, i.e. change the board side for this object.
@@ -396,9 +513,17 @@ public:
      * Mirror this object relative to a given horizontal axis the layer is not changed.
      *
      * @param aCentre the mirror point.
-     * @param aMirrorAroundXAxis mirror across X axis instead of Y (the default).
+     * @param aFlipDirection mirror across X axis instead of Y (the default).
      */
     virtual void Mirror( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection );
+
+    /**
+     * Mirror this object about an arbitrary axis, without changing its layer or side.
+     *
+     * @param aAxis defines the axis. The item is reflected over the (infinite) line
+     *              through the two axis points.
+     */
+    virtual void Mirror( const SEG& aAxis );
 
     /**
      * Perform any normalization required after a user rotate and/or flip.
@@ -431,12 +556,18 @@ public:
      */
     wxString GetLayerName() const;
 
+    /**
+     * Return the name of a PCB layer using the owning board's layer names when available.
+     */
+    wxString GetLayerName( PCB_LAYER_ID aLayer ) const;
+
     virtual std::vector<int> ViewGetLayers() const override;
 
     /**
      * Convert the item shape to a closed polygon. Circles and arcs are approximated by segments.
      *
      * @param aBuffer a buffer to store the polygon.
+     * @param aLayer is the layer of the shape to transform.
      * @param aClearance the clearance around the polygonal shape (inflated polygon).
      * @param aError the maximum deviation from true circle.
      * @param aErrorLoc should the approximation error be placed outside or inside the polygon?
@@ -452,6 +583,7 @@ public:
      * fills and details (if any) will be included.
      *
      * @param aBuffer a buffer to store the polygon.
+     * @param aLayer is the layer of the shape to transform.
      * @param aClearance the clearance around the pad.
      * @param aError the maximum deviation from true circle.
      * @param aErrorLoc should the approximation error be placed outside or inside the polygon?
@@ -464,6 +596,14 @@ public:
     {
         TransformShapeToPolygon( aBuffer, aLayer, aClearance, aError, aErrorLoc );
     }
+
+    /**
+     * Return the board area this item covers, used to rank candidates under the cursor so a
+     * click on a small item inside a large one selects the small one.
+     *
+     * @param aTextMargin the margin added around text, normally the hit-test accuracy.
+     */
+    virtual double GetCoverageArea( int aTextMargin ) const;
 
     const std::vector<wxString>* GetEmbeddedFonts() override;
 
@@ -486,12 +626,24 @@ public:
 protected:
     virtual void swapData( BOARD_ITEM* aImage );
 
+    /// Area of \a aPolySet with every contour closed first, holes subtracted.
+    static double polygonArea( SHAPE_POLY_SET& aPolySet );
+
+    /// Enabled board layers that \a aView shows, for LOD checks on views that hide layers on their own.
+    LSET viewVisibleLayers( const KIGFX::VIEW* aView ) const;
+
 protected:
     PCB_LAYER_ID    m_layer;
     bool            m_isKnockout;
     bool            m_isLocked;
 
-    friend class BOARD;
+    /**
+     * Board index that indexes this item, or nullptr. Set only by the board's BOARD_ITEM_INDEX.
+     * Clones start detached.
+     */
+    mutable BOARD_ITEM_INDEX* m_owningIndex = nullptr;
+
+    friend class BOARD_ITEM_INDEX;
 };
 
 DECLARE_ENUM_TO_WXANY( PCB_LAYER_ID );

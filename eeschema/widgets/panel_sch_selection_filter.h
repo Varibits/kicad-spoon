@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef KICAD_PANEL_SCH_SELECTION_FILTER_H
@@ -69,6 +69,7 @@ private:
     void onPopupSelection( wxCommandEvent& aEvent );
 
     void flashCheckbox( wxCheckBox* aBox );
+    wxColour flashColour( int aStep ) const;
     void onFlashTimer( wxTimerEvent& aEvent );
     void OnFlashEvent( SCH_SELECTION_FILTER_EVENT& aEvent );
     void onPanelPaint( wxPaintEvent& aEvent );
@@ -80,7 +81,6 @@ private:
     std::map<wxCheckBox*, int>          m_flashCounters;
     wxTimer                             m_flashTimer;
     int                                 m_flashSteps;
-    wxColour                            m_defaultBg;
 };
 
 #endif //KICAD_PANEL_SCH_SELECTION_FILTER_H

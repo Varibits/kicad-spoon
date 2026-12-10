@@ -14,14 +14,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "allegro_db_utils.h"
+
+#include <wx/arrstr.h>
 
 
 using namespace ALLEGRO;
@@ -60,6 +58,8 @@ std::optional<FIELD_VALUE> ALLEGRO::GetFirstFieldOfType( const BRD_DB& aDb, uint
             break;
         }
         case 0x66:
+        case 0x67:
+        case 0x6A:
         {
             const uint32_t* val = std::get_if<uint32_t>( &field.m_Substruct );
 
@@ -87,4 +87,21 @@ std::optional<int> ALLEGRO::GetFirstFieldOfTypeInt( const BRD_DB& aDb, uint32_t 
         return static_cast<int>( *val );
 
     return std::nullopt;
+}
+
+
+wxString ALLEGRO::DecodeEscapedIdentifiers( const wxString& aName )
+{
+    wxArrayString components = wxSplit( aName, ':', '\0' );
+
+    for( wxString& component : components )
+    {
+        if( component.length() > 2 && component.StartsWith( wxS( "\\" ) ) && component.EndsWith( wxS( "\\" ) )
+                && component.find( '\\', 1 ) == component.length() - 1 )
+        {
+            component = component.Mid( 1, component.length() - 2 );
+        }
+    }
+
+    return wxJoin( components, ':', '\0' );
 }

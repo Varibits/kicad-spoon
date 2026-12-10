@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -249,7 +245,7 @@ float BBOX_2D::Area() const
 // http://tavianator.com/fast-branchless-raybounding-box-intersections/
 bool BBOX_2D::Intersect( const RAY2D& aRay, float* t ) const
 {
-    wxASSERT( t );
+    wxCHECK( t, false );
 
     const float tx1 = ( m_min.x - aRay.m_Origin.x ) * aRay.m_InvDir.x;
     const float tx2 = ( m_max.x - aRay.m_Origin.x ) * aRay.m_InvDir.x;
@@ -299,8 +295,8 @@ bool BBOX_2D::Intersect( const RAYSEG2D& aRaySeg ) const
 
 bool BBOX_2D::Intersect( const RAY2D& aRay, float* aOutHitT0, float* aOutHitT1 ) const
 {
-    wxASSERT( aOutHitT0 );
-    wxASSERT( aOutHitT1 );
+    wxCHECK( aOutHitT0, false );
+    wxCHECK( aOutHitT1, false );
 
     const float tx1 = ( m_min.x - aRay.m_Origin.x ) * aRay.m_InvDir.x;
     const float tx2 = ( m_max.x - aRay.m_Origin.x ) * aRay.m_InvDir.x;

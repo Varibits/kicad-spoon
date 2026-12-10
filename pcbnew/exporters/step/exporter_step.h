@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef EXPORTER_STEP_H
@@ -39,6 +35,7 @@ class BOARD;
 class BOARD_ITEM;
 class FOOTPRINT;
 class PCB_TRACK;
+class PCB_VIA;
 class FILENAME_RESOLVER;
 class STEP_PCB_MODEL;
 
@@ -50,6 +47,12 @@ public:
     ~EXPORTER_STEP();
 
     bool Export();
+
+    /**
+     * @return true if the via drill leaves an open hole at the board surface.  Filled or capped
+     *         vias present a flat surface that silkscreen is printed over.
+     */
+    static bool IsViaHoleOpen( const PCB_VIA& aVia, bool aFillAllVias );
 
     wxString m_outputFile;
 

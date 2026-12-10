@@ -1,4 +1,4 @@
-/*
+﻿/*
  * This program source code file is part of KiCad, a free EDA CAD application.
  *
  * Copyright (C) 2018 Jean-Pierre Charras, jp.charras at wanadoo.fr
@@ -16,8 +16,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <algorithm>
@@ -42,12 +42,19 @@
 #include <pgm_base.h>
 #include <pcb_edit_frame.h>
 #include <3d_viewer/eda_3d_viewer_frame.h>
+#include <api/api_handler_common.h>
+#include <api/api_handler_libraries.h>
+#include <api/api_handler_pcb.h>
 #include <api/api_plugin_manager.h>
+#include <api/api_server.h>
+#include <api/api_utils.h>
 #include <geometry/geometry_utils.h>
 #include <bitmaps.h>
 #include <confirm.h>
 #include <footprint.h>
 #include <footprint_utils.h>
+#include <footprint_library_adapter.h>
+#include <project_pcb.h>
 #include <lset.h>
 #include <trace_helpers.h>
 #include <pcbnew_id.h>
@@ -55,12 +62,19 @@
 #include <pcb_layer_box_selector.h>
 #include <footprint_edit_frame.h>
 #include <dialog_find.h>
+#include <embedded_model_extractor.h>
 #include <dialogs/dialog_find_by_properties.h>
+#include <dialogs/dialog_footprint_fields_table.h>
 #include <dialog_footprint_properties.h>
 #include <dialogs/dialog_exchange_footprints.h>
 #include <dialogs/dialog_migrate_3d_models.h>
 #include <dialog_board_setup.h>
 #include <dialogs/dialog_dimension_properties.h>
+#include <board_tables/generated_table_refresh.h>
+#include <pcb_drill_chart.h>
+#include <pcb_drill_map.h>
+#include <dialogs/dialog_generated_table_properties.h>
+#include <dialogs/panel_drill_chart_options.h>
 #include <dialogs/dialog_table_properties.h>
 #include <gal/graphics_abstraction_layer.h>
 #include <pad.h>
@@ -75,11 +89,14 @@
 #include <wildcards_and_files_ext.h>
 #include <functional>
 #include <pcb_barcode.h>
+#include <pcb_grid_item.h>
 #include <pcb_painter.h>
 #include <project/project_file.h>
 #include <project/project_local_settings.h>
 #include <settings/common_settings.h>
 #include <settings/settings_manager.h>
+#include <widgets/mdw_library_notice.h>
+#include <widgets/mdw_status_pill.h>
 #include <local_history.h>
 #include <tool/tool_manager.h>
 #include <tool/tool_dispatcher.h>
@@ -100,10 +117,11 @@
 #include <tools/pcb_group_tool.h>
 #include <tools/generator_tool.h>
 #include <tools/diff_phase_skew_tool.h>
+#include <generators/via_stitch_tool.h>
 #include <tools/drc_tool.h>
-#include <tools/drc_rule_editor_tool.h>
 #include <tools/global_edit_tool.h>
 #include <tools/convert_tool.h>
+#include <tools/constraint_edit_tool.h>
 #include <tools/drawing_tool.h>
 #include <tools/pcb_control.h>
 #include <tools/pcb_design_block_control.h>
@@ -120,6 +138,8 @@
 #include <tools/position_relative_tool.h>
 #include <tools/zone_filler_tool.h>
 #include <tools/multichannel_tool.h>
+#include <tools/match_properties_tool.h>
+#include <tools/graphic_edit_tool.h>
 #include <router/router_tool.h>
 #include <autorouter/autoplace_tool.h>
 #include <netlist_reader/netlist_reader.h>
@@ -128,9 +148,11 @@
 #include <widgets/appearance_controls.h>
 #include <widgets/pcb_design_block_pane.h>
 #include <widgets/pcb_search_pane.h>
+#include <widgets/panel_constraints.h>
 #include <widgets/wx_infobar.h>
 #include <widgets/panel_selection_filter.h>
 #include <widgets/pcb_properties_panel.h>
+#include <widgets/git_commit_pane.h>
 #include <widgets/pcb_net_inspector_panel.h>
 #include <widgets/wx_aui_utils.h>
 #include <kiplatform/app.h>
@@ -141,18 +163,12 @@
 #include <footprint_viewer_frame.h>
 #include <footprint_chooser_frame.h>
 #include <toolbars_pcb_editor.h>
-#include <drc/rule_editor/dialog_drc_rule_editor.h>
-
-#ifdef KICAD_IPC_API
-#include <api/api_server.h>
-#include <api/api_handler_pcb.h>
-#include <api/api_handler_common.h>
-#include <api/api_utils.h>
-#endif
 
 #include <richio.h>
 
 using namespace std::placeholders;
+
+wxDEFINE_EVENT( EDA_EVT_PCB_LAST_SCH_SHEET_CHANGED, wxCommandEvent );
 
 
 #define INSPECT_DRC_ERROR_DIALOG_NAME   wxT( "InspectDrcErrorDialog" )
@@ -180,6 +196,7 @@ BEGIN_EVENT_TABLE( PCB_EDIT_FRAME, PCB_BASE_FRAME )
     // Horizontal toolbar
     EVT_CHOICE( ID_AUX_TOOLBAR_PCB_TRACK_WIDTH, PCB_EDIT_FRAME::Tracks_and_Vias_Size_Event )
     EVT_CHOICE( ID_AUX_TOOLBAR_PCB_VIA_SIZE, PCB_EDIT_FRAME::Tracks_and_Vias_Size_Event )
+    EVT_CHOICE( ID_AUX_TOOLBAR_PCB_VIA_STACK, PCB_EDIT_FRAME::SelectViaStack_Event )
     EVT_CHOICE( ID_AUX_TOOLBAR_PCB_VARIANT_SELECT, PCB_EDIT_FRAME::onVariantSelected )
 
     // Tracks and vias sizes general options
@@ -209,6 +226,7 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
         m_inspectConstraintsDlg( nullptr ),
         m_footprintDiffDlg( nullptr ),
         m_boardSetupDlg( nullptr ),
+        m_footprintFieldsTableDialog( nullptr ),
         m_designBlocksPane( nullptr ),
         m_importProperties( nullptr ),
         m_eventCounterTimer( nullptr )
@@ -217,6 +235,7 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     m_showBorderAndTitleBlock = true;   // true to display sheet references
     m_SelTrackWidthBox = nullptr;
     m_SelViaSizeBox = nullptr;
+    m_SelViaStackBox = nullptr;
     m_CurrentVariantCtrl = nullptr;
     m_ShowLayerManagerTools = true;
     m_supportsAutoSave = true;
@@ -242,9 +261,9 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     }
 
     // Create GAL canvas
-    auto canvas = new PCB_DRAW_PANEL_GAL( this, -1, wxPoint( 0, 0 ), m_frameSize,
-                                          GetGalDisplayOptions(),
-                                          EDA_DRAW_PANEL_GAL::GAL_FALLBACK );
+    PCB_DRAW_PANEL_GAL* canvas = new PCB_DRAW_PANEL_GAL( this, -1, wxPoint( 0, 0 ), m_frameSize,
+                                                         GetGalDisplayOptions(),
+                                                         EDA_DRAW_PANEL_GAL::GAL_TYPE_MODERN );
 
     SetCanvas( canvas );
     SetBoard( new BOARD() );
@@ -284,10 +303,8 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
 
     ReCreateMenuBar();
 
-#ifdef KICAD_IPC_API
     wxTheApp->Bind( EDA_EVT_PLUGIN_AVAILABILITY_CHANGED,
                     &PCB_EDIT_FRAME::onPluginAvailabilityChanged, this );
-#endif
 
     // Fetch a COPY of the config as a lot of these initializations are going to overwrite our
     // data.
@@ -302,6 +319,8 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     m_searchPane = new PCB_SEARCH_PANE( this );
     m_netInspectorPanel = new PCB_NET_INSPECTOR_PANEL( this, this );
     m_designBlocksPane = new PCB_DESIGN_BLOCK_PANE( this, nullptr, m_designBlockHistoryList );
+    m_constraintsPanel = new PANEL_CONSTRAINTS( this );
+    m_gitCommitPane = new GIT_COMMIT_PANE( this );
 
     m_auimgr.SetManagedWindow( this );
 
@@ -310,14 +329,7 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     // Secondary infobar stacked above the main one.  Load-time notices (such as
     // the WRL -> STEP migration prompt) belong here so they aren't clobbered by
     // the main infobar's read-only warnings, DRC rule errors, etc.
-#if defined( __WXOSX_MAC__ )
-    m_loadNoticeInfoBar = new WX_INFOBAR( GetToolCanvas() );
-#else
-    m_loadNoticeInfoBar = new WX_INFOBAR( this, &m_auimgr );
-    m_auimgr.AddPane( m_loadNoticeInfoBar,
-                      EDA_PANE().InfoBar().Name( wxS( "LoadNoticeInfoBar" ) ).Top().Layer( 1 )
-                              .Row( 1 ) );
-#endif
+    m_loadNoticeInfoBar = new WX_INFOBAR( GetToolCanvas(), wxID_ANY, true );
 
     unsigned int auiFlags = wxAUI_MGR_DEFAULT;
 #if !defined( _WIN32 )
@@ -409,7 +421,35 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
                       .DestroyOnClose( false )
                       .CloseButton( true ) );
 
+    m_auimgr.AddPane( m_constraintsPanel, EDA_PANE().Name( ConstraintsPaneName() )
+                      .Bottom().Layer( 1 )
+                      .Caption( _( "Geometric Constraints" ) ).PaneBorder( false )
+                      .MinSize( FromDIP( wxSize( 360, 120 ) ) )
+                      .BestSize( FromDIP( wxSize( 600, 200 ) ) )
+                      .FloatingSize( FromDIP( wxSize( 600, 240 ) ) )
+                      .DestroyOnClose( false )
+                      .CloseButton( true )
+                      .Hide() );
+
+    m_auimgr.AddPane( m_gitCommitPane,
+                      EDA_PANE()
+                              .Name( GitCommitPaneName() )
+                              .Right()
+                              .Layer( 5 )
+                              .Caption( _( "Version Control" ) )
+                              .PaneBorder( false )
+                              .MinSize( wxSize( m_gitCommitPane->GetMinDockWidth(), FromDIP( 120 ) ) )
+                              .BestSize( wxSize( std::max( m_gitCommitPane->GetMinDockWidth(), FromDIP( 300 ) ),
+                                                 FromDIP( 300 ) ) )
+                              .FloatingSize( FromDIP( wxSize( 300, 400 ) ) )
+                              .DestroyOnClose( false )
+                              .CloseButton( true )
+                              .Hide() );
+
     RestoreAuiLayout();
+
+    // A saved layout brings its own minimum, so the one the panel needs is set again.
+    m_auimgr.GetPane( GitCommitPaneName() ).min_size.x = m_gitCommitPane->GetMinDockWidth();
 
     m_auimgr.GetPane( "LayersManager" ).Show( m_ShowLayerManagerTools );
     m_auimgr.GetPane( "SelectionFilter" ).Show( m_ShowLayerManagerTools );
@@ -417,20 +457,16 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     m_auimgr.GetPane( NetInspectorPanelName() ).Show( m_ShowNetInspector );
     m_auimgr.GetPane( SearchPaneName() ).Show( m_ShowSearch );
     m_auimgr.GetPane( DesignBlocksPaneName() ).Show( GetPcbNewSettings()->m_AuiPanels.design_blocks_show );
+    m_auimgr.GetPane( GitCommitPaneName() ).Show( GetPcbNewSettings()->m_AuiPanels.show_git_commit_pane );
+
+    wxAuiPaneInfo& selectionFilterPane = m_auimgr.GetPane( wxS( "SelectionFilter" ) );
 
     // The selection filter doesn't need to grow in the vertical direction when docked
-    m_auimgr.GetPane( "SelectionFilter" ).dock_proportion = 0;
-    FinishAUIInitialization();
+    selectionFilterPane.dock_proportion = 0;
 
-    // FinishAUIInitialization only hides the primary "InfoBar" pane; the
-    // stacked load-notice bar has to be hidden explicitly.
-#if !defined( __WXOSX_MAC__ )
-    if( wxAuiPaneInfo& pane = m_auimgr.GetPane( wxS( "LoadNoticeInfoBar" ) ); pane.IsOk() )
-    {
-        pane.Hide();
-        m_auimgr.Update();
-    }
-#endif
+    // wx 3.3.3 turns a -1 min height into 1, and a legacy perspective restores one
+    selectionFilterPane.min_size.y = m_selectionFilterPanel->GetBestSize().y;
+    FinishAUIInitialization();
 
     if( aui_cfg.right_panel_width > 0 )
     {
@@ -466,35 +502,31 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
 
     m_appearancePanel->SetTabIndex( aui_cfg.appearance_panel_tab );
 
-    {
-        m_layerPairSettings = std::make_unique<LAYER_PAIR_SETTINGS>();
+    m_layerPairSettings = std::make_unique<LAYER_PAIR_SETTINGS>();
 
-        m_layerPairSettings->Bind( PCB_LAYER_PAIR_PRESETS_CHANGED, [&]( wxCommandEvent& aEvt )
-        {
-            // Update the project file list
-            std::span<const LAYER_PAIR_INFO> newPairInfos = m_layerPairSettings->GetLayerPairs();
-            Prj().GetProjectFile().m_LayerPairInfos =
-                    std::vector<LAYER_PAIR_INFO>{ newPairInfos.begin(), newPairInfos.end() };
-        });
+    m_layerPairSettings->Bind( PCB_LAYER_PAIR_PRESETS_CHANGED,
+            [&]( wxCommandEvent& aEvt )
+            {
+                // Update the project file list
+                std::span<const LAYER_PAIR_INFO> newPairInfos = m_layerPairSettings->GetLayerPairs();
+                Prj().GetProjectFile().m_LayerPairInfos = std::vector<LAYER_PAIR_INFO>{ newPairInfos.begin(),
+                                                                                        newPairInfos.end() };
+            } );
 
-        m_layerPairSettings->Bind( PCB_CURRENT_LAYER_PAIR_CHANGED, [&]( wxCommandEvent& aEvt )
-        {
-            const LAYER_PAIR& layerPair = m_layerPairSettings->GetCurrentLayerPair();
-            PCB_SCREEN& screen = *GetScreen();
+    m_layerPairSettings->Bind( PCB_CURRENT_LAYER_PAIR_CHANGED,
+            [&]( wxCommandEvent& aEvt )
+            {
+                const LAYER_PAIR& layerPair = m_layerPairSettings->GetCurrentLayerPair();
+                PCB_SCREEN& screen = *GetScreen();
 
-            screen.m_Route_Layer_TOP = layerPair.GetLayerA();
-            screen.m_Route_Layer_BOTTOM = layerPair.GetLayerB();
+                screen.m_Route_Layer_TOP = layerPair.GetLayerA();
+                screen.m_Route_Layer_BOTTOM = layerPair.GetLayerB();
 
-            // Update the toolbar icon
-            PrepareLayerIndicator();
-        });
-    }
+                // Update the toolbar icon
+                PrepareLayerIndicator();
+            } );
 
     GetToolManager()->PostAction( ACTIONS::zoomFitScreen );
-
-    // This is used temporarily to fix a client size issue on GTK that causes zoom to fit
-    // to calculate the wrong zoom size.  See PCB_EDIT_FRAME::onSize().
-    Bind( wxEVT_SIZE, &PCB_EDIT_FRAME::onSize, this );
 
     Bind( wxEVT_IDLE,
           [this]( wxIdleEvent& aEvent )
@@ -505,13 +537,12 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
               {
                   redrawNetnames();
                   m_lastNetnamesViewport = viewport;
+                  m_lastNetnamesScale = GetCanvas()->GetView()->GetScale();
               }
 
               // Do not forget to pass the Idle event to other clients:
               aEvent.Skip();
           } );
-
-    resolveCanvasType();
 
     setupUnits( config() );
 
@@ -528,7 +559,6 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     // Sync action plugins in case they changed since the last time the frame opened
     GetToolManager()->RunAction( ACTIONS::pluginsReload );
 
-#ifdef KICAD_IPC_API
     m_apiHandler = std::make_unique<API_HANDLER_PCB>( this );
     Pgm().GetApiServer().RegisterHandler( m_apiHandler.get() );
 
@@ -536,11 +566,15 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     {
         m_apiHandlerCommon = std::make_unique<API_HANDLER_COMMON>();
         Pgm().GetApiServer().RegisterHandler( m_apiHandlerCommon.get() );
+        m_apiLibrariesHandler = std::make_unique<API_HANDLER_LIBRARIES>( LIBRARY_TABLE_TYPE::DESIGN_BLOCK );
+        Pgm().GetApiServer().RegisterHandler( m_apiLibrariesHandler.get() );
     }
-#endif
 
-    GetCanvas()->SwitchBackend( m_canvasType );
+    resolveCanvasType();
     ActivateGalCanvas();
+
+    // Starting without a file still shows a board, so give it the project settings as File > New does
+    LoadProjectSettings();
 
     // Default shutdown reason until a file is loaded
     KIPLATFORM::APP::SetShutdownBlockReason( this, _( "New PCB file is unsaved" ) );
@@ -613,13 +647,26 @@ PCB_EDIT_FRAME::PCB_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
         m_eventCounterTimer->Start( 1000 );
     }
 
+    if( GetStatusBar() )
+    {
+        m_workspacePill = new MDW_STATUS_PILL( GetStatusBar() );
+        m_workspacePill->PlaceInStatusBar( 7 );
+        UpdateWorkspacePill();
+    }
+
+    m_libraryUpdates = WatchTeamLibraryUpdates( this );
+
     m_acceptedExts.emplace( FILEEXT::KiCadPcbFileExtension, &PCB_ACTIONS::ddAppendBoard );
     m_acceptedExts.emplace( FILEEXT::LegacyPcbFileExtension, &PCB_ACTIONS::ddAppendBoard );
     m_acceptedExts.emplace( wxS( "dxf" ), &PCB_ACTIONS::ddImportGraphics );
     m_acceptedExts.emplace( FILEEXT::SVGFileExtension, &PCB_ACTIONS::ddImportGraphics );
+    m_acceptedExts.emplace( FILEEXT::PngFileExtension, &PCB_ACTIONS::ddPlaceReferenceImage );
+    m_acceptedExts.emplace( FILEEXT::JpegFileExtension, &PCB_ACTIONS::ddPlaceReferenceImage );
+    m_acceptedExts.emplace( wxS( "jpeg" ), &PCB_ACTIONS::ddPlaceReferenceImage );
     DragAcceptFiles( true );
 
     Bind( EDA_EVT_CLOSE_DIALOG_BOOK_REPORTER, &PCB_EDIT_FRAME::onCloseModelessBookReporterDialogs, this );
+    Bind( EDA_EVT_CLOSE_DIALOG_FOOTPRINT_FIELDS_TABLE, &PCB_EDIT_FRAME::onCloseFootprintFieldsTableDialog, this );
 }
 
 
@@ -670,7 +717,8 @@ void PCB_EDIT_FRAME::StartCrossProbeFlash( const std::vector<BOARD_ITEM*>& aItem
     if( !m_crossProbeFlashTimer.GetOwner() )
         m_crossProbeFlashTimer.SetOwner( this );
 
-    bool started = m_crossProbeFlashTimer.Start( 500, wxTIMER_CONTINUOUS ); // 0.5s intervals -> 3s total for 6 phases
+    // 0.5s intervals -> 3s total for 6 phases
+    [[maybe_unused]] bool started = m_crossProbeFlashTimer.Start( 500, wxTIMER_CONTINUOUS );
     wxLogTrace( traceCrossProbeFlash, "StartCrossProbeFlash(PCB): timer start=%d id=%d",
                 (int) started, m_crossProbeFlashTimer.GetId() );
 }
@@ -701,8 +749,7 @@ void PCB_EDIT_FRAME::OnCrossProbeFlashTimer( wxTimerEvent& aEvent )
         {
             if( item->IsMoving() )
             {
-                wxLogTrace( traceCrossProbeFlash,
-                            "Timer(PCB) phase=%d: items are moving, stopping flash",
+                wxLogTrace( traceCrossProbeFlash, "Timer(PCB) phase=%d: items are moving, stopping flash",
                             m_crossProbeFlashPhase );
                 m_crossProbeFlashing = false;
                 m_crossProbeFlashTimer.Stop();
@@ -738,8 +785,7 @@ void PCB_EDIT_FRAME::OnCrossProbeFlashTimer( wxTimerEvent& aEvent )
     if( GetCanvas() )
     {
         GetCanvas()->ForceRefresh();
-        wxLogTrace( traceCrossProbeFlash, "Phase %d (PCB): forced canvas refresh",
-                    m_crossProbeFlashPhase );
+        wxLogTrace( traceCrossProbeFlash, "Phase %d (PCB): forced canvas refresh", m_crossProbeFlashPhase );
     }
 
     m_ProbingSchToPcb = prevGuard;
@@ -766,9 +812,19 @@ void PCB_EDIT_FRAME::OnCrossProbeFlashTimer( wxTimerEvent& aEvent )
 
 PCB_EDIT_FRAME::~PCB_EDIT_FRAME()
 {
+    // Always ensure that we are unregistered even in a close without graceful doCloseWindow()
+    if( GetBoard() )
+        Kiway().LocalHistory().UnregisterSaver( GetBoard() );
+
     // PCB_BASE_FRAME's dtor deletes m_pcb; canvas children outlive it.  Drop
     // every cached TEXT_VAR_TRACKER* before the tracker is freed.
     detachTextVarTracker();
+
+    if( Kiface().IsSingle() )
+    {
+        Pgm().GetApiServer().DeregisterHandler( m_apiHandlerCommon.get() );
+        Pgm().GetApiServer().DeregisterHandler( m_apiLibrariesHandler.get() );
+    }
 
     if( ADVANCED_CFG::GetCfg().m_ShowEventCounters )
     {
@@ -784,11 +840,6 @@ PCB_EDIT_FRAME::~PCB_EDIT_FRAME()
     if( drcDlg )
         drcDlg->Close( true );
 
-    wxWindow* ruleEditorDlg = wxWindow::FindWindowByName( DIALOG_DRC_RULE_EDITOR_WINDOW_NAME );
-
-    if( ruleEditorDlg )
-        ruleEditorDlg->Close( true );
-
     // Shutdown all running tools
     if( m_toolManager )
         m_toolManager->ShutdownAllTools();
@@ -803,6 +854,23 @@ PCB_EDIT_FRAME::~PCB_EDIT_FRAME()
     // delete m_netInspectorPanel;
 
     delete m_exportNetlistAction;
+}
+
+
+void PCB_EDIT_FRAME::ToggleConstraintsPanel()
+{
+    wxAuiPaneInfo& pane = m_auimgr.GetPane( ConstraintsPaneName() );
+
+    if( !pane.IsOk() )
+        return;
+
+    bool show = !pane.IsShown();
+    pane.Show( show );
+
+    if( show && m_constraintsPanel )
+        m_constraintsPanel->RefreshList();
+
+    m_auimgr.Update();
 }
 
 
@@ -835,6 +903,7 @@ void PCB_EDIT_FRAME::SetBoard( BOARD* aBoard, bool aBuildConnectivity, PROGRESS_
 
     PCB_BASE_EDIT_FRAME::SetBoard( aBoard, aReporter );
 
+    aBoard->AddListener( this );
     aBoard->SetProject( &Prj() );
 
     if( aBuildConnectivity )
@@ -877,6 +946,45 @@ void PCB_EDIT_FRAME::redrawNetnames()
 
     KIGFX::VIEW* view = GetCanvas()->GetView();
     BOX2D        viewport = view->GetViewport();
+
+    view->SyncLayerVisibilityCache();   // Required for ViewGetLOD() calls.
+
+    if( view->GetGAL()->HasRetainedScene() )
+    {
+        // Labels sit on the visible part of their track. A track wholly inside both the old and new
+        // view keeps its label, so only the others are repainted, and only on net name layers.
+        const BOX2I before = BOX2ISafe( m_lastNetnamesViewport );
+        const BOX2I now = BOX2ISafe( viewport );
+        BOX2D       reach = viewport;
+
+        view->RepaintLayers(
+                BOX2ISafe( reach.Inflate( pcbIUScale.mmToIU( 2.0 ) ) ),
+                []( int aLayer )
+                {
+                    return IsNetnameLayer( aLayer );
+                },
+                [&]( KIGFX::VIEW_ITEM* aItem, int aLayer )
+                {
+                    PCB_TRACK* track = dynamic_cast<PCB_TRACK*>( aItem );
+
+                    if( !track || track->Type() == PCB_VIA_T )
+                        return false;
+
+                    const double lod = track->ViewGetLOD( aLayer, view );
+
+                    const BOX2I  bbox = track->GetBoundingBox();
+
+                    if( lod < m_lastNetnamesScale && before.Contains( bbox ) && now.Contains( bbox ) )
+                        return false;
+
+                    return lod < view->GetScale();
+                } );
+
+        // Labels are laid out on idle after a zoom's last paint and would otherwise wait for
+        // whatever paints next
+        GetCanvas()->Refresh();
+        return;
+    }
 
     // Inflate to catch most of the track width
     BOX2I_MINMAX clipbox( BOX2ISafe( viewport.Inflate( pcbIUScale.mmToIU( 2.0 ) ) ) );
@@ -978,7 +1086,15 @@ void PCB_EDIT_FRAME::SetPageSettings( const PAGE_INFO& aPageSettings )
                             }
 
                             if( aDep->IsBOARD_ITEM() )
-                                view->Update( aDep, KIGFX::REPAINT );
+                            {
+                                if( PCB_TEXT* text = dynamic_cast<PCB_TEXT*>( aDep ) )
+                                {
+                                    text->ClearRenderCache();
+                                    text->ClearBoundingBoxCache();
+                                }
+
+                                view->Update( aDep, KIGFX::GEOMETRY | KIGFX::REPAINT );
+                            }
                         } );
             }
         }
@@ -1035,11 +1151,14 @@ void PCB_EDIT_FRAME::setupTools()
     m_toolManager->RegisterTool( new PCB_VIEWER_TOOLS );
     m_toolManager->RegisterTool( new CONVERT_TOOL );
     m_toolManager->RegisterTool( new PCB_GROUP_TOOL );
+    m_toolManager->RegisterTool( new CONSTRAINT_EDIT_TOOL );
     m_toolManager->RegisterTool( new GENERATOR_TOOL );
+    m_toolManager->RegisterTool( new VIA_STITCH_TOOL );
     m_toolManager->RegisterTool( new PROPERTIES_TOOL );
     m_toolManager->RegisterTool( new MULTICHANNEL_TOOL );
+    m_toolManager->RegisterTool( new MATCH_PROPERTIES_TOOL );
+    m_toolManager->RegisterTool( new GRAPHIC_EDIT_TOOL );
     m_toolManager->RegisterTool( new EMBED_TOOL );
-    m_toolManager->RegisterTool( new DRC_RULE_EDITOR_TOOL );
     m_toolManager->RegisterTool( new DIFF_PHASE_SKEW_TOOL );
     m_toolManager->InitTools();
 
@@ -1077,6 +1196,12 @@ void PCB_EDIT_FRAME::setupUIConditions()
                 return GetUndoCommandCount() > 0;
             };
 
+    auto hasEmbedded3DModels =
+            [this]( const SELECTION& aSel )
+            {
+                return EMBEDDED_MODEL_EXTRACTOR::HasEmbeddedModels( *GetBoard() );
+            };
+
     auto groupWithDesignBlockLink =
             [] ( const SELECTION& aSel )
             {
@@ -1091,7 +1216,7 @@ void PCB_EDIT_FRAME::setupUIConditions()
                 return group->HasDesignBlockLink();
             };
 
-    wxASSERT( mgr );
+    wxCHECK2( mgr, return );
 
 #define ENABLE( x ) ACTION_CONDITIONS().Enable( x )
 #define CHECK( x )  ACTION_CONDITIONS().Check( x )
@@ -1113,6 +1238,26 @@ void PCB_EDIT_FRAME::setupUIConditions()
     mgr->SetConditions( ACTIONS::unselectAll,  ENABLE( cond.HasItems() ) );
     mgr->SetConditions( ACTIONS::doDelete,     ENABLE( cond.HasItems() ) );
     mgr->SetConditions( ACTIONS::duplicate,    ENABLE( cond.HasItems() ) );
+
+    // Keep immediate-mode dispatch alive while a tool is mid-edit on an empty board, where
+    // HasItems() is still false but an item is under construction under the cursor.
+    auto hasElements =
+            [ this ] ( const SELECTION& aSel )
+            {
+                return GetBoard() &&
+                        ( !GetBoard()->IsEmpty() || !SELECTION_CONDITIONS::Idle( aSel ) );
+            };
+
+    mgr->SetConditions( PCB_ACTIONS::rotateCw,
+                        ENABLE( SELECTION_CONDITIONS::NotEmpty ).HotkeyEnable( hasElements ) );
+    mgr->SetConditions( PCB_ACTIONS::rotateCcw,
+                        ENABLE( SELECTION_CONDITIONS::NotEmpty ).HotkeyEnable( hasElements ) );
+    mgr->SetConditions( PCB_ACTIONS::mirrorH,
+                        ENABLE( SELECTION_CONDITIONS::NotEmpty ).HotkeyEnable( hasElements ) );
+    mgr->SetConditions( PCB_ACTIONS::mirrorV,
+                        ENABLE( SELECTION_CONDITIONS::NotEmpty ).HotkeyEnable( hasElements ) );
+    mgr->SetConditions( PCB_ACTIONS::mirrorInteractive,
+                        ENABLE( SELECTION_CONDITIONS::NotEmpty ).HotkeyEnable( hasElements ) );
 
     static const std::vector<KICAD_T> groupTypes = { PCB_GROUP_T, PCB_GENERATOR_T };
 
@@ -1152,12 +1297,14 @@ void PCB_EDIT_FRAME::setupUIConditions()
 
     mgr->SetConditions( ACTIONS::toggleBoundingBoxes, CHECK( cond.BoundingBoxes() ) );
 
-    auto hasElements =
-            [ this ] ( const SELECTION& aSel )
+    auto autoConstraintsCond =
+            []( const SELECTION& )
             {
-                return GetBoard() &&
-                        ( !GetBoard()->IsEmpty() || !SELECTION_CONDITIONS::Idle( aSel ) );
+                PCBNEW_SETTINGS* cfg = GetAppSettings<PCBNEW_SETTINGS>( "pcbnew" );
+                return cfg && cfg->m_AutoConstraints;
             };
+
+    mgr->SetConditions( PCB_ACTIONS::toggleAutoConstraints, CHECK( autoConstraintsCond ) );
 
     auto boardFlippedCond =
             [this]( const SELECTION& )
@@ -1189,10 +1336,22 @@ void PCB_EDIT_FRAME::setupUIConditions()
                 return m_auimgr.GetPane( SearchPaneName() ).IsShown();
             };
 
+    auto constraintsPaneCond =
+            [this] ( const SELECTION& )
+            {
+                return m_auimgr.GetPane( ConstraintsPaneName() ).IsShown();
+            };
+
     auto designBlockCond =
             [ this ] (const SELECTION& aSel )
             {
                 return m_auimgr.GetPane( DesignBlocksPaneName() ).IsShown();
+            };
+
+    auto gitCommitPaneCond =
+            [this] ( const SELECTION& )
+            {
+                return IsGitCommitPaneShown();
             };
 
     auto highContrastCond =
@@ -1218,13 +1377,13 @@ void PCB_EDIT_FRAME::setupUIConditions()
     auto netHighlightCond =
             [this]( const SELECTION& )
             {
-                if( auto* canvas = GetCanvas() )
+                if( PCB_DRAW_PANEL_GAL* canvas = GetCanvas() )
                 {
-                    if( auto* view = canvas->GetView() )
+                    if( KIGFX::PCB_VIEW* view = canvas->GetView() )
                     {
-                        if( auto* painter = view->GetPainter() )
+                        if( KIGFX::PAINTER* painter = view->GetPainter() )
                         {
-                            if( auto* settings = painter->GetSettings() )
+                            if( RENDER_SETTINGS* settings = painter->GetSettings() )
                                 return !settings->GetHighlightNetCodes().empty();
                         }
                     }
@@ -1250,7 +1409,9 @@ void PCB_EDIT_FRAME::setupUIConditions()
     mgr->SetConditions( ACTIONS::showProperties,           CHECK( propertiesCond ) );
     mgr->SetConditions( PCB_ACTIONS::showNetInspector,     CHECK( netInspectorCond ) );
     mgr->SetConditions( PCB_ACTIONS::showSearch,           CHECK( searchPaneCond ) );
+    mgr->SetConditions( PCB_ACTIONS::showConstraintsPanel, CHECK( constraintsPaneCond ) );
     mgr->SetConditions( PCB_ACTIONS::showDesignBlockPanel, CHECK( designBlockCond ) );
+    mgr->SetConditions( ACTIONS::showGitCommitPane,        CHECK( gitCommitPaneCond ) );
 
     mgr->SetConditions( PCB_ACTIONS::saveBoardAsDesignBlock,     ENABLE( hasElements ) );
     mgr->SetConditions( PCB_ACTIONS::saveSelectionAsDesignBlock, ENABLE( SELECTION_CONDITIONS::NotEmpty ) );
@@ -1328,6 +1489,24 @@ void PCB_EDIT_FRAME::setupUIConditions()
                 return false;
             };
 
+    auto connectedOrFootprintCond =
+            [] ( const SELECTION& aSel )
+            {
+                if( aSel.Empty() )
+                    return false;
+
+                for( EDA_ITEM* item : aSel )
+                {
+                    if( item->Type() == PCB_FOOTPRINT_T )
+                        continue;
+
+                    if( !dynamic_cast<BOARD_CONNECTED_ITEM*>( item ) )
+                        return false;
+                }
+
+                return true;
+            };
+
     mgr->SetConditions( PCB_ACTIONS::showNetInRatsnest,     ENABLE( haveNetCond ) );
     mgr->SetConditions( PCB_ACTIONS::hideNetInRatsnest,     ENABLE( haveNetCond ) );
     mgr->SetConditions( PCB_ACTIONS::highlightNet,          ENABLE( SELECTION_CONDITIONS::ShowAlways ) );
@@ -1342,6 +1521,7 @@ void PCB_EDIT_FRAME::setupUIConditions()
     mgr->SetConditions( PCB_ACTIONS::selectNet,         ENABLE( SELECTION_CONDITIONS::OnlyTypes( trackTypes ) ) );
     mgr->SetConditions( PCB_ACTIONS::deselectNet,       ENABLE( SELECTION_CONDITIONS::OnlyTypes( trackTypes ) ) );
     mgr->SetConditions( PCB_ACTIONS::selectUnconnected, ENABLE( SELECTION_CONDITIONS::OnlyTypes( padOwnerTypes ) ) );
+    mgr->SetConditions( PCB_ACTIONS::grabUnconnected,   ENABLE( connectedOrFootprintCond ) );
     mgr->SetConditions( PCB_ACTIONS::selectSameSheet,   ENABLE( SELECTION_CONDITIONS::OnlyTypes( footprintTypes ) ) );
     mgr->SetConditions( PCB_ACTIONS::selectOnSchematic, ENABLE( SELECTION_CONDITIONS::HasTypes( crossProbeTypes ) ) );
 
@@ -1356,6 +1536,7 @@ void PCB_EDIT_FRAME::setupUIConditions()
     mgr->SetConditions( PCB_ACTIONS::drawZoneCutout,  ENABLE( singleZoneCond ) );
     mgr->SetConditions( PCB_ACTIONS::drawSimilarZone, ENABLE( singleZoneCond ) );
     mgr->SetConditions( PCB_ACTIONS::zoneMerge,       ENABLE( zoneMergeCond ) );
+    mgr->SetConditions( PCB_ACTIONS::extract3DModels, ENABLE( hasEmbedded3DModels ) );
 
     mgr->SetConditions( ACTIONS::selectSetRect,       CHECK( cond.CurrentTool( ACTIONS::selectionTool ) ) );
     mgr->SetConditions( ACTIONS::selectSetLasso,      CHECK( cond.CurrentTool( ACTIONS::selectionTool ) ) );
@@ -1391,6 +1572,7 @@ void PCB_EDIT_FRAME::setupUIConditions()
     CURRENT_EDIT_TOOL( PCB_ACTIONS::tuneSkew );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::showDiffPhaseSkew );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::drawVia );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::placeViaStack );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::drawZone );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::drawRuleArea );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::drawLine );
@@ -1399,6 +1581,7 @@ void PCB_EDIT_FRAME::setupUIConditions()
     CURRENT_EDIT_TOOL( PCB_ACTIONS::drawEllipse );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::drawEllipseArc );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::drawArc );
+    setArcModeConditions( PCB_ACTIONS::drawArc, isDRCIdle );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::drawPolygon );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::drawBezier );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::placePoint );
@@ -1414,6 +1597,26 @@ void PCB_EDIT_FRAME::setupUIConditions()
     CURRENT_EDIT_TOOL( PCB_ACTIONS::drillOrigin );
     CURRENT_EDIT_TOOL( ACTIONS::gridSetOrigin );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::createArray );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::placeSubGrid );
+
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintCoincident );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintPointOnLine );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintMidpoint );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintSymmetric );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintFixedPosition );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintParallel );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintPerpendicular );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintCollinear );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintHorizontal );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintVertical );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintTangent );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintEqualLength );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintEqualRadius );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintConcentric );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintFixedLength );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintFixedRadius );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintArcAngle );
+    CURRENT_EDIT_TOOL( PCB_ACTIONS::addConstraintAngular );
 
     CURRENT_EDIT_TOOL( PCB_ACTIONS::microwaveCreateLine );
     CURRENT_EDIT_TOOL( PCB_ACTIONS::microwaveCreateGap );
@@ -1441,9 +1644,15 @@ void PCB_EDIT_FRAME::OnQuit( wxCommandEvent& event )
 
 void PCB_EDIT_FRAME::ResolveDRCExclusions( bool aCreateMarkers )
 {
+    addExclusionMarkers( GetBoard()->ResolveDRCExclusions( aCreateMarkers ) );
+}
+
+
+void PCB_EDIT_FRAME::addExclusionMarkers( const std::vector<PCB_MARKER*>& aMarkers )
+{
     BOARD_COMMIT commit( this );
 
-    for( PCB_MARKER* marker : GetBoard()->ResolveDRCExclusions( aCreateMarkers ) )
+    for( PCB_MARKER* marker : aMarkers )
     {
         if( marker->GetMarkerType() == MARKER_BASE::MARKER_DRAWING_SHEET )
             marker->GetRCItem()->SetItems( GetCanvas()->GetDrawingSheet() );
@@ -1466,12 +1675,8 @@ void PCB_EDIT_FRAME::ResolveDRCExclusions( bool aCreateMarkers )
 bool PCB_EDIT_FRAME::canCloseWindow( wxCloseEvent& aEvent )
 {
     // Shutdown blocks must be determined and vetoed as early as possible
-    if( KIPLATFORM::APP::SupportsShutdownBlockReason()
-            && aEvent.GetId() == wxEVT_QUERY_END_SESSION
-            && IsContentModified() )
-    {
+    if( isBlockableSessionEnd() && IsContentModified() )
         return false;
-    }
 
     ZONE_FILLER_TOOL* zoneFillerTool = m_toolManager->GetTool<ZONE_FILLER_TOOL>();
 
@@ -1486,38 +1691,60 @@ bool PCB_EDIT_FRAME::canCloseWindow( wxCloseEvent& aEvent )
     }
 
     // Don't allow closing while the modal footprint chooser is open
-    auto* chooser = (FOOTPRINT_CHOOSER_FRAME*) Kiway().Player( FRAME_FOOTPRINT_CHOOSER, false );
+    // Use C-style cast due to Mac's inability to dynamic cast between compile modules
+    FOOTPRINT_CHOOSER_FRAME* chooser = (FOOTPRINT_CHOOSER_FRAME*) Kiway().Player( FRAME_FOOTPRINT_CHOOSER, false );
 
     if( chooser && chooser->IsModal() ) // Can close footprint chooser?
         return false;
 
     if( Kiface().IsSingle() )
     {
-        auto* fpEditor = (FOOTPRINT_EDIT_FRAME*) Kiway().Player( FRAME_FOOTPRINT_EDITOR, false );
+        // Use C-style cast due to Mac's inability to dynamic cast between compile modules
+        FOOTPRINT_EDIT_FRAME* fpEditor = (FOOTPRINT_EDIT_FRAME*) Kiway().Player( FRAME_FOOTPRINT_EDITOR, false );
 
-        if( fpEditor && !fpEditor->Close() )   // Can close footprint editor?
-            return false;
+        if( fpEditor )
+        {
+            bool cancel = !fpEditor->Close();   // Can close footprint editor?
 
-        auto* fpViewer = (FOOTPRINT_VIEWER_FRAME*) Kiway().Player( FRAME_FOOTPRINT_VIEWER, false );
+            // If fp editor had unsaved changes it will have been fronted.  Bring board editor back to front.
+            Raise();
+
+            if( cancel )
+                return false;
+        }
+
+        // Use C-style cast due to Mac's inability to dynamic cast between compile modules
+        FOOTPRINT_VIEWER_FRAME* fpViewer = (FOOTPRINT_VIEWER_FRAME*) Kiway().Player( FRAME_FOOTPRINT_VIEWER, false );
 
         if( fpViewer && !fpViewer->Close() )   // Can close footprint viewer?
             return false;
     }
     else
     {
-        auto* fpEditor = (FOOTPRINT_EDIT_FRAME*) Kiway().Player( FRAME_FOOTPRINT_EDITOR, false );
+        // Use C-style cast due to Mac's inability to dynamic cast between compile modules
+        FOOTPRINT_EDIT_FRAME* fpEditor = (FOOTPRINT_EDIT_FRAME*) Kiway().Player( FRAME_FOOTPRINT_EDITOR, false );
 
-        if( fpEditor && fpEditor->IsCurrentFPFromBoard() )
+        if( fpEditor )
         {
-            if( !fpEditor->CanCloseFPFromBoard( true ) )
+            bool cancel = !fpEditor->HandleUnsavedChanges( true );
+
+            // If fp editor had unsaved changes it will have been fronted.  Bring board editor back to front.
+            Raise();
+
+            if( cancel )
                 return false;
         }
     }
+
+    if( !CloseFootprintFieldsTableDialog() )
+        return false;
 
     if( IsContentModified() )
     {
         wxFileName fileName = GetBoard()->GetFileName();
         wxString msg = _( "Save changes to '%s' before closing?" );
+
+        wxSafeYield( this, true );      // Allow frame to come to front before showing "Save Changes?"
 
         if( !HandleUnsavedChanges( this, wxString::Format( msg, fileName.GetFullName() ),
                                    [&]() -> bool
@@ -1562,23 +1789,17 @@ void PCB_EDIT_FRAME::doCloseWindow()
 
     GetCanvas()->StopDrawing();
 
-#ifdef KICAD_IPC_API
     Pgm().GetApiServer().DeregisterHandler( m_apiHandler.get() );
     wxTheApp->Unbind( EDA_EVT_PLUGIN_AVAILABILITY_CHANGED, &PCB_EDIT_FRAME::onPluginAvailabilityChanged, this );
-#endif
 
     // Clean up mode-less dialogs.
     Unbind( EDA_EVT_CLOSE_DIALOG_BOOK_REPORTER, &PCB_EDIT_FRAME::onCloseModelessBookReporterDialogs, this );
+    Unbind( EDA_EVT_CLOSE_DIALOG_FOOTPRINT_FIELDS_TABLE, &PCB_EDIT_FRAME::onCloseFootprintFieldsTableDialog, this );
 
     wxWindow* drcDlg = wxWindow::FindWindowByName( DIALOG_DRC_WINDOW_NAME );
 
     if( drcDlg )
         drcDlg->Close( true );
-
-    wxWindow* ruleEditorDlg = wxWindow::FindWindowByName( DIALOG_DRC_RULE_EDITOR_WINDOW_NAME );
-
-    if( ruleEditorDlg )
-        ruleEditorDlg->Close( true );
 
     if( m_findDialog )
     {
@@ -1616,9 +1837,15 @@ void PCB_EDIT_FRAME::doCloseWindow()
         m_footprintDiffDlg = nullptr;
     }
 
-    // Delete the auto save file if it exists.  Only sweep when the board was actually
-    // dirtied in this session; otherwise an existing autosave is a previous-session
-    // leftover the user explicitly deferred in the recovery dialog.
+    if( m_footprintFieldsTableDialog )
+    {
+        m_footprintFieldsTableDialog->Destroy();
+        m_footprintFieldsTableDialog = nullptr;
+    }
+
+    // Delete the auto save file if it exists.  Only sweep when the board was actually dirtied in this session;
+    // otherwise an existing autosave is a previous-session leftover the user explicitly deferred in the recovery
+    // dialog.
     if( !Prj().IsNullProject() && GetBoard() && IsContentModified() )
     {
         Kiway().LocalHistory().RemoveAutosaveFiles( Prj().GetProjectPath(), { GetBoard()->GetFileName() } );
@@ -1635,9 +1862,8 @@ void PCB_EDIT_FRAME::doCloseWindow()
         wxLogTrace( traceAutoSave, wxT( "Skipping auto-save of migrated local settings" ) );
     }
 
-    // Do not show the layer manager during closing to avoid flicker
-    // on some platforms (Windows) that generate useless redraw of items in
-    // the Layer Manager
+    // Do not show the layer manager during closing to avoid flicker on some platforms (Windows) that
+    // generate useless redraw of items in the Layer Manager
     if( m_ShowLayerManagerTools )
     {
         m_auimgr.GetPane( wxS( "LayersManager" ) ).Show( false );
@@ -1647,12 +1873,11 @@ void PCB_EDIT_FRAME::doCloseWindow()
     // Unlink the old project if needed
     GetBoard()->ClearProject();
 
-    // Delete board structs and undo/redo lists, to avoid crash on exit
-    // when deleting some structs (mainly in undo/redo lists) too late
+    // Delete board structs and undo/redo lists, to avoid crash on exit when deleting some structs
+    // (mainly in undo/redo lists) too late
     Clear_Pcb( false, true );
 
-    // do not show the window because ScreenPcb will be deleted and we do not
-    // want any paint event
+    // do not show the window because ScreenPcb will be deleted and we do not want any paint event
     Show( false );
 
     PCB_BASE_EDIT_FRAME::doCloseWindow();
@@ -1663,6 +1888,32 @@ void PCB_EDIT_FRAME::ActivateGalCanvas()
 {
     PCB_BASE_EDIT_FRAME::ActivateGalCanvas();
     GetCanvas()->UpdateColors();
+    GetCanvas()->Refresh();
+}
+
+
+void PCB_EDIT_FRAME::RefreshDrillSymbols( int aUpdateFlags )
+{
+    BOARD*       board = GetBoard();
+    KIGFX::VIEW* view = GetCanvas()->GetView();
+
+    board->RefreshDrillSymbolLayers();
+
+    for( PCB_TRACK* track : board->Tracks() )
+    {
+        if( track->Type() == PCB_VIA_T )
+            view->Update( track, aUpdateFlags );
+    }
+
+    for( FOOTPRINT* footprint : board->Footprints() )
+    {
+        for( PAD* pad : footprint->Pads() )
+        {
+            if( pad->HasHole() )
+                view->Update( pad, aUpdateFlags );
+        }
+    }
+
     GetCanvas()->Refresh();
 }
 
@@ -1698,95 +1949,150 @@ void PCB_EDIT_FRAME::ShowBoardSetupDialog( const wxString& aInitialPage, wxWindo
     // QuasiModal required for Scintilla auto-complete
     if( dlg.ShowQuasiModal() == wxID_OK )
     {
-        // Note: We must synchronise time domain properties before nets and classes, otherwise the updates
-        // called by the board listener events are using stale data
-        GetBoard()->SynchronizeTuningProfileProperties();
-        GetBoard()->SynchronizeNetsAndNetClasses( true );
-
-        if( !GetBoard()->SynchronizeComponentClasses( std::unordered_set<wxString>() ) )
-        {
-            m_infoBar->RemoveAllButtons();
-            m_infoBar->AddCloseButton();
-            m_infoBar->ShowMessage( _( "Could not load component class assignment rules" ),
-                                    wxICON_WARNING, WX_INFOBAR::MESSAGE_TYPE::GENERIC );
-        }
-
         // We don't know if anything was modified, so err on the side of requiring a save
         OnModify();
 
         Kiway().CommonSettingsChanged( TEXTVARS_CHANGED );
-
-        Prj().IncrementTextVarsTicker();
-        Prj().IncrementNetclassesTicker();
-
-        // CROSS_REF keys deliberately excluded — those are driven by per-item
-        // BOARD_COMMIT changes.
-        if( BOARD_TEXT_VAR_ADAPTER* adapter = GetBoard()->GetTextVarAdapter() )
-            adapter->Tracker().InvalidateProjectScoped();
-
-        PCBNEW_SETTINGS* settings = GetPcbNewSettings();
-        static LSET      maskAndPasteLayers = LSET( { F_Mask, F_Paste, B_Mask, B_Paste } );
-
-        GetCanvas()->GetView()->UpdateAllItemsConditionally(
-                [&]( KIGFX::VIEW_ITEM* aItem ) -> int
-                {
-                    int flags = 0;
-
-                    if( !aItem->IsBOARD_ITEM() )
-                        return flags;
-
-                    BOARD_ITEM* item = static_cast<BOARD_ITEM*>( aItem );
-
-                    if( item->Type() == PCB_VIA_T || item->Type() == PCB_PAD_T )
-                    {
-                        // Note: KIGFX::REPAINT isn't enough for things that go from invisible
-                        // to visible as they won't be found in the view layer's itemset for
-                        // re-painting.
-                        if( ( GetBoard()->GetVisibleLayers() & maskAndPasteLayers ).any() )
-                            flags |= KIGFX::ALL;
-                    }
-
-                    if( item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T || item->Type() == PCB_VIA_T )
-                    {
-                        if( settings->m_Display.m_TrackClearance == SHOW_WITH_VIA_ALWAYS )
-                            flags |= KIGFX::REPAINT;
-                    }
-
-                    if( item->Type() == PCB_PAD_T )
-                    {
-                        if( settings->m_Display.m_PadClearance )
-                            flags |= KIGFX::REPAINT;
-                    }
-
-                    if( EDA_TEXT* text = dynamic_cast<EDA_TEXT*>( aItem ) )
-                    {
-                        if( text->HasTextVars() )
-                        {
-                            text->ClearRenderCache();
-                            text->ClearBoundingBoxCache();
-                            flags |= KIGFX::GEOMETRY | KIGFX::REPAINT;
-                        }
-                    }
-
-                    return flags;
-                } );
-
-        GetCanvas()->Refresh();
-
-        UpdateUserInterface();
-        ReCreateAuxiliaryToolbar();
-        m_toolManager->ResetTools( TOOL_BASE::MODEL_RELOAD );
-
-        //this event causes the routing tool to reload its design rules information
-        TOOL_EVENT toolEvent( TC_COMMAND, TA_MODEL_CHANGE, AS_ACTIVE );
-        toolEvent.SetHasPosition( false );
-        m_toolManager->ProcessEvent( toolEvent );
+        RefreshProjectSettings();
     }
 
     GetCanvas()->SetFocus();
 
     // Reset m_boardSetupDlg after the dialog is closed
     m_boardSetupDlg = nullptr;
+}
+
+
+void PCB_EDIT_FRAME::RefreshProjectSettings()
+{
+    // Note: We must synchronise time domain properties before nets and classes, otherwise the updates
+    // called by the board listener events are using stale data
+    GetBoard()->SynchronizeTuningProfileProperties();
+    GetBoard()->SynchronizeNetsAndNetClasses( true );
+
+    if( !GetBoard()->SynchronizeComponentClasses( std::unordered_set<wxString>() ) )
+    {
+        m_infoBar->RemoveAllButtons();
+        m_infoBar->AddCloseButton();
+        m_infoBar->ShowMessage( _( "Could not load component class assignment rules" ), wxICON_WARNING,
+                                WX_INFOBAR::MESSAGE_TYPE::GENERIC );
+    }
+
+    // Text variables resolve through the board's own copy of them before the project's
+    GetBoard()->SynchronizeProperties();
+
+    Prj().IncrementTextVarsTicker();
+    Prj().IncrementNetclassesTicker();
+
+    // CROSS_REF keys deliberately excluded — those are driven by per-item
+    // BOARD_COMMIT changes.
+    if( BOARD_TEXT_VAR_ADAPTER* adapter = GetBoard()->GetTextVarAdapter() )
+        adapter->Tracker().InvalidateProjectScoped();
+
+    PCBNEW_SETTINGS* settings = GetPcbNewSettings();
+    static LSET      maskAndPasteLayers = LSET( { F_Mask, F_Paste, B_Mask, B_Paste } );
+
+    GetCanvas()->GetView()->UpdateAllItemsConditionally(
+            [&]( KIGFX::VIEW_ITEM* aItem ) -> int
+            {
+                int flags = 0;
+
+                if( !aItem->IsBOARD_ITEM() )
+                    return flags;
+
+                BOARD_ITEM* item = static_cast<BOARD_ITEM*>( aItem );
+
+                if( item->Type() == PCB_VIA_T || item->Type() == PCB_PAD_T )
+                {
+                    // Note: KIGFX::REPAINT isn't enough for things that go from invisible
+                    // to visible as they won't be found in the view layer's itemset for
+                    // re-painting.
+                    if( ( GetBoard()->GetVisibleLayers() & maskAndPasteLayers ).any() )
+                        flags |= KIGFX::ALL;
+                }
+
+                if( item->Type() == PCB_TRACE_T || item->Type() == PCB_ARC_T || item->Type() == PCB_VIA_T )
+                {
+                    if( settings->m_Display.m_TrackClearance == SHOW_WITH_VIA_ALWAYS )
+                        flags |= KIGFX::REPAINT;
+                }
+
+                if( item->Type() == PCB_PAD_T )
+                {
+                    if( settings->m_ViewersDisplay.m_PadClearance )
+                        flags |= KIGFX::REPAINT;
+                }
+
+                if( EDA_TEXT* text = dynamic_cast<EDA_TEXT*>( aItem ) )
+                {
+                    if( text->HasTextVars() )
+                    {
+                        text->ClearRenderCache();
+                        text->ClearBoundingBoxCache();
+                        flags |= KIGFX::GEOMETRY | KIGFX::REPAINT;
+                    }
+                }
+
+                return flags;
+            } );
+
+    GetCanvas()->Refresh();
+
+    UpdateUserInterface();
+    ReCreateAuxiliaryToolbar();
+    // Before the model change, which makes the router reload its rules from the engine
+    recompileDesignRules();
+    m_toolManager->ResetTools( TOOL_BASE::MODEL_RELOAD );
+
+    //this event causes the routing tool to reload its design rules information
+    TOOL_EVENT toolEvent( TC_COMMAND, TA_MODEL_CHANGE, AS_ACTIVE );
+    toolEvent.SetHasPosition( false );
+    m_toolManager->ProcessEvent( toolEvent );
+}
+
+
+void PCB_EDIT_FRAME::ReloadProjectFileSettings()
+{
+    // Everything this frame copied from the project file and would write back on save or close
+    ApplyProjectFileSettings();
+    LoadDrawingSheet();
+
+    LAYER_PAIR current = m_layerPairSettings->GetCurrentLayerPair();
+    m_layerPairSettings->SetLayerPairs( Prj().GetProjectFile().m_LayerPairInfos );
+    m_layerPairSettings->SetCurrentLayerPair( current );
+
+    if( EDA_3D_VIEWER_FRAME* viewer = GetOur3DViewerFrame() )
+        viewer->ApplyProjectFileSettings();
+
+    std::vector<PCB_MARKER*> stale;
+    std::vector<PCB_MARKER*> created = GetBoard()->ReloadDRCExclusions( stale );
+
+    if( !stale.empty() )
+    {
+        m_toolManager->RunAction( ACTIONS::selectionClear );
+
+        std::unordered_set<const EDA_ITEM*> freed( stale.begin(), stale.end() );
+        m_undoList.ForgetItems( freed );
+        m_redoList.ForgetItems( freed );
+    }
+
+    for( PCB_MARKER* marker : stale )
+    {
+        GetCanvas()->GetView()->Remove( marker );
+        GetBoard()->Delete( marker );
+    }
+
+    addExclusionMarkers( created );
+
+    // The dialog lists marker pointers, some of which were just deleted
+    if( DIALOG_DRC* drcDialog = m_toolManager->GetTool<DRC_TOOL>()->GetDRCDialog() )
+        drcDialog->UpdateData();
+
+    RefreshProjectSettings();
+
+    // Net colors and the drawing sheet reach every item, not just the ones the refresh picks
+    GetCanvas()->GetView()->UpdateAllItems( KIGFX::ALL );
+    GetCanvas()->Refresh();
 }
 
 
@@ -1801,7 +2107,7 @@ void PCB_EDIT_FRAME::LoadSettings( APP_SETTINGS_BASE* aCfg )
     PCB_BASE_FRAME::LoadSettings( aCfg );
 
     PCBNEW_SETTINGS* cfg = dynamic_cast<PCBNEW_SETTINGS*>( aCfg );
-    wxASSERT( cfg );
+    wxCHECK2( cfg, return );
 
     if( cfg )
     {
@@ -1817,7 +2123,7 @@ void PCB_EDIT_FRAME::SaveSettings( APP_SETTINGS_BASE* aCfg )
     PCB_BASE_FRAME::SaveSettings( aCfg );
 
     PCBNEW_SETTINGS* cfg = dynamic_cast<PCBNEW_SETTINGS*>( aCfg );
-    wxASSERT( cfg );
+    wxCHECK2( cfg, return );
 
     if( cfg )
     {
@@ -1839,6 +2145,8 @@ void PCB_EDIT_FRAME::SaveSettings( APP_SETTINGS_BASE* aCfg )
         cfg->m_AuiPanels.search_panel_width = m_searchPane->GetSize().x;
         cfg->m_AuiPanels.search_panel_dock_direction = searchPaneInfo.dock_direction;
 
+        cfg->m_AuiPanels.show_git_commit_pane = m_auimgr.GetPane( GitCommitPaneName() ).IsShown();
+
         if( m_netInspectorPanel )
         {
             wxAuiPaneInfo& netInspectorhPaneInfo = m_auimgr.GetPane( NetInspectorPanelName() );
@@ -1858,7 +2166,9 @@ void PCB_EDIT_FRAME::SaveSettings( APP_SETTINGS_BASE* aCfg )
         cfg->m_AuiPanels.design_blocks_show = designBlocksPane.IsShown();
 
         if( designBlocksPane.IsDocked() )
+        {
             cfg->m_AuiPanels.design_blocks_panel_docked_width = m_designBlocksPane->GetSize().x;
+        }
         else
         {
             cfg->m_AuiPanels.design_blocks_panel_float_height = designBlocksPane.floating_size.y;
@@ -1905,7 +2215,11 @@ void PCB_EDIT_FRAME::SetActiveLayer( PCB_LAYER_ID aLayer, bool aForceRedraw )
 
     m_toolManager->PostAction( PCB_ACTIONS::layerChanged );  // notify other tools
     GetCanvas()->SetFocus();                                // allow capture of hotkeys
-    GetCanvas()->SetHighContrastLayer( aLayer );
+
+    if( aForceRedraw )
+        GetCanvas()->SetHighContrastLayer( aLayer );
+    else
+        GetCanvas()->ChangeHighContrastLayer( aLayer );
 
     /*
     * Only show pad, via and track clearances when a copper layer is active
@@ -1921,13 +2235,14 @@ void PCB_EDIT_FRAME::SetActiveLayer( PCB_LAYER_ID aLayer, bool aForceRedraw )
     * have their own set of independent clearance layers to allow track clearance
     * to be shown for more layers.
     */
-    const auto getClearanceLayerForActive = []( PCB_LAYER_ID aActiveLayer ) -> std::optional<int>
-    {
-        if( IsCopperLayer( aActiveLayer ) )
-            return CLEARANCE_LAYER_FOR( aActiveLayer );
+    const auto getClearanceLayerForActive =
+            []( PCB_LAYER_ID aActiveLayer ) -> std::optional<int>
+            {
+                if( IsCopperLayer( aActiveLayer ) )
+                    return CLEARANCE_LAYER_FOR( aActiveLayer );
 
-        return std::nullopt;
-    };
+                return std::nullopt;
+            };
 
     if( std::optional<int> oldClearanceLayer = getClearanceLayerForActive( oldLayer ) )
         GetCanvas()->GetView()->SetLayerVisible( *oldClearanceLayer, false );
@@ -1935,59 +2250,24 @@ void PCB_EDIT_FRAME::SetActiveLayer( PCB_LAYER_ID aLayer, bool aForceRedraw )
     if( std::optional<int> newClearanceLayer = getClearanceLayerForActive( aLayer ) )
         GetCanvas()->GetView()->SetLayerVisible( *newClearanceLayer, true );
 
-    GetCanvas()->GetView()->UpdateAllItemsConditionally(
-            [&]( KIGFX::VIEW_ITEM* aItem ) -> int
-            {
-                if( !aItem->IsBOARD_ITEM() )
-                    return 0;
+    // per-layer view groups already hold each layer geometry so an active-layer change needs no
+    // re-tessellation just clearance visibility above and the recolour in SetHighContrastLayer
 
-                BOARD_ITEM* item = static_cast<BOARD_ITEM*>( aItem );
-
-                // Note: KIGFX::REPAINT isn't enough for things that go from invisible to visible
-                // as they won't be found in the view layer's itemset for re-painting.
-                if( GetDisplayOptions().m_ContrastModeDisplay == HIGH_CONTRAST_MODE::HIDDEN )
-                {
-                    if( item->IsOnLayer( oldLayer ) || item->IsOnLayer( aLayer ) )
-                        return KIGFX::ALL;
-                }
-
-                if( item->Type() == PCB_VIA_T )
-                {
-                    PCB_VIA* via = static_cast<PCB_VIA*>( item );
-
-                    // Vias on a restricted layer set must be redrawn when the active layer
-                    // is changed
-                    if( via->GetViaType() == VIATYPE::BLIND
-                            || via->GetViaType() == VIATYPE::BURIED
-                            || via->GetViaType() == VIATYPE::MICROVIA )
-                    {
-                        return KIGFX::REPAINT;
-                    }
-
-                    if( via->GetRemoveUnconnected() )
-                        return KIGFX::ALL;
-                }
-                else if( item->Type() == PCB_PAD_T )
-                {
-                    PAD* pad = static_cast<PAD*>( item );
-
-                    if( pad->GetRemoveUnconnected() )
-                        return KIGFX::ALL;
-                }
-
-                return 0;
-            } );
-
-    GetCanvas()->Refresh();
+    // idle refresh coalesces mashed hotkeys into one repaint forced redraws stay immediate
+    if( aForceRedraw )
+        GetCanvas()->Refresh();
+    else
+        GetCanvas()->RequestRefresh();
 }
 
 
 void PCB_EDIT_FRAME::OnBoardLoaded()
 {
-    wxFileName fn( GetBoard()->GetFileName() );
+    std::string sheetPath;
+    Kiway().ExpressMail( FRAME_SCH, MAIL_SCH_GET_CURRENT_SHEET, sheetPath, this );
+    SetLastSchematicSheetPath( KIID_PATH( wxString::FromUTF8( sheetPath ) ) );
 
-    if( !Prj().IsNullProject() )
-        Kiway().LocalHistory().Init( Prj().GetProjectPath() );
+    wxFileName fn( GetBoard()->GetFileName() );
 
     ENUM_MAP<PCB_LAYER_ID>& layerEnum = ENUM_MAP<PCB_LAYER_ID>::Instance();
 
@@ -2007,7 +2287,7 @@ void PCB_EDIT_FRAME::OnBoardLoaded()
 
     try
     {
-        drcTool->GetDRCEngine()->InitEngine( GetDesignRulesPath() );
+        drcTool->GetDRCEngine()->InitEngine( GetBoard()->GetDesignRulesPath() );
     }
     catch( PARSE_ERROR& )
     {
@@ -2028,21 +2308,18 @@ void PCB_EDIT_FRAME::OnBoardLoaded()
         // STEP sibling.  Leaves ambiguous cases for the infobar below.
         DIALOG_MIGRATE_3D_MODELS::AutoMigrateByFilename( this );
 
-        const int unresolved = DIALOG_MIGRATE_3D_MODELS::CountUnresolvedWrlReferences( this );
-
-        if( unresolved > 0 )
+        if( int unresolved = DIALOG_MIGRATE_3D_MODELS::CountUnresolvedWrlReferences( this ) )
         {
-            wxString msg = wxString::Format( wxPLURAL( "%d WRL 3D model could not be matched "
-                                                       "to an equivalent STEP model.",
-                                                       "%d WRL 3D models could not be matched "
-                                                       "to equivalent STEP models.",
-                                                       unresolved ),
-                                             unresolved );
+            wxString msg = _( "WRL 3D model could not be matched to equivalent STEP model." );
 
-            wxHyperlinkCtrl* link = new wxHyperlinkCtrl( m_loadNoticeInfoBar, wxID_ANY,
-                                                         _( "Show options" ), wxEmptyString );
+            if( unresolved > 1 )
+            {
+                msg = wxString::Format( _( "%d WRL 3D models could not be matched to equivalent STEP models." ),
+                                        unresolved );
+            }
 
-            link->Bind( wxEVT_COMMAND_HYPERLINK, std::function<void( wxHyperlinkEvent& )>(
+            m_loadNoticeInfoBar->RemoveAllButtons();
+            m_loadNoticeInfoBar->AddLink( _( "Show options" ),
                     [this]( wxHyperlinkEvent& )
                     {
                         DIALOG_MIGRATE_3D_MODELS dlg( this );
@@ -2052,10 +2329,7 @@ void PCB_EDIT_FRAME::OnBoardLoaded()
                         // otherwise leave it so the user can try again.
                         if( DIALOG_MIGRATE_3D_MODELS::CountUnresolvedWrlReferences( this ) == 0 )
                             m_loadNoticeInfoBar->Dismiss();
-                    } ) );
-
-            m_loadNoticeInfoBar->RemoveAllButtons();
-            m_loadNoticeInfoBar->AddButton( link );
+                    } );
             m_loadNoticeInfoBar->AddCloseButton();
             m_loadNoticeInfoBar->ShowMessageFor( msg, 10000, wxICON_INFORMATION );
         }
@@ -2068,8 +2342,8 @@ void PCB_EDIT_FRAME::OnBoardLoaded()
     {
         m_infoBar->RemoveAllButtons();
         m_infoBar->AddCloseButton();
-        m_infoBar->ShowMessage( _( "Board file is read only." ),
-                                wxICON_WARNING, WX_INFOBAR::MESSAGE_TYPE::OUTDATED_SAVE );
+        m_infoBar->ShowMessage( _( "Board file is read only." ), wxICON_WARNING,
+                                WX_INFOBAR::MESSAGE_TYPE::OUTDATED_SAVE );
     }
 
     ReCreateLayerBox();
@@ -2101,13 +2375,29 @@ void PCB_EDIT_FRAME::OnBoardLoaded()
 
     // Sync the net inspector now we have connectivity calculated
     if( m_netInspectorPanel )
-        m_netInspectorPanel->OnBoardChanged();
+        m_netInspectorPanel->OnBoardChanged( true );
 
     // Display the loaded board:
     Zoom_Automatique( false );
 
-    // Invalidate painting as loading the DRC engine will cause clearances to become valid
-    GetCanvas()->GetView()->UpdateAllItems( KIGFX::ALL );
+    // The DRC engine above makes clearances computable, so only the items that draw a
+    // clearance outline are stale; marking every item re-tessellates the whole board
+    {
+        KIGFX::VIEW* view = GetCanvas()->GetView();
+        const auto&  opts = GetPcbNewSettings()->m_Display;
+
+        for( FOOTPRINT* footprint : GetBoard()->Footprints() )
+        {
+            for( PAD* pad : footprint->Pads() )
+                view->Update( pad, KIGFX::REPAINT );
+        }
+
+        if( opts.m_TrackClearance == SHOW_WITH_VIA_ALWAYS )
+        {
+            for( PCB_TRACK* track : GetBoard()->Tracks() )
+                view->Update( track, KIGFX::REPAINT );
+        }
+    }
 
     Refresh();
 
@@ -2189,6 +2479,15 @@ void PCB_EDIT_FRAME::SetLastPath( LAST_PATH_TYPE aType, const wxString& aLastPat
 }
 
 
+bool PCB_EDIT_FRAME::HandleApiRequest( const std::string& aRequest, std::string& aResponse )
+{
+    if( !m_apiHandler )
+        return false;
+
+    return m_apiHandler->HandleInternalApiRequest( aRequest, aResponse );
+}
+
+
 void PCB_EDIT_FRAME::OnModify()
 {
     PCB_BASE_FRAME::OnModify();
@@ -2198,16 +2497,45 @@ void PCB_EDIT_FRAME::OnModify()
     if( m_isClosing )
         return;
 
+    // A generated table reports the board, so any edit may already have made it wrong
+    // A drill chart compares a counter but a stackup table regenerates its text, ~100 us at 32 layers
+    RefreshGeneratedTables( *GetBoard() );
+
     Update3DView( true, GetPcbNewSettings()->m_Display.m_Live3DRefresh );
 
     if( !GetTitle().StartsWith( wxT( "*" ) ) )
         UpdateTitle();
+}
 
+
+void PCB_EDIT_FRAME::OnBoardItemsChanged( BOARD& aBoard, std::vector<BOARD_ITEM*>& aItems )
+{
+    bool rebuilt = false;
+
+    for( BOARD_ITEM* item : aItems )
+    {
+        if( !IsGeneratedTableType( item->Type() ) )
+            continue;
+
+        rebuilt = true;
+
+        if( GetCanvas() )
+            GetCanvas()->GetView()->Update( item );
+    }
+
+    // The rebuild may have freed selected cells, which can no longer be asked what they were
+    PCB_SELECTION_TOOL* selTool = m_toolManager ? m_toolManager->GetTool<PCB_SELECTION_TOOL>() : nullptr;
+
+    if( rebuilt && selTool && !selTool->GetSelection().Empty() )
+        selTool->RebuildSelection();
 }
 
 
 void PCB_EDIT_FRAME::HardRedraw()
 {
+    // The libraries were read once and then cached. A refresh is where they need to be refreshed
+    PROJECT_PCB::FootprintLibAdapter( &Prj() )->RefreshChangedLibraries();
+
     Update3DView( true, true );
 
     std::shared_ptr<CONNECTIVITY_DATA> connectivity = GetBoard()->GetConnectivity();
@@ -2217,6 +2545,20 @@ void PCB_EDIT_FRAME::HardRedraw()
     std::vector<MSG_PANEL_ITEM> msg_list;
     GetBoard()->GetMsgPanelInfo( this, msg_list );
     SetMsgPanel( msg_list );
+}
+
+
+void PCB_EDIT_FRAME::UpdateWorkspacePill()
+{
+    if( !m_workspacePill )
+        return;
+
+    m_workspacePill->TrackProject( Prj().GetProjectFullName(),
+                                   Pgm().MdwFrameworkOrNull() != nullptr,
+                                   [this]()
+                                   {
+                                       return GetBoard()->GetFileName();
+                                   } );
 }
 
 
@@ -2318,7 +2660,7 @@ void PCB_EDIT_FRAME::ShowFindDialog()
 
     PCB_SELECTION& selection = m_toolManager->GetTool<PCB_SELECTION_TOOL>()->GetSelection();
 
-    if( selection.Size() == 1 )
+    if( selection.Size() == 1 && selection.Front() != m_findDialog->GetItem() )
     {
         EDA_ITEM* front = selection.Front();
 
@@ -2398,8 +2740,7 @@ int PCB_EDIT_FRAME::TestStandalone()
     if( !frame->IsShownOnScreen() )
     {
         wxEventBlocker blocker( this );
-        wxFileName fn( Prj().GetProjectPath(), Prj().GetProjectName(),
-                       FILEEXT::KiCadSchematicFileExtension );
+        wxFileName fn( Prj().GetProjectPath(), Prj().GetProjectName(), FILEEXT::KiCadSchematicFileExtension );
 
         // Maybe the file hasn't been converted to the new s-expression file format so
         // see if the legacy schematic file is still in play.
@@ -2428,17 +2769,15 @@ int PCB_EDIT_FRAME::TestStandalone()
 }
 
 
-bool PCB_EDIT_FRAME::FetchNetlistFromSchematic( NETLIST& aNetlist,
-                                                const wxString& aAnnotateMessage )
+bool PCB_EDIT_FRAME::FetchNetlistFromSchematic( NETLIST& aNetlist, const wxString& aAnnotateMessage )
 {
     int standalone = TestStandalone();
 
     if( standalone == 0 )
     {
-        DisplayErrorMessage( this, _( "Cannot update the PCB because PCB editor is opened in "
-                                      "stand-alone mode. In order to create or update PCBs from "
-                                      "schematics, you must launch the KiCad project manager and "
-                                      "create a project." ) );
+        DisplayErrorMessage( this, _( "Cannot update the PCB because PCB editor is opened in stand-alone mode. "
+                                      "In order to create or update PCBs from schematics, you must launch the "
+                                      "KiCad project manager and create a project." ) );
         return false;       // Not in standalone mode
     }
 
@@ -2451,6 +2790,26 @@ bool PCB_EDIT_FRAME::FetchNetlistFromSchematic( NETLIST& aNetlist,
 
     Kiway().ExpressMail( FRAME_SCH, MAIL_SCH_GET_NETLIST, payload, this );
 
+    // Sentinel reply means the user explicitly aborted; silently cancel and return focus to
+    // the schematic rather than re-showing the annotation error
+    if( payload == MAIL_SCH_GET_NETLIST_CANCELLED )
+    {
+        if( KIWAY_PLAYER* schFrame = Kiway().Player( FRAME_SCH, false ) )
+        {
+            if( schFrame->IsIconized() )
+                schFrame->Iconize( false );
+
+            schFrame->Raise();
+
+            // Raising the window does not set the focus on Linux.  This should work on
+            // any platform.
+            if( wxWindow::FindFocus() != schFrame )
+                schFrame->SetFocus();
+        }
+
+        return false;
+    }
+
     if( payload == aAnnotateMessage )
     {
         Raise();
@@ -2460,7 +2819,7 @@ bool PCB_EDIT_FRAME::FetchNetlistFromSchematic( NETLIST& aNetlist,
 
     try
     {
-        auto lineReader = new STRING_LINE_READER( payload, _( "Eeschema netlist" ) );
+        STRING_LINE_READER* lineReader = new STRING_LINE_READER( payload, _( "Eeschema netlist" ) );
         KICAD_NETLIST_READER netlistReader( lineReader, &aNetlist );
         netlistReader.LoadNetlist();
     }
@@ -2471,9 +2830,9 @@ bool PCB_EDIT_FRAME::FetchNetlistFromSchematic( NETLIST& aNetlist,
         // Do not translate extra_info strings.  These are for developers
         wxString extra_info = e.Problem() + wxT( " : " ) + e.What() + wxT( " at " ) + e.Where();
 
-        DisplayErrorMessage( this, _( "Received an error while reading netlist.  Please "
-                                      "report this issue to the KiCad team using the menu "
-                                      "Help->Report Bug."), extra_info );
+        DisplayErrorMessage( this, _( "Received an error while reading netlist.  Please report this issue to "
+                                      "the KiCad team using the menu Help->Report Bug." ),
+                             extra_info );
         return false;
     }
 
@@ -2557,647 +2916,11 @@ int PCB_EDIT_FRAME::ShowExchangeFootprintsDialog( FOOTPRINT* aFootprint, bool aU
 }
 
 
-/**
- * copy text settings from aSrc to aDest
- * @param aSrc is the PCB_TEXT source
- * @param aDest is the PCB_TEXT target
- * @param aPosShift is the position shift to apply to aDest
- * @param aAngleShift is the angle shift to apply to aDest
- * @param aResetText is true to keep the default target text (false to use the aSrc text)
- * @param aResetTextLayers is true to keep the default target layers setting
- * (false to use the aSrc setting)
- * @param aResetTextEffects is true to keep the default target text effects
- * (false to use the aSrc effect)
- * @param aUpdated is a refrence to a bool to keep trace of changes
- */
-static void processTextItem( const PCB_TEXT& aSrc, PCB_TEXT& aDest, const VECTOR2I& aPosShift,
-                             const EDA_ANGLE& aAngleShift, bool aResetText, bool aResetTextLayers,
-                             bool aResetTextEffects, bool aResetTextPositions, bool* aUpdated )
-{
-    if( aResetText )
-        *aUpdated |= aSrc.GetText() != aDest.GetText();
-    else
-        aDest.SetText( aSrc.GetText() );
-
-    if( aResetTextLayers )
-    {
-        *aUpdated |= aSrc.GetLayer() != aDest.GetLayer();
-        *aUpdated |= aSrc.IsVisible() != aDest.IsVisible();
-    }
-    else
-    {
-        aDest.SetLayer( aSrc.GetLayer() );
-        aDest.SetVisible( aSrc.IsVisible() );
-    }
-
-    VECTOR2I origPos = aDest.GetFPRelativePosition();
-
-    if( aResetTextEffects )
-    {
-        *aUpdated |= aSrc.GetHorizJustify() != aDest.GetHorizJustify();
-        *aUpdated |= aSrc.GetVertJustify() != aDest.GetVertJustify();
-        *aUpdated |= aSrc.GetTextSize() != aDest.GetTextSize();
-        *aUpdated |= aSrc.GetTextThickness() != aDest.GetTextThickness();
-    }
-    else
-    {
-        EDA_ANGLE origAngle = aDest.GetTextAngle();
-        aDest.SetAttributes( aSrc );
-        aDest.SetTextAngle( origAngle ); // apply rotation as part of position shift
-    }
-
-    if( aResetTextPositions )
-    {
-        *aUpdated |= aSrc.GetFPRelativePosition() != origPos;
-        *aUpdated |= aSrc.GetTextAngle() != aDest.GetTextAngle();
-
-        aDest.SetFPRelativePosition( origPos );
-    }
-    else
-    {
-        VECTOR2I rotatedShift = GetRotated( aSrc.GetFPRelativePosition() - aPosShift, -aAngleShift );
-
-        aDest.SetFPRelativePosition( rotatedShift );
-        aDest.SetTextAngle( aSrc.GetTextAngle() );
-    }
-
-    aDest.SetLocked( aSrc.IsLocked() );
-    aDest.SetUuid( aSrc.m_Uuid );
-}
-
-
-template<typename T>
-static std::vector<std::pair<T*, T*>> matchItemsBySimilarity( const std::vector<T*>& aExisting,
-                                                              const std::vector<T*>& aNew )
-{
-    struct MATCH_CANDIDATE
-    {
-        T*      existing;
-        T*      updated;
-        double  score;
-    };
-
-    std::vector<MATCH_CANDIDATE> candidates;
-
-    for( T* existing : aExisting )
-    {
-        for( T* updated : aNew )
-        {
-            if( existing->Type() != updated->Type() )
-                continue;
-
-            double similarity = existing->Similarity( *updated );
-
-            if constexpr( std::is_same_v<T, PAD> )
-            {
-                if( existing->GetNumber() == updated->GetNumber() )
-                    similarity += 2.0;
-            }
-
-            if( similarity <= 0.0 )
-                continue;
-
-            candidates.push_back( { existing, updated, similarity } );
-        }
-    }
-
-    std::sort( candidates.begin(), candidates.end(),
-               []( const MATCH_CANDIDATE& a, const MATCH_CANDIDATE& b )
-               {
-                   if( a.score != b.score )
-                       return a.score > b.score;
-
-                   if( a.existing != b.existing )
-                       return a.existing < b.existing;
-
-                   return a.updated < b.updated;
-               } );
-
-    std::vector<std::pair<T*, T*>> matches;
-    matches.reserve( candidates.size() );
-
-    std::unordered_set<T*> matchedExisting;
-    std::unordered_set<T*> matchedNew;
-
-    for( const MATCH_CANDIDATE& candidate : candidates )
-    {
-        if( matchedExisting.find( candidate.existing ) != matchedExisting.end() )
-            continue;
-
-        if( matchedNew.find( candidate.updated ) != matchedNew.end() )
-            continue;
-
-        matchedExisting.insert( candidate.existing );
-        matchedNew.insert( candidate.updated );
-        matches.emplace_back( candidate.existing, candidate.updated );
-    }
-
-    return matches;
-}
-
-
-void PCB_EDIT_FRAME::ExchangeFootprint( FOOTPRINT* aExisting, FOOTPRINT* aNew,
-                                        BOARD_COMMIT& aCommit,
-                                        bool matchPadPositions,
-                                        bool deleteExtraTexts,
-                                        bool resetTextLayers,
-                                        bool resetTextEffects,
-                                        bool resetTextPositions,
-                                        bool resetTextContent,
-                                        bool resetFabricationAttrs,
-                                        bool resetClearanceOverrides,
-                                        bool reset3DModels,
-                                        bool* aUpdated )
-{
-    EDA_GROUP* parentGroup = aExisting->GetParentGroup();
-    bool       dummyBool   = false;
-
-    if( !aUpdated )
-        aUpdated = &dummyBool;
-
-    if( parentGroup )
-    {
-        aCommit.Modify( parentGroup->AsEdaItem(), nullptr, RECURSE_MODE::NO_RECURSE );
-        parentGroup->RemoveItem( aExisting );
-        parentGroup->AddItem( aNew );
-    }
-
-    aNew->SetParent( GetBoard() );
-
-    // This is the position and angle shift to apply to the new footprint if the footprint
-    // has a change anchor point or rotation compared to the existing footprint.
-    VECTOR2I  posShift( 0, 0 );
-    EDA_ANGLE angleShift = ANGLE_0;
-
-    VECTOR2I  position = aExisting->GetPosition();
-    EDA_ANGLE orientation = aExisting->GetOrientation();
-
-    if( matchPadPositions )
-    {
-        if( ComputeFootprintShift( *aExisting, *aNew, posShift, angleShift ) )
-        {
-            position += posShift;
-            orientation += angleShift;
-        }
-    }
-
-    PlaceFootprint( aNew, false, position );
-
-    if( aNew->GetLayer() != aExisting->GetLayer() )
-        aNew->Flip( aNew->GetPosition(), GetPcbNewSettings()->m_FlipDirection );
-
-    if( aNew->GetOrientation() != orientation )
-        aNew->SetOrientation( orientation );
-
-    aNew->SetLocked( aExisting->IsLocked() );
-
-    aNew->SetUuid( aExisting->m_Uuid );
-    aNew->Reference().SetUuid( aExisting->Reference().m_Uuid );
-    aNew->Value().SetUuid( aExisting->Value().m_Uuid );
-
-    std::vector<PAD*> oldPads;
-    oldPads.reserve( aExisting->Pads().size() );
-
-    for( PAD* pad : aExisting->Pads() )
-        oldPads.push_back( pad );
-
-    std::vector<PAD*> newPads;
-    newPads.reserve( aNew->Pads().size() );
-
-    for( PAD* pad : aNew->Pads() )
-        newPads.push_back( pad );
-
-    auto padMatches = matchItemsBySimilarity<PAD>( oldPads, newPads );
-    std::unordered_set<PAD*> matchedNewPads;
-
-    for( const auto& match : padMatches )
-    {
-        PAD* oldPad = match.first;
-        PAD* newPad = match.second;
-
-        matchedNewPads.insert( newPad );
-        newPad->SetUuid( oldPad->m_Uuid );
-        newPad->SetLocalRatsnestVisible( oldPad->GetLocalRatsnestVisible() );
-        newPad->SetPinFunction( oldPad->GetPinFunction() );
-        newPad->SetPinType( oldPad->GetPinType() );
-
-        if( newPad->IsOnCopperLayer() )
-            newPad->SetNetCode( oldPad->GetNetCode() );
-        else
-            newPad->SetNetCode( NETINFO_LIST::UNCONNECTED );
-    }
-
-    for( PAD* newPad : aNew->Pads() )
-    {
-        if( matchedNewPads.find( newPad ) != matchedNewPads.end() )
-            continue;
-
-        newPad->ResetUuid();
-        newPad->SetNetCode( NETINFO_LIST::UNCONNECTED );
-    }
-
-    std::vector<BOARD_ITEM*> oldDrawings;
-    oldDrawings.reserve( aExisting->GraphicalItems().size() );
-
-    for( BOARD_ITEM* item : aExisting->GraphicalItems() )
-        oldDrawings.push_back( item );
-
-    std::vector<BOARD_ITEM*> newDrawings;
-    newDrawings.reserve( aNew->GraphicalItems().size() );
-
-    for( BOARD_ITEM* item : aNew->GraphicalItems() )
-        newDrawings.push_back( item );
-
-    auto drawingMatches = matchItemsBySimilarity<BOARD_ITEM>( oldDrawings, newDrawings );
-    std::unordered_map<BOARD_ITEM*, BOARD_ITEM*> oldToNewDrawings;
-    std::unordered_set<BOARD_ITEM*> matchedNewDrawings;
-
-    for( const auto& match : drawingMatches )
-    {
-        BOARD_ITEM* oldItem = match.first;
-        BOARD_ITEM* newItem = match.second;
-
-        oldToNewDrawings[ oldItem ] = newItem;
-        matchedNewDrawings.insert( newItem );
-        newItem->SetUuid( oldItem->m_Uuid );
-    }
-
-    for( BOARD_ITEM* newItem : newDrawings )
-    {
-        if( matchedNewDrawings.find( newItem ) == matchedNewDrawings.end() )
-            newItem->ResetUuid();
-    }
-
-    std::vector<ZONE*> oldZones;
-    oldZones.reserve( aExisting->Zones().size() );
-
-    for( ZONE* zone : aExisting->Zones() )
-        oldZones.push_back( zone );
-
-    std::vector<ZONE*> newZones;
-    newZones.reserve( aNew->Zones().size() );
-
-    for( ZONE* zone : aNew->Zones() )
-        newZones.push_back( zone );
-
-    auto zoneMatches = matchItemsBySimilarity<ZONE>( oldZones, newZones );
-    std::unordered_set<ZONE*> matchedNewZones;
-
-    for( const auto& match : zoneMatches )
-    {
-        ZONE* oldZone = match.first;
-        ZONE* newZone = match.second;
-
-        matchedNewZones.insert( newZone );
-        newZone->SetUuid( oldZone->m_Uuid );
-    }
-
-    for( ZONE* newZone : newZones )
-    {
-        if( matchedNewZones.find( newZone ) == matchedNewZones.end() )
-            newZone->ResetUuid();
-    }
-
-    std::vector<PCB_POINT*> oldPoints;
-    oldPoints.reserve( aExisting->Points().size() );
-
-    for( PCB_POINT* point : aExisting->Points() )
-        oldPoints.push_back( point );
-
-    std::vector<PCB_POINT*> newPoints;
-    newPoints.reserve( aNew->Points().size() );
-
-    for( PCB_POINT* point : aNew->Points() )
-        newPoints.push_back( point );
-
-    auto pointMatches = matchItemsBySimilarity<PCB_POINT>( oldPoints, newPoints );
-    std::unordered_set<PCB_POINT*> matchedNewPoints;
-
-    for( const auto& match : pointMatches )
-    {
-        PCB_POINT* oldPoint = match.first;
-        PCB_POINT* newPoint = match.second;
-
-        matchedNewPoints.insert( newPoint );
-        newPoint->SetUuid( oldPoint->m_Uuid );
-    }
-
-    for( PCB_POINT* newPoint : newPoints )
-    {
-        if( matchedNewPoints.find( newPoint ) == matchedNewPoints.end() )
-            newPoint->ResetUuid();
-    }
-
-    std::vector<PCB_GROUP*> oldGroups;
-    oldGroups.reserve( aExisting->Groups().size() );
-
-    for( PCB_GROUP* group : aExisting->Groups() )
-        oldGroups.push_back( group );
-
-    std::vector<PCB_GROUP*> newGroups;
-    newGroups.reserve( aNew->Groups().size() );
-
-    for( PCB_GROUP* group : aNew->Groups() )
-        newGroups.push_back( group );
-
-    auto groupMatches = matchItemsBySimilarity<PCB_GROUP>( oldGroups, newGroups );
-    std::unordered_set<PCB_GROUP*> matchedNewGroups;
-
-    for( const auto& match : groupMatches )
-    {
-        PCB_GROUP* oldGroup = match.first;
-        PCB_GROUP* newGroup = match.second;
-
-        matchedNewGroups.insert( newGroup );
-        newGroup->SetUuid( oldGroup->m_Uuid );
-    }
-
-    for( PCB_GROUP* newGroup : newGroups )
-    {
-        if( matchedNewGroups.find( newGroup ) == matchedNewGroups.end() )
-            newGroup->ResetUuid();
-    }
-
-    std::vector<PCB_FIELD*> oldFieldsVec;
-    std::vector<PCB_FIELD*> newFieldsVec;
-
-    oldFieldsVec.reserve( aExisting->GetFields().size() );
-
-    for( PCB_FIELD* field : aExisting->GetFields() )
-    {
-        wxCHECK2( field, continue );
-
-        if( field->IsReference() || field->IsValue() )
-            continue;
-
-        oldFieldsVec.push_back( field );
-    }
-
-    newFieldsVec.reserve( aNew->GetFields().size() );
-
-    for( PCB_FIELD* field : aNew->GetFields() )
-    {
-        wxCHECK2( field, continue );
-
-        if( field->IsReference() || field->IsValue() )
-            continue;
-
-        newFieldsVec.push_back( field );
-    }
-
-    auto fieldMatches = matchItemsBySimilarity<PCB_FIELD>( oldFieldsVec, newFieldsVec );
-    std::unordered_map<PCB_FIELD*, PCB_FIELD*> oldToNewFields;
-    std::unordered_set<PCB_FIELD*> matchedNewFields;
-
-    for( const auto& match : fieldMatches )
-    {
-        PCB_FIELD* oldField = match.first;
-        PCB_FIELD* newField = match.second;
-
-        oldToNewFields[ oldField ] = newField;
-        matchedNewFields.insert( newField );
-        newField->SetUuid( oldField->m_Uuid );
-    }
-
-    for( PCB_FIELD* newField : newFieldsVec )
-    {
-        if( matchedNewFields.find( newField ) == matchedNewFields.end() )
-            newField->ResetUuid();
-    }
-
-    std::unordered_map<PCB_TEXT*, PCB_TEXT*> oldToNewTexts;
-
-    for( const auto& match : drawingMatches )
-    {
-        PCB_TEXT* oldText = dynamic_cast<PCB_TEXT*>( match.first );
-        PCB_TEXT* newText = dynamic_cast<PCB_TEXT*>( match.second );
-
-        if( oldText && newText )
-            oldToNewTexts[ oldText ] = newText;
-    }
-
-    std::set<PCB_TEXT*> handledTextItems;
-
-    for( BOARD_ITEM* oldItem : aExisting->GraphicalItems() )
-    {
-        PCB_TEXT* oldTextItem = dynamic_cast<PCB_TEXT*>( oldItem );
-
-        if( oldTextItem )
-        {
-            // Dimensions have PCB_TEXT base but are not treated like texts in the updater
-            if( dynamic_cast<PCB_DIMENSION_BASE*>( oldTextItem ) )
-                continue;
-
-            PCB_TEXT* newTextItem = nullptr;
-
-            auto textMatchIt = oldToNewTexts.find( oldTextItem );
-
-            if( textMatchIt != oldToNewTexts.end() )
-                newTextItem = textMatchIt->second;
-
-            if( newTextItem )
-            {
-                handledTextItems.insert( newTextItem );
-                processTextItem( *oldTextItem, *newTextItem, posShift, angleShift, resetTextContent, resetTextLayers,
-                                 resetTextEffects, resetTextPositions, aUpdated );
-            }
-            else if( deleteExtraTexts )
-            {
-                *aUpdated = true;
-            }
-            else
-            {
-                newTextItem = static_cast<PCB_TEXT*>( oldTextItem->Clone() );
-                handledTextItems.insert( newTextItem );
-                aNew->Add( newTextItem );
-            }
-        }
-    }
-
-    // Check for any newly-added text items and set the update flag as appropriate
-    for( BOARD_ITEM* newItem : aNew->GraphicalItems() )
-    {
-        PCB_TEXT* newTextItem = dynamic_cast<PCB_TEXT*>( newItem );
-
-        if( newTextItem )
-        {
-            // Dimensions have PCB_TEXT base but are not treated like texts in the updater
-            if( dynamic_cast<PCB_DIMENSION_BASE*>( newTextItem ) )
-                continue;
-
-            if( !handledTextItems.contains( newTextItem ) )
-            {
-                *aUpdated = true;
-                break;
-            }
-        }
-    }
-
-    // Copy reference. The initial text is always used, never resetted
-    processTextItem( aExisting->Reference(), aNew->Reference(), posShift, angleShift, false, resetTextLayers,
-                     resetTextEffects, resetTextPositions, aUpdated );
-
-    // Copy value
-    processTextItem( aExisting->Value(), aNew->Value(), posShift, angleShift,
-                     // reset value text only when it is a proxy for the footprint ID
-                     // (cf replacing value "MountingHole-2.5mm" with "MountingHole-4.0mm")
-                     aExisting->GetValue() == aExisting->GetFPID().GetLibItemName().wx_str(),
-                     resetTextLayers, resetTextEffects, resetTextPositions, aUpdated );
-
-    std::set<PCB_FIELD*> handledFields;
-
-    // Copy fields in accordance with the reset* flags
-    for( PCB_FIELD* oldField : aExisting->GetFields() )
-    {
-        wxCHECK2( oldField, continue );
-
-        // Reference and value are already handled
-        if( oldField->IsReference() || oldField->IsValue() )
-            continue;
-
-        PCB_FIELD* newField = nullptr;
-
-        auto fieldMatchIt = oldToNewFields.find( oldField );
-
-        if( fieldMatchIt != oldToNewFields.end() )
-            newField = fieldMatchIt->second;
-
-        if( newField )
-        {
-            handledFields.insert( newField );
-            processTextItem( *oldField, *newField, posShift, angleShift, resetTextContent, resetTextLayers,
-                             resetTextEffects, resetTextPositions, aUpdated );
-        }
-        else if( deleteExtraTexts )
-        {
-            *aUpdated = true;
-        }
-        else
-        {
-            newField = new PCB_FIELD( *oldField );
-            handledFields.insert( newField );
-            aNew->Add( newField );
-        }
-    }
-
-    // Check for any newly-added fields and set the update flag as appropriate
-    for( PCB_FIELD* newField : aNew->GetFields() )
-    {
-        wxCHECK2( newField, continue );
-
-        // Reference and value are already handled
-        if( newField->IsReference() || newField->IsValue() )
-            continue;
-
-        if( !handledFields.contains( newField ) )
-        {
-            *aUpdated = true;
-            break;
-        }
-    }
-
-    if( resetFabricationAttrs )
-    {
-        // We've replaced the existing footprint with the library one, so the fabrication attrs
-        // are already reset.  Just set the aUpdated flag if appropriate.
-        if( aNew->GetAttributes() != aExisting->GetAttributes() )
-            *aUpdated = true;
-    }
-    else
-    {
-        aNew->SetAttributes( aExisting->GetAttributes() );
-    }
-
-    if( resetClearanceOverrides )
-    {
-        if( aExisting->AllowSolderMaskBridges() != aNew->AllowSolderMaskBridges() )
-            *aUpdated = true;
-
-        if( ( aExisting->GetLocalClearance() != aNew->GetLocalClearance() )
-                || ( aExisting->GetLocalSolderMaskMargin() != aNew->GetLocalSolderMaskMargin() )
-                || ( aExisting->GetLocalSolderPasteMargin() != aNew->GetLocalSolderPasteMargin() )
-                || ( aExisting->GetLocalSolderPasteMarginRatio() != aNew->GetLocalSolderPasteMarginRatio() )
-                || ( aExisting->GetLocalZoneConnection() != aNew->GetLocalZoneConnection() ) )
-        {
-            *aUpdated = true;
-        }
-    }
-    else
-    {
-        aNew->SetLocalClearance( aExisting->GetLocalClearance() );
-        aNew->SetLocalSolderMaskMargin( aExisting->GetLocalSolderMaskMargin() );
-        aNew->SetLocalSolderPasteMargin( aExisting->GetLocalSolderPasteMargin() );
-        aNew->SetLocalSolderPasteMarginRatio( aExisting->GetLocalSolderPasteMarginRatio() );
-        aNew->SetLocalZoneConnection( aExisting->GetLocalZoneConnection() );
-        aNew->SetAllowSolderMaskBridges( aExisting->AllowSolderMaskBridges() );
-    }
-
-    if( reset3DModels )
-    {
-        // We've replaced the existing footprint with the library one, so the 3D models are
-        // already reset.  Just set the aUpdated flag if appropriate.
-        if( aNew->Models().size() != aExisting->Models().size() )
-        {
-            *aUpdated = true;
-        }
-        else
-        {
-            for( size_t ii = 0; ii < aNew->Models().size(); ++ii )
-            {
-                if( aNew->Models()[ii] != aExisting->Models()[ii] )
-                {
-                    *aUpdated = true;
-                    break;
-                }
-            }
-        }
-    }
-    else
-    {
-        // Preserve model references and all embedded model data.
-        aNew->Models() = aExisting->Models();
-
-        // Preserve extruded 3D body settings.
-        if( aExisting->HasExtrudedBody() )
-            aNew->SetExtrudedBody( std::make_unique<EXTRUDED_3D_BODY>( *aExisting->GetExtrudedBody() ) );
-        else
-            aNew->ClearExtrudedBody();
-
-        for( const auto& [name, file] : aExisting->GetEmbeddedFiles()->EmbeddedFileMap() )
-        {
-            if( file->type != EMBEDDED_FILES::EMBEDDED_FILE::FILE_TYPE::MODEL )
-                continue;
-
-            aNew->GetEmbeddedFiles()->RemoveFile( name, true );
-            aNew->GetEmbeddedFiles()->AddFile( new EMBEDDED_FILES::EMBEDDED_FILE( *file ) );
-        }
-    }
-
-    // Updating other parameters
-    aNew->SetPath( aExisting->GetPath() );
-    aNew->SetSheetfile( aExisting->GetSheetfile() );
-    aNew->SetSheetname( aExisting->GetSheetname() );
-    aNew->SetFilters( aExisting->GetFilters() );
-    aNew->SetStaticComponentClass( aExisting->GetComponentClass() );
-
-    if( *aUpdated == false )
-    {
-        // Check pad shapes, graphics, zones, etc. for changes
-        if( aNew->FootprintNeedsUpdate( aExisting, BOARD_ITEM::COMPARE_FLAGS::INSTANCE_TO_INSTANCE ) )
-            *aUpdated = true;
-    }
-
-    aCommit.Remove( aExisting );
-    aCommit.Add( aNew );
-
-    aNew->ClearFlags();
-}
-
-
 void PCB_EDIT_FRAME::CommonSettingsChanged( int aFlags )
 {
     PCB_BASE_EDIT_FRAME::CommonSettingsChanged( aFlags );
     m_appearancePanel->CommonSettingsChanged( aFlags );
+    UpdateWorkspacePill();
 
     PrepareLayerIndicator();
 
@@ -3209,39 +2932,40 @@ void PCB_EDIT_FRAME::CommonSettingsChanged( int aFlags )
 
     // Netclass definitions could have changed, either by us or by Eeschema, so we need to
     // recompile the implicit rules
-    DRC_TOOL*   drcTool = m_toolManager->GetTool<DRC_TOOL>();
-    WX_INFOBAR* infobar = GetInfoBar();
-
-    try
-    {
-        drcTool->GetDRCEngine()->InitEngine( GetDesignRulesPath() );
-
-        if( infobar->GetMessageType() == WX_INFOBAR::MESSAGE_TYPE::DRC_RULES_ERROR )
-            infobar->Dismiss();
-    }
-    catch( PARSE_ERROR& )
-    {
-        wxHyperlinkCtrl* button = new wxHyperlinkCtrl( infobar, wxID_ANY, _( "Edit design rules" ),
-                                                       wxEmptyString );
-
-        button->Bind( wxEVT_COMMAND_HYPERLINK, std::function<void( wxHyperlinkEvent& aEvent )>(
-                [&]( wxHyperlinkEvent& aEvent )
-                {
-                    ShowBoardSetupDialog( _( "Custom Rules" ) );
-                } ) );
-
-        infobar->RemoveAllButtons();
-        infobar->AddButton( button );
-        infobar->AddCloseButton();
-        infobar->ShowMessage( _( "Could not compile custom design rules." ), wxICON_ERROR,
-                              WX_INFOBAR::MESSAGE_TYPE::DRC_RULES_ERROR );
-    }
+    recompileDesignRules();
 
     GetCanvas()->GetView()->MarkTargetDirty( KIGFX::TARGET_NONCACHED );
     GetCanvas()->ForceRefresh();
 
     Layout();
     SendSizeEvent();
+}
+
+
+void PCB_EDIT_FRAME::recompileDesignRules()
+{
+    DRC_TOOL*   drcTool = m_toolManager->GetTool<DRC_TOOL>();
+    WX_INFOBAR* infobar = GetInfoBar();
+
+    try
+    {
+        drcTool->GetDRCEngine()->InitEngine( GetBoard()->GetDesignRulesPath() );
+
+        if( infobar->GetMessageType() == WX_INFOBAR::MESSAGE_TYPE::DRC_RULES_ERROR )
+            infobar->Dismiss();
+    }
+    catch( PARSE_ERROR& )
+    {
+        infobar->RemoveAllButtons();
+        infobar->AddLink( _( "Edit design rules" ),
+                [&]( wxHyperlinkEvent& aEvent )
+                {
+                    ShowBoardSetupDialog( _( "Custom Rules" ) );
+                } );
+        infobar->AddCloseButton();
+        infobar->ShowMessage( _( "Could not compile custom design rules." ), wxICON_ERROR,
+                              WX_INFOBAR::MESSAGE_TYPE::DRC_RULES_ERROR );
+    }
 }
 
 
@@ -3265,47 +2989,76 @@ void PCB_EDIT_FRAME::ProjectChanged()
                     // See SCHEMATIC::SaveToHistory: the dirty check is only valid in ZIP
                     // mode.  In INCREMENTAL mode the manual-save flow clears the dirty
                     // flag before the saver runs, so filtering would drop the snapshot.
-                    bool filterClean = Pgm().GetCommonSettings()->m_Backup.format == BACKUP_FORMAT::ZIP;
+                    bool filterClean = !Pgm().GetCommonSettings()->AutosaveUsesLocalHistory();
 
                     if( filterClean && !IsContentModified() )
                         return;
 
                     GetBoard()->SaveToHistory( aProjectPath, aFileData );
-                } );
+                },
+                GetBoard()->GetHistoryLifetimeToken() );
     }
+
+    // A standalone editor has no project manager to record the project's own files
+    Kiway().LocalHistory().RegisterProjectSaver( &Prj() );
+}
+
+
+bool PCB_EDIT_FRAME::interactiveOperationInProgress() const
+{
+    TOOL_MANAGER* mgr = GetToolManager();
+
+    if( !mgr )
+        return false;
+
+    TOOL_BASE* currentTool = mgr->GetCurrentTool();
+
+    // When a single item that can be point-edited is selected, the point editor
+    // tool will be active instead of the selection tool.  It blocks undo/redo
+    // while the user is actually dragging points around, though, so we can use
+    // this as an initial check.
+    if( UndoRedoBlocked() )
+        return true;
+
+    // A tool other than passive selection or point editing is actively modifying
+    // the model (drawing, dragging, routing, etc.).
+    if( currentTool != mgr->GetTool<PCB_SELECTION_TOOL>()
+        && currentTool != mgr->GetTool<PCB_POINT_EDITOR>() )
+    {
+        return true;
+    }
+
+    if( ZONE_FILLER_TOOL* zoneFillerTool = mgr->GetTool<ZONE_FILLER_TOOL>();
+        zoneFillerTool && zoneFillerTool->IsBusy() )
+    {
+        return true;
+    }
+
+    if( ROUTER_TOOL* routerTool = mgr->GetTool<ROUTER_TOOL>();
+        routerTool && routerTool->RoutingInProgress() )
+    {
+        return true;
+    }
+
+    return false;
 }
 
 
 bool PCB_EDIT_FRAME::CanAcceptApiCommands()
 {
-    TOOL_BASE* currentTool = GetToolManager()->GetCurrentTool();
-
-    // When a single item that can be point-edited is selected, the point editor
-    // tool will be active instead of the selection tool.  It blocks undo/redo
-    // while the user is actually dragging points around, though, so we can use
-    // this as an initial check to prevent API actions when points are being edited.
-    if( UndoRedoBlocked() )
-        return false;
-
-    // Don't allow any API use while the user is using a tool that could
-    // modify the model in the middle of the message stream
-    if( currentTool != GetToolManager()->GetTool<PCB_SELECTION_TOOL>() &&
-        currentTool != GetToolManager()->GetTool<PCB_POINT_EDITOR>() )
-    {
-        return false;
-    }
-
-    ZONE_FILLER_TOOL* zoneFillerTool = m_toolManager->GetTool<ZONE_FILLER_TOOL>();
-
-    if( zoneFillerTool->IsBusy() )
-        return false;
-
-    ROUTER_TOOL* routerTool = m_toolManager->GetTool<ROUTER_TOOL>();
-
-    if( routerTool && routerTool->RoutingInProgress() )
+    if( interactiveOperationInProgress() )
         return false;
 
     return EDA_BASE_FRAME::CanAcceptApiCommands();
+}
+
+
+bool PCB_EDIT_FRAME::canRunAutoSave() const
+{
+    // Serializing a large board on the UI thread freezes the editor; never do it while the
+    // user is mid-operation or the deferred input gets misinterpreted (e.g. a routed track
+    // ending where the cursor lands once the editor unfreezes).
+    return !interactiveOperationInProgress();
 }
 
 
@@ -3353,21 +3106,6 @@ bool PCB_EDIT_FRAME::PropertiesShown()
 bool PCB_EDIT_FRAME::NetInspectorShown()
 {
     return m_auimgr.GetPane( NetInspectorPanelName() ).IsShown();
-}
-
-
-void PCB_EDIT_FRAME::onSize( wxSizeEvent& aEvent )
-{
-    if( IsShownOnScreen() )
-    {
-        // We only need this until the frame is done resizing and the final client size is
-        // established.
-        Unbind( wxEVT_SIZE, &PCB_EDIT_FRAME::onSize, this );
-        GetToolManager()->RunAction( ACTIONS::zoomFitScreen );
-    }
-
-    // Skip() is called in the base class.
-    EDA_DRAW_FRAME::OnSize( aEvent );
 }
 
 
@@ -3423,6 +3161,25 @@ DIALOG_BOOK_REPORTER* PCB_EDIT_FRAME::GetFootprintDiffDialog()
 }
 
 
+DIALOG_FOOTPRINT_FIELDS_TABLE* PCB_EDIT_FRAME::GetFootprintFieldsTableDialog()
+{
+    if( !m_footprintFieldsTableDialog )
+    {
+        auto* dlg = new DIALOG_FOOTPRINT_FIELDS_TABLE( this );
+
+        if( dlg->WasAborted() )
+        {
+            dlg->Destroy();
+            return nullptr;
+        }
+
+        m_footprintFieldsTableDialog = dlg;
+    }
+
+    return m_footprintFieldsTableDialog;
+}
+
+
 void PCB_EDIT_FRAME::onCloseModelessBookReporterDialogs( wxCommandEvent& aEvent )
 {
     if( m_inspectDrcErrorDlg && aEvent.GetString() == INSPECT_DRC_ERROR_DIALOG_NAME )
@@ -3467,14 +3224,43 @@ void PCB_EDIT_FRAME::onCloseModelessBookReporterDialogs( wxCommandEvent& aEvent 
 }
 
 
-#ifdef KICAD_IPC_API
+bool PCB_EDIT_FRAME::CloseFootprintFieldsTableDialog()
+{
+    if( !m_footprintFieldsTableDialog )
+        return true;
+
+    DIALOG_FOOTPRINT_FIELDS_TABLE* dlg = m_footprintFieldsTableDialog;
+
+    if( !dlg->Close( false ) )
+        return false;
+
+    if( m_footprintFieldsTableDialog == dlg )
+    {
+        dlg->Destroy();
+        m_footprintFieldsTableDialog = nullptr;
+    }
+
+    return true;
+}
+
+
+void PCB_EDIT_FRAME::onCloseFootprintFieldsTableDialog( wxCommandEvent& aEvent )
+{
+    if( m_footprintFieldsTableDialog )
+    {
+        m_footprintFieldsTableDialog->Destroy();
+        m_footprintFieldsTableDialog = nullptr;
+    }
+}
+
+
 void PCB_EDIT_FRAME::onPluginAvailabilityChanged( wxCommandEvent& aEvt )
 {
     wxLogTrace( traceApi, "PCB frame: EDA_EVT_PLUGIN_AVAILABILITY_CHANGED" );
     RecreateToolbars();
+    ReCreateMenuBar();
     aEvt.Skip();
 }
-#endif
 
 
 void PCB_EDIT_FRAME::SwitchLayer( PCB_LAYER_ID layer )
@@ -3534,8 +3320,28 @@ void PCB_EDIT_FRAME::OnEditItemRequest( BOARD_ITEM* aItem )
         break;
     }
 
+    case PCB_DRILL_CHART_T:
+    {
+        // Not the generic table dialog, which would offer copper layers and direct editing of
+        // cells that the next rebuild discards
+        DIALOG_GENERATED_TABLE_PROPERTIES dlg( this, static_cast<PCB_DRILL_CHART*>( aItem ),
+                                               []( wxWindow* aParent )
+                                               {
+                                                   return new PANEL_DRILL_CHART_OPTIONS( aParent );
+                                               } );
+        dlg.ShowModal();
+        break;
+    }
+
+    case PCB_STACKUP_TABLE_T:
+    {
+        DIALOG_GENERATED_TABLE_PROPERTIES dlg( this, static_cast<PCB_GENERATED_TABLE*>( aItem ), {} );
+        dlg.ShowModal();
+        break;
+    }
+
     case PCB_PAD_T:
-        ShowPadPropertiesDialog( static_cast<PAD*>( aItem ) );
+        ShowPadPropertiesDialog( static_cast<PAD&>( *aItem ) );
         break;
 
     case PCB_FOOTPRINT_T:
@@ -3560,6 +3366,10 @@ void PCB_EDIT_FRAME::OnEditItemRequest( BOARD_ITEM* aItem )
 
     case PCB_SHAPE_T:
         ShowGraphicItemPropertiesDialog( static_cast<PCB_SHAPE*>( aItem ) );
+        break;
+
+    case PCB_GRID_ITEM_T:
+        ShowGridItemPropertiesDialog( static_cast<PCB_GRID_ITEM*>( aItem ) );
         break;
 
     case PCB_ZONE_T:

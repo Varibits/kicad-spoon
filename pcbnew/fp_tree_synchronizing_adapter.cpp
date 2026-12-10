@@ -16,14 +16,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * https://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <pgm_base.h>
+#include <kiplatform/ui.h>
+#include <mdw/client/mdw_library.h>
 #include <project/project_file.h>
 #include <fp_tree_synchronizing_adapter.h>
 #include <footprint_edit_frame.h>
@@ -39,6 +37,7 @@
 
 #include <map>
 
+#include <wx/log.h>
 #include <wx/settings.h>
 
 
@@ -74,6 +73,18 @@ bool FP_TREE_SYNCHRONIZING_ADAPTER::IsContainer( const wxDataViewItem& aItem ) c
 void FP_TREE_SYNCHRONIZING_ADAPTER::Sync( FOOTPRINT_LIBRARY_ADAPTER* aLibs )
 {
     m_libs = aLibs;
+
+    wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "FpSyncAdapter::Sync enter" ) );
+
+    // The work below frees nodes while the caller yields the event loop, so a GtkTreeView scroll
+    // queued earlier would point at freed rows and crash the next frame-clock tick. Drop it first.
+    KIPLATFORM::UI::CancelPendingScroll( m_widget );
+
+    // Detach the GtkTreeView from the model before freeing any node so the frame-clock tick during
+    // the caller's yield has no stale rows to validate. The RAII guard re-attaches on all paths.
+    ResetTreeView resetGuard( *this );
+
+    wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "FpSyncAdapter::Sync freeing/updating nodes" ) );
 
     // Process already stored libraries
     for( auto it = m_tree.m_Children.begin(); it != m_tree.m_Children.end(); )
@@ -138,12 +149,14 @@ void FP_TREE_SYNCHRONIZING_ADAPTER::Sync( FOOTPRINT_LIBRARY_ADAPTER* aLibs )
         for( FOOTPRINT* fp : footprints )
             treeItems.push_back( fp );
 
-        DoAddLibrary( libName, ( *optRow )->Description(), treeItems, pinned, true );
+        RefreshLifecycle( DoAddLibrary( libName, ( *optRow )->Description(), treeItems, pinned, true ) );
         m_libMap.insert( libName );
     }
 
     if( m_libMap.size() > count )
         m_tree.AssignIntrinsicRanks( m_shownColumns );
+
+    wxLogTrace( wxT( "KICAD_TABS_DBG" ), wxT( "FpSyncAdapter::Sync exit" ) );
 }
 
 
@@ -188,18 +201,26 @@ void FP_TREE_SYNCHRONIZING_ADAPTER::updateLibrary( LIB_TREE_NODE_LIBRARY& aLibNo
     for( auto& [name, fp] : fpMap )
         aLibNode.AddItem( fp );
 
+    RefreshLifecycle( aLibNode );
     aLibNode.AssignIntrinsicRanks( m_shownColumns );
     m_libMap.insert( aLibNode.m_Name );
 }
 
 
-LIB_TREE_NODE::PTR_VECTOR::iterator
-FP_TREE_SYNCHRONIZING_ADAPTER::deleteLibrary( LIB_TREE_NODE::PTR_VECTOR::iterator& aLibNodeIt )
+bool FP_TREE_SYNCHRONIZING_ADAPTER::isModified( const LIB_TREE_NODE& aNode ) const
+{
+    return aNode.m_Type == LIB_TREE_NODE::TYPE::ITEM && m_frame->IsFootprintModified( aNode.m_LibId );
+}
+
+
+std::vector<std::unique_ptr<LIB_TREE_NODE>>::iterator
+FP_TREE_SYNCHRONIZING_ADAPTER::deleteLibrary( std::vector<std::unique_ptr<LIB_TREE_NODE>>::iterator& aLibNodeIt )
 {
     LIB_TREE_NODE* node = aLibNodeIt->get();
     m_libMap.erase( node->m_Name );
-    auto it = m_tree.m_Children.erase( aLibNodeIt );
-    return it;
+    m_lifecycleLibs.erase( node->m_Name );
+    m_teamLibs.erase( node->m_Name );
+    return m_tree.m_Children.erase( aLibNodeIt );
 }
 
 
@@ -220,9 +241,16 @@ void FP_TREE_SYNCHRONIZING_ADAPTER::GetValue( wxVariant& aVariant, wxDataViewIte
 
     LIB_TREE_NODE* node = ToNode( aItem );
 
-    switch( aCol )
+    if( !node )
     {
-    case NAME_COL:
+        aVariant = wxEmptyString;
+        return;
+    }
+
+    auto header = m_colIdxMap.find( aCol );
+
+    // Columns follow the user's choice, so Description is found by its header and not its position
+    if( aCol == NAME_COL )
     {
         if( node->m_LibId == m_frame->GetLoadedFPID() && !m_frame->IsCurrentFPFromBoard() )
         {
@@ -244,11 +272,8 @@ void FP_TREE_SYNCHRONIZING_ADAPTER::GetValue( wxVariant& aVariant, wxDataViewIte
         {
             aVariant = node->m_Name;
         }
-
-        break;
     }
-
-    case DESC_COL:
+    else if( header != m_colIdxMap.end() && header->second == wxT( "Description" ) )
     {
         if( node->m_LibId == m_frame->GetLoadedFPID() && !m_frame->IsCurrentFPFromBoard() )
         {
@@ -267,12 +292,15 @@ void FP_TREE_SYNCHRONIZING_ADAPTER::GetValue( wxVariant& aVariant, wxDataViewIte
         descStr.Replace( wxS( "\n" ), wxS( " " ) ); // Clear line breaks
 
         aVariant = descStr;
-        break;
     }
-
-    default: // column == -1 is used for default Compare function
+    else if( header != m_colIdxMap.end() )
+    {
+        LIB_TREE_MODEL_ADAPTER::GetValue( aVariant, aItem, aCol );
+    }
+    else
+    {
+        // column == -1 is used for default Compare function
         aVariant = node->m_Name;
-        break;
     }
 }
 

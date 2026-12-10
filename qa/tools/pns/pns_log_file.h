@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
@@ -66,7 +62,7 @@ public:
         std::vector<PNS::ITEM*> m_addedItems;
         std::vector<PNS::ITEM*> m_heads;
 
-        bool Compare( const COMMIT_STATE& aOther );
+        bool Compare( const COMMIT_STATE& aOther, bool aSkipHeads = false );
     };
 
     // Saves a P&S event log only (e.g. after fixing a bug and wanting a new "golden" commit state)
@@ -111,6 +107,7 @@ private:
     std::shared_ptr<SHAPE> parseShape( const nlohmann::json& aJSON );
     bool parseCommonPnsProps( const nlohmann::json& aJSON, PNS::ITEM* aItem );
     std::unique_ptr<PNS::ITEM> parseItem( const nlohmann::json& aJSON );
+    bool isJsonLog( const wxString& aFilename );
     bool loadJsonLog( const wxString& aFilename, REPORTER* aRpt, bool aHashOnly = false );
     bool loadLegacyLog( const wxString& aFilename, REPORTER* aRpt );
     

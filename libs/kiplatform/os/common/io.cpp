@@ -13,8 +13,8 @@
 * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
 * General Public License for more details.
 *
-* You should have received a copy of the GNU General Public License along
-* with this program.  If not, see <https://www.gnu.org/licenses/>.
+* You should have received a copy of the GNU General Public License
+* along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 #include <kiplatform/io.h>
@@ -26,17 +26,18 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
+#include <cerrno>
 #include <stdexcept>
 #include <string>
 
 #if defined( _WIN32 )
 #include <process.h>
 #else
-#include <cerrno>
 #include <climits>
 #include <cstdlib>
-#include <cstring>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -66,12 +67,16 @@ wxString KIPLATFORM::IO::MakeSiblingTempPath( const wxString& aTargetPath )
 FILE* KIPLATFORM::IO::OpenUniqueSiblingTempFile( const wxString& aTargetPath, const wxString& aMode,
                                                  wxString* aTempPathOut, wxString* aError )
 {
+    // A new target keeps the umask default fopen would give it; an existing one gets its mode
+    // copied at commit, so the temp stays private until then
+    const mode_t createMode = wxFileName::FileExists( aTargetPath ) ? 0600 : 0666;
+
     // Exclusive-create closes the TOCTOU window: if another process pre-created a file
     // at the candidate path, O_EXCL fails and we retry with a new counter value.
     for( unsigned attempt = 0; attempt < 32; ++attempt )
     {
         wxString candidate = MakeSiblingTempPath( aTargetPath );
-        int      fd = open( candidate.fn_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600 );
+        int      fd = open( candidate.fn_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, createMode );
 
         if( fd >= 0 )
         {
@@ -155,7 +160,7 @@ bool KIPLATFORM::IO::FlushDirectory( const wxString& aDirPath )
     int err = errno;
     close( fd );
 
-    return rc == 0 || err == EINVAL;
+    return rc == 0 || err == EINVAL || err == ENOTSUP;
 }
 
 
@@ -168,6 +173,183 @@ bool KIPLATFORM::IO::AtomicRename( const wxString& aSrc, const wxString& aDst, w
         *aError = wxString::FromUTF8( strerror( errno ) );
 
     return false;
+}
+
+
+bool KIPLATFORM::IO::CopyToNewFile( const wxString& aSrc, const wxString& aDst, bool* aExists,
+                                    wxString* aError )
+{
+    if( aExists )
+        *aExists = false;
+
+    auto fail = [&]( int aErrno )
+    {
+        if( aExists && aErrno == EEXIST )
+            *aExists = true;
+
+        if( aError )
+            *aError = wxString::FromUTF8( strerror( aErrno ) );
+
+        return false;
+    };
+
+    const int in = open( aSrc.fn_str(), O_RDONLY | O_CLOEXEC );
+
+    if( in < 0 )
+        return fail( errno );
+
+    struct stat source;
+
+    if( fstat( in, &source ) != 0 )
+    {
+        const int err = errno;
+        close( in );
+        return fail( err );
+    }
+
+    const int out = open( aDst.fn_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, source.st_mode & 0777 );
+
+    if( out < 0 )
+    {
+        const int err = errno;
+        close( in );
+        return fail( err );
+    }
+
+    struct stat created;
+    const bool  identified = fstat( out, &created ) == 0;
+
+    // Another process may have replaced our file by now, and that one must survive
+    auto removeCreated = [&]()
+    {
+        struct stat current;
+
+        if( identified && lstat( aDst.fn_str(), &current ) == 0 && current.st_dev == created.st_dev
+            && current.st_ino == created.st_ino )
+        {
+            unlink( aDst.fn_str() );
+        }
+    };
+
+    auto abandon = [&]( int aErrno )
+    {
+        close( in );
+        close( out );
+        removeCreated();
+        return fail( aErrno );
+    };
+
+    if( !identified )
+        return abandon( errno );
+
+    char buffer[65536];
+
+    for( ;; )
+    {
+        const ssize_t got = read( in, buffer, sizeof( buffer ) );
+
+        if( got < 0 && errno == EINTR )
+            continue;
+
+        if( got < 0 )
+            return abandon( errno );
+
+        if( got == 0 )
+            break;
+
+        for( ssize_t done = 0; done < got; )
+        {
+            const ssize_t put = write( out, buffer + done, static_cast<size_t>( got - done ) );
+
+            if( put < 0 && errno == EINTR )
+                continue;
+
+            if( put < 0 )
+                return abandon( errno );
+
+            done += put;
+        }
+    }
+
+    // Some FUSE and network mounts cannot sync, and the data is still written
+    if( fsync( out ) != 0 && errno != EINVAL && errno != ENOSYS && errno != ENOTSUP )
+        return abandon( errno );
+
+    close( in );
+
+    if( close( out ) != 0 )
+    {
+        const int err = errno;
+        removeCreated();
+        return fail( err );
+    }
+
+    return true;
+}
+
+
+bool KIPLATFORM::IO::RenameNoReplace( const wxString& aSrc, const wxString& aDst, bool* aExists,
+                                      wxString* aError )
+{
+    if( aExists )
+        *aExists = false;
+
+    auto fail = [&]( int aErrno )
+    {
+        if( aExists && aErrno == EEXIST )
+            *aExists = true;
+
+        if( aError )
+            *aError = wxString::FromUTF8( strerror( aErrno ) );
+
+        return false;
+    };
+
+#if defined( __APPLE__ )
+    if( renamex_np( aSrc.fn_str(), aDst.fn_str(), RENAME_EXCL ) == 0 )
+        return true;
+
+    // Volumes such as FAT and SMB shares may not take the flag
+    if( errno != ENOTSUP && errno != EINVAL )
+        return fail( errno );
+#elif defined( RENAME_NOREPLACE )
+    if( renameat2( AT_FDCWD, aSrc.fn_str(), AT_FDCWD, aDst.fn_str(), RENAME_NOREPLACE ) == 0 )
+        return true;
+
+    // Older kernels lack the call, and filesystems such as NFS reject the flag
+    if( errno != ENOSYS && errno != EINVAL )
+        return fail( errno );
+#endif
+
+    // A hard link is made only where no file exists, so this never replaces either
+    if( link( aSrc.fn_str(), aDst.fn_str() ) != 0 )
+    {
+        const int linkErrno = errno;
+
+        switch( linkErrno )
+        {
+        case ENOTSUP:
+#if EOPNOTSUPP != ENOTSUP
+        case EOPNOTSUPP:
+#endif
+        case ENOSYS:
+        case EINVAL:
+        case EPERM:
+        case EXDEV: break;
+        default: return fail( linkErrno );
+        }
+
+        // FAT and SSHFS have no hard links, and an exclusive create still claims the name before the data lands
+        if( !CopyToNewFile( aSrc, aDst, aExists, aError ) )
+            return false;
+
+        unlink( aSrc.fn_str() );
+        return true;
+    }
+
+    // The copy is already in place, so a source left behind is only an extra name for it
+    unlink( aSrc.fn_str() );
+    return true;
 }
 
 #endif // !_WIN32
@@ -186,18 +368,12 @@ bool KIPLATFORM::IO::CommitTempFile( const wxString& aTempPath, const wxString& 
         // snapshot and precedes MakeWriteable.
         snapshot = CaptureTargetAttributes( aTargetPath );
 
+        // Best effort, volumes without ACL or mode support (cloud drives, FAT) reject the copy
+        // and the temp then keeps the permissions it was created with
         if( !DuplicatePermissions( aTargetPath, aTempPath ) )
         {
-            // Failing here means the new file would land with creation-default
-            // permissions instead of the target's. Bail out while the rename hasn't
-            // happened yet so the user's original file is still untouched.
-            if( aError )
-            {
-                *aError = wxString::Format( wxT( "Cannot copy permissions from '%s' to '%s'" ),
-                                            aTargetPath, aTempPath );
-            }
-
-            return false;
+            wxLogTrace( wxT( "KICAD_ATOMIC_SAVE" ), wxT( "Cannot copy permissions from '%s' to '%s'" ),
+                        aTargetPath, aTempPath );
         }
 
 #if defined( _WIN32 )
@@ -264,6 +440,13 @@ bool KIPLATFORM::IO::CommitTempFile( const wxString& aTempPath, const wxString& 
 bool KIPLATFORM::IO::AtomicWriteFile( const wxString& aTargetPath, const void* aData, size_t aSize,
                                       wxString* aError )
 {
+    return AtomicWriteFile( aTargetPath, aData, aSize, aError, {} );
+}
+
+
+bool KIPLATFORM::IO::AtomicWriteFile( const wxString& aTargetPath, const void* aData, size_t aSize, wxString* aError,
+                                      const std::function<bool()>& aCommit )
+{
     wxString target = ResolveSymlinkTarget( aTargetPath );
     wxString tempPath;
     FILE*    fp = OpenUniqueSiblingTempFile( target, wxT( "wb" ), &tempPath, aError );
@@ -291,7 +474,27 @@ bool KIPLATFORM::IO::AtomicWriteFile( const wxString& aTargetPath, const void* a
         return false;
     }
 
-    std::fclose( fp );
+    // Buffered writes on NFS and quota'd volumes can surface their errors at close, not
+    // at write time, so an unchecked close could rename a short file into place.
+    if( std::fclose( fp ) != 0 )
+    {
+        int err = errno;
+
+        if( aError )
+        {
+            *aError = wxString::Format( wxT( "Cannot close temp file '%s': %s" ), tempPath,
+                                        wxString::FromUTF8( strerror( err ) ) );
+        }
+
+        wxRemoveFile( tempPath );
+        return false;
+    }
+
+    if( aCommit && !aCommit() )
+    {
+        wxRemoveFile( tempPath );
+        return false;
+    }
 
     if( !CommitTempFile( tempPath, target, aError ) )
     {
@@ -340,4 +543,158 @@ void KIPLATFORM::IO::MAPPED_FILE::readIntoBuffer( const wxString& aFileName )
 
     m_data = m_fallbackBuffer.data();
     m_size = m_fallbackBuffer.size();
+}
+
+
+#if !defined( _WIN32 )
+
+
+KIPLATFORM::IO::FILE_LOCK::STATE KIPLATFORM::IO::FILE_LOCK::Acquire( const wxString& aPath,
+                                                                     bool& aCreated )
+{
+    Release();
+
+    int fd = open( aPath.fn_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666 );
+
+    aCreated = fd >= 0;
+
+    if( !aCreated )
+        fd = open( aPath.fn_str(), O_RDWR | O_CLOEXEC );
+
+    if( fd < 0 )
+    {
+        // Fall back to read-only so we can still report the lock owner
+        m_fd = open( aPath.fn_str(), O_RDONLY | O_CLOEXEC );
+
+        if( m_fd >= 0 )
+            m_state = STATE::UNSUPPORTED;
+
+        return m_state;
+    }
+
+    m_fd = fd;
+
+    if( flock( fd, LOCK_EX | LOCK_NB ) == 0 )
+        m_state = STATE::HELD;
+    else if( errno == EWOULDBLOCK )
+        m_state = STATE::BUSY;
+    else
+        m_state = STATE::UNSUPPORTED;
+
+    return m_state;
+}
+
+
+bool KIPLATFORM::IO::FILE_LOCK::OpenForInspect( const wxString& aPath, bool& aHeldByAnother )
+{
+    Release();
+
+    aHeldByAnother = false;
+
+    m_fd = open( aPath.fn_str(), O_RDONLY | O_CLOEXEC );
+
+    if( m_fd < 0 )
+        return false;
+
+    // Briefly take the lock to test for a holder, then release; m_state stays NONE
+    if( flock( m_fd, LOCK_EX | LOCK_NB ) == 0 )
+        flock( m_fd, LOCK_UN );
+    else if( errno == EWOULDBLOCK )
+        aHeldByAnother = true;
+
+    return true;
+}
+
+
+bool KIPLATFORM::IO::FILE_LOCK::IsOpen() const
+{
+    return m_fd >= 0;
+}
+
+
+bool KIPLATFORM::IO::FILE_LOCK::ReadAll( std::string& aContents ) const
+{
+    if( !IsOpen() || lseek( m_fd, 0, SEEK_SET ) < 0 )
+        return false;
+
+    aContents.clear();
+
+    char    buffer[4096];
+    ssize_t bytes;
+
+    while( ( bytes = read( m_fd, buffer, sizeof( buffer ) ) ) > 0 )
+        aContents.append( buffer, static_cast<size_t>( bytes ) );
+
+    return bytes >= 0;
+}
+
+
+bool KIPLATFORM::IO::FILE_LOCK::Rewrite( const std::string& aContents )
+{
+    if( !IsOpen() || ftruncate( m_fd, 0 ) < 0 || lseek( m_fd, 0, SEEK_SET ) < 0 )
+        return false;
+
+    size_t written = 0;
+
+    while( written < aContents.size() )
+    {
+        ssize_t bytes = write( m_fd, aContents.data() + written, aContents.size() - written );
+
+        if( bytes <= 0 )
+            return false;
+
+        written += static_cast<size_t>( bytes );
+    }
+
+    return true;
+}
+
+
+void KIPLATFORM::IO::FILE_LOCK::Release()
+{
+    if( IsOpen() )
+    {
+        // Closing the descriptor releases the lock, same as process death would
+        close( m_fd );
+        m_fd = -1;
+    }
+
+    m_state = STATE::NONE;
+}
+
+#endif // !_WIN32
+
+
+
+KIPLATFORM::IO::FILE_LOCK::~FILE_LOCK()
+{
+    Release();
+}
+
+
+KIPLATFORM::IO::FILE_LOCK::FILE_LOCK( FILE_LOCK&& aOther ) noexcept
+{
+    *this = std::move( aOther );
+}
+
+
+KIPLATFORM::IO::FILE_LOCK& KIPLATFORM::IO::FILE_LOCK::operator=( FILE_LOCK&& aOther ) noexcept
+{
+    if( this == &aOther )
+        return *this;
+
+    Release();
+
+#ifdef _WIN32
+    m_handle = aOther.m_handle;
+    aOther.m_handle = nullptr;
+#else
+    m_fd = aOther.m_fd;
+    aOther.m_fd = -1;
+#endif
+
+    m_state = aOther.m_state;
+    aOther.m_state = STATE::NONE;
+
+    return *this;
 }

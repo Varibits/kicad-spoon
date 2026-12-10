@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <widgets/text_ctrl_eval.h>
@@ -30,7 +26,8 @@ TEXT_CTRL_EVAL::TEXT_CTRL_EVAL( wxWindow* aParent, wxWindowID aId, const wxStrin
                                 const wxPoint& aPos, const wxSize& aSize, long aStyle,
                                 const wxValidator& aValidator, const wxString& aName ) :
         wxTextCtrl( aParent, aId, aValue, aPos, aSize, aStyle | wxTE_PROCESS_ENTER, aValidator, aName ),
-        m_eval( EDA_UNITS::UNSCALED )
+        m_eval( EDA_UNITS::UNSCALED ),
+        m_deferToBinder( false )
 {
     Connect( wxEVT_SET_FOCUS, wxFocusEventHandler( TEXT_CTRL_EVAL::onTextFocusGet ), nullptr, this );
     Connect( wxEVT_KILL_FOCUS, wxFocusEventHandler( TEXT_CTRL_EVAL::onTextFocusLost ), nullptr, this );
@@ -45,11 +42,39 @@ void TEXT_CTRL_EVAL::SetValue( const wxString& aValue )
 }
 
 
+wxString TEXT_CTRL_EVAL::GetFormula() const
+{
+    wxString formula = m_eval.OriginalText();
+
+    if( m_eval.IsValid() && !formula.IsEmpty() && GetValue() == m_eval.Result() )
+        return formula;
+
+    return GetValue();
+}
+
+
+bool TEXT_CTRL_EVAL::RestoreFormula( const wxString& aFormula )
+{
+    if( m_deferToBinder || aFormula.IsEmpty() )
+        return false;
+
+    if( !m_eval.Process( aFormula ) )
+    {
+        // A failed expression must not be handed back to the control on the next focus
+        m_eval.Clear();
+        return false;
+    }
+
+    ChangeValue( m_eval.Result() );
+    return true;
+}
+
+
 void TEXT_CTRL_EVAL::onTextFocusGet( wxFocusEvent& aEvent )
 {
     wxString oldStr = m_eval.OriginalText();
 
-    if( oldStr.length() )
+    if( !m_deferToBinder && oldStr.length() && oldStr != GetValue() )
         SetValue( oldStr );
 
     aEvent.Skip();
@@ -58,6 +83,12 @@ void TEXT_CTRL_EVAL::onTextFocusGet( wxFocusEvent& aEvent )
 
 void TEXT_CTRL_EVAL::onTextFocusLost( wxFocusEvent& aEvent )
 {
+    if( m_deferToBinder )
+    {
+        aEvent.Skip();
+        return;
+    }
+
     if( m_customEval.has_value() )
         m_customEval.value()( this );
     else
@@ -79,6 +110,12 @@ void TEXT_CTRL_EVAL::onTextEnter( wxCommandEvent& aEvent )
 
 void TEXT_CTRL_EVAL::evaluate()
 {
+    if( m_deferToBinder )
+        return;
+
+    // Bypass the override, which would discard the expression that was just evaluated
     if( m_eval.Process( GetValue() ) )
-        SetValue( m_eval.Result() );
+        wxTextCtrl::SetValue( m_eval.Result() );
+    else
+        m_eval.Clear();
 }

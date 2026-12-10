@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <algorithm>
@@ -35,7 +31,6 @@
 #include <settings/common_settings.h>
 #include <trace_helpers.h>
 #include <tool/action_toolbar.h>
-#include <tool/actions.h>
 #include <tool/tool_action.h>
 #include <tool/tool_event.h>
 #include <tool/tool_interactive.h>
@@ -51,6 +46,10 @@
 #include <wx/sizer.h>
 #include <wx/dcclient.h>
 #include <wx/settings.h>
+
+#ifdef __WXMSW__
+#include <windows.h>
+#endif
 
 // Needed to handle adding the plugins to the toolbar
 // TODO (ISM): This should be better abstracted away from the toolbars
@@ -92,14 +91,13 @@ int ACTION_GROUP::GetUIId() const
 
 void ACTION_GROUP::SetDefaultAction( const TOOL_ACTION& aDefault )
 {
-    bool valid = std::any_of( m_actions.begin(), m_actions.end(),
-                              [&]( const TOOL_ACTION* aAction ) -> bool
-                              {
-                                  // For some reason, we can't compare the actions directly
-                                  return aAction->GetId() == aDefault.GetId();
-                              } );
-
-    wxASSERT_MSG( valid, wxS( "Action must be present in a group to be the default" ) );
+    wxASSERT_MSG( std::any_of( m_actions.begin(), m_actions.end(),
+                               [&]( const TOOL_ACTION* aAction ) -> bool
+                               {
+                                   // For some reason, we can't compare the actions directly
+                                   return aAction->GetId() == aDefault.GetId();
+                               } ),
+                  wxS( "Action must be present in a group to be the default" ) );
 
     m_defaultAction = &aDefault;
 }
@@ -178,10 +176,18 @@ void ACTION_TOOLBAR_PALETTE::CheckAction( const TOOL_ACTION& aAction, bool aChec
 }
 
 
-void ACTION_TOOLBAR_PALETTE::Popup( wxWindow* aFocus )
+wxSize ACTION_TOOLBAR_PALETTE::GetFittedSize()
 {
     m_mainSizer->Fit( m_panel );
     SetClientSize( m_panel->GetSize() );
+
+    return m_panel->GetSize();
+}
+
+
+void ACTION_TOOLBAR_PALETTE::Popup( wxWindow* aFocus )
+{
+    GetFittedSize();
 
     wxPopupTransientWindow::Popup( aFocus );
 }
@@ -195,6 +201,37 @@ void ACTION_TOOLBAR_PALETTE::onCharHook( wxKeyEvent& aEvent )
     else
         aEvent.Skip();
 }
+
+
+#ifdef __WXMSW__
+bool ACTION_TOOLBAR_PALETTE::MSWHandleMessage( WXLRESULT* aResult, WXUINT aMessage,
+                                               WXWPARAM aWParam, WXLPARAM aLParam )
+{
+    // The Windows "Activate on hover" option (active window tracking) activates whatever
+    // top-level window the pointer is over. As the pointer travels from the toolbar button
+    // toward this palette it crosses the owner frame, which then steals activation and would
+    // normally deactivate and dismiss this transient popup before the user can reach it.
+    // Ignore that specific deactivation so the palette survives the trip. Dismissal by Escape,
+    // by pressing a palette button, or by switching to any other window is unaffected because
+    // those do not hand activation back to the owner frame.
+    if( aMessage == WM_ACTIVATE && LOWORD( aWParam ) == WA_INACTIVE )
+    {
+        BOOL tracking = FALSE;
+
+        if( ::SystemParametersInfo( SPI_GETACTIVEWINDOWTRACKING, 0, &tracking, 0 ) && tracking )
+        {
+            HWND      activated = reinterpret_cast<HWND>( aLParam );
+            wxWindow* owner = MSWGetOwner();
+
+            if( activated && owner && ::GetAncestor( activated, GA_ROOT ) == owner->GetHWND() )
+                return wxPopupTransientWindowBase::MSWHandleMessage( aResult, aMessage, aWParam,
+                                                                     aLParam );
+        }
+    }
+
+    return wxPopupTransientWindow::MSWHandleMessage( aResult, aMessage, aWParam, aLParam );
+}
+#endif
 
 
 ACTION_TOOLBAR::ACTION_TOOLBAR( EDA_BASE_FRAME* parent, wxWindowID id, const wxPoint& pos, const wxSize& size,
@@ -212,6 +249,7 @@ ACTION_TOOLBAR::ACTION_TOOLBAR( EDA_BASE_FRAME* parent, wxWindowID id, const wxP
 
     Connect( wxEVT_COMMAND_TOOL_CLICKED, wxAuiToolBarEventHandler( ACTION_TOOLBAR::onToolEvent ), nullptr, this );
     Connect( wxEVT_AUITOOLBAR_RIGHT_CLICK, wxAuiToolBarEventHandler( ACTION_TOOLBAR::onRightClick ), nullptr, this );
+    Connect( wxEVT_RIGHT_UP, wxMouseEventHandler( ACTION_TOOLBAR::onRightUp ), nullptr, this );
     Connect( wxEVT_AUITOOLBAR_BEGIN_DRAG, wxAuiToolBarEventHandler( ACTION_TOOLBAR::onItemDrag ), nullptr, this );
     Connect( wxEVT_LEFT_DOWN, wxMouseEventHandler( ACTION_TOOLBAR::onMouseClick ), nullptr, this );
     Connect( wxEVT_LEFT_UP, wxMouseEventHandler( ACTION_TOOLBAR::onMouseClick ), nullptr, this );
@@ -235,14 +273,24 @@ ACTION_TOOLBAR::ACTION_TOOLBAR( EDA_BASE_FRAME* parent, wxWindowID id, const wxP
           [&]( wxDPIChangedEvent& aEvent )
           {
 #ifdef __WXMSW__
-              // Update values which are normally only initialized in wxAuiToolBar::Create
-              // FromDIP is no-op on backends other than wxMSW
-              m_toolPacking = FromDIP( 2 );
-              m_toolBorderPadding = FromDIP( 3 );
+              // Update values which are normally only initialized in wxAuiToolBar::Create.
+              // FromDIP is no-op on backends other than wxMSW.
+              SetToolPacking( FromDIP( 2 ) );
+              SetToolBorderPadding( FromDIP( 3 ) );
 
               wxSize margin_lt = FromDIP( wxSize( 5, 5 ) );
               wxSize margin_rb = FromDIP( wxSize( 2, 2 ) );
               SetMargins( margin_lt.x, margin_lt.y, margin_rb.x, margin_rb.y );
+
+              // Re-realize the toolbar to recalculate all item sizes with the new DPI.
+              // This fixes excessive button padding when moving windows between displays
+              // with different DPI scaling factors.
+              if( GetToolCount() > 0 )
+              {
+                  UpdateControlWidths();
+                  InvalidateBestSize();
+                  KiRealize();
+              }
 #endif
 
               aEvent.Skip();
@@ -254,6 +302,7 @@ ACTION_TOOLBAR::~ACTION_TOOLBAR()
 {
     Disconnect( wxEVT_COMMAND_TOOL_CLICKED, wxAuiToolBarEventHandler( ACTION_TOOLBAR::onToolEvent ), nullptr, this );
     Disconnect( wxEVT_AUITOOLBAR_RIGHT_CLICK, wxAuiToolBarEventHandler( ACTION_TOOLBAR::onRightClick ), nullptr, this );
+    Disconnect( wxEVT_RIGHT_UP, wxMouseEventHandler( ACTION_TOOLBAR::onRightUp ), nullptr, this );
     Disconnect( wxEVT_AUITOOLBAR_BEGIN_DRAG, wxAuiToolBarEventHandler( ACTION_TOOLBAR::onItemDrag ), nullptr, this );
     Disconnect( wxEVT_LEFT_DOWN, wxMouseEventHandler( ACTION_TOOLBAR::onMouseClick ), nullptr, this );
     Disconnect( wxEVT_LEFT_UP, wxMouseEventHandler( ACTION_TOOLBAR::onMouseClick ), nullptr, this );
@@ -289,7 +338,7 @@ std::list<ACTION_TOOLBAR_CONTROL*> ACTION_TOOLBAR::GetCustomControlList( FRAME_T
 
 void ACTION_TOOLBAR::ApplyConfiguration( const TOOLBAR_CONFIGURATION& aConfig )
 {
-    wxASSERT( GetParent() );
+    wxCHECK2( GetParent(), return );
 
     // Keep each group's selection across the rebuild.
     std::map<std::string, std::string> currentGroupItems = m_groupSelections;
@@ -440,7 +489,7 @@ void ACTION_TOOLBAR::Add( const TOOL_ACTION& aAction )
 
 void ACTION_TOOLBAR::Add( const TOOL_ACTION& aAction, bool aIsToggleEntry, bool aIsCancellable )
 {
-    wxASSERT( GetParent() );
+    wxCHECK2( GetParent(), return );
     wxASSERT_MSG( !( aIsCancellable && !aIsToggleEntry ),
                   wxS( "aIsCancellable requires aIsToggleEntry" ) );
 
@@ -490,7 +539,7 @@ void ACTION_TOOLBAR::AddScaledSeparator( wxWindow* aWindow )
 
 void ACTION_TOOLBAR::Add( wxControl* aControl, const wxString& aLabel )
 {
-    wxASSERT( aControl );
+    wxCHECK2( aControl, return );
     m_controlIDs.push_back( aControl->GetId() );
     AddControl( aControl, aLabel );
 }
@@ -510,8 +559,8 @@ void ACTION_TOOLBAR::AddGroup( std::unique_ptr<ACTION_GROUP> aGroup )
     const TOOL_ACTION* defaultAction = aGroup->GetDefaultAction();
     int                iconSize = Pgm().GetCommonSettings()->m_Appearance.toolbar_icon_size;
 
-    wxASSERT( GetParent() );
-    wxASSERT( defaultAction );
+    wxCHECK2( GetParent(), return );
+    wxCHECK2( defaultAction, return );
 
     // Turn this into a toggle entry if any one of the actions is a toggle entry
     bool isToggleEntry = false;
@@ -572,7 +621,7 @@ void ACTION_TOOLBAR::SelectAction( const TOOL_ACTION& aAction )
 
 void ACTION_TOOLBAR::doSelectAction( ACTION_GROUP* aGroup, const TOOL_ACTION& aAction )
 {
-    wxASSERT( GetParent() );
+    wxCHECK2( GetParent(), return );
 
     int groupId = aGroup->GetUIId();
 
@@ -625,11 +674,11 @@ void ACTION_TOOLBAR::UpdateControlWidths()
 void ACTION_TOOLBAR::UpdateControlWidth( int aID )
 {
     wxAuiToolBarItem* item = FindTool( aID );
-    wxASSERT_MSG( item, wxString::Format( "No toolbar item found for ID %d", aID ) );
+    wxCHECK_RET( item, wxString::Format( "No toolbar item found for ID %d", aID ) );
 
     // The control on the toolbar is stored inside the window field of the item
     wxControl* control = dynamic_cast<wxControl*>( item->GetWindow() );
-    wxASSERT_MSG( control, wxString::Format( "No control located in toolbar item with ID %d", aID ) );
+    wxCHECK_RET( control, wxString::Format( "No control located in toolbar item with ID %d", aID ) );
 
     // Update the size the item has stored using the best size of the control
     control->InvalidateBestSize();
@@ -659,6 +708,13 @@ void ACTION_TOOLBAR::UpdateControlWidth( int aID )
 
 void ACTION_TOOLBAR::ClearToolbar()
 {
+    // A group made again gets a new id, so the frame would keep this one's handler for good
+    if( m_toolManager )
+    {
+        for( const auto& [groupId, group] : m_actionGroups )
+            m_toolManager->GetToolHolder()->UnregisterUIUpdateHandler( groupId );
+    }
+
     // Clear all the maps keeping track of our items on the toolbar
     m_toolMenus.clear();
     m_actionGroups.clear();
@@ -733,18 +789,6 @@ void ACTION_TOOLBAR::onToolEvent( wxAuiToolBarEvent& aEvent )
         // Determine if the tool is actually cancellable
         bool isCancellable = ( cancelIt != m_toolCancellable.end() ) ? cancelIt->second : false;
 
-        // The selection tool is a special case because it is the "default" tool and does not show
-        // up on the tool stack. We want to toggle through selection modes only when the tool is
-        // already active.
-        bool selectionSpecialCase = false;
-
-        if( actionIt != m_toolActions.end() )
-        {
-            selectionSpecialCase = m_parent->ToolStackIsEmpty()
-                                   && ( actionIt->second->GetId() == ACTIONS::selectSetRect.GetId()
-                                        || actionIt->second->GetId() == ACTIONS::selectSetLasso.GetId() );
-        }
-
         // The toolbar item is toggled before the event is sent, so we check for it not being
         // toggled to see if it was toggled originally
         if( isCancellable && !GetToolToggled( id ) )
@@ -754,13 +798,12 @@ void ACTION_TOOLBAR::onToolEvent( wxAuiToolBarEvent& aEvent )
             handled = true;
         }
         else if( groupIt != m_actionGroups.end()
-                 && ( selectionSpecialCase
-                      || std::none_of( groupIt->second->GetActions().begin(),
-                                       groupIt->second->GetActions().end(),
-                                       []( const TOOL_ACTION* a )
-                                       {
-                                           return a->IsActivation();
-                                       } ) ) )
+                 && std::none_of( groupIt->second->GetActions().begin(),
+                                  groupIt->second->GetActions().end(),
+                                  []( const TOOL_ACTION* a )
+                                  {
+                                      return a->IsActivation();
+                                  } ) )
         {
             // For non-tool toggle groups (units, crosshair, line modes), cycle to the next
             // action on click. Tool groups (route track, etc.) fall through and just dispatch
@@ -813,15 +856,39 @@ void ACTION_TOOLBAR::onRightClick( wxAuiToolBarEvent& aEvent )
     if( toolId == -1 )
         return;
 
+    showContextMenu( toolId );
+}
+
+
+void ACTION_TOOLBAR::onRightUp( wxMouseEvent& aEvent )
+{
+    // wxAuiToolBar::OnRightDown() uses horizontal-only geometry to reserve its overflow
+    // dead-zone, which on a vertical toolbar kills right-clicks over part of every button.
+    // Hit-test the tool ourselves so the whole button works.
+    wxAuiToolBarItem* item = FindToolByPosition( aEvent.GetX(), aEvent.GetY() );
+
+    if( !item || ( item->GetState() & wxAUI_BUTTON_STATE_DISABLED ) != 0 )
+    {
+        aEvent.Skip();
+        return;
+    }
+
+    // Don't Skip(): suppress wx's own OnRightUp() so the menu is shown exactly once.
+    showContextMenu( item->GetId() );
+}
+
+
+void ACTION_TOOLBAR::showContextMenu( int aToolId )
+{
     // Ensure that the ID maps to a proper tool ID. If right-clicked on a group item, this is needed
     // to get the ID of the currently selected action, since the event's ID is that of the group.
-    const auto actionIt = m_toolActions.find( toolId );
+    const auto actionIt = m_toolActions.find( aToolId );
 
     if( actionIt != m_toolActions.end() )
-        toolId = actionIt->second->GetUIId();
+        aToolId = actionIt->second->GetUIId();
 
     // Find the menu for the action
-    const auto menuIt = m_toolMenus.find( toolId );
+    const auto menuIt = m_toolMenus.find( aToolId );
 
     if( menuIt == m_toolMenus.end() )
         return;
@@ -855,8 +922,8 @@ void ACTION_TOOLBAR::onMouseClick( wxMouseEvent& aEvent )
 
     if( item )
     {
-        // Ensure there is no active palette
-        if( m_palette )
+        // The release that ends the long press must not close the palette it opened
+        if( aEvent.LeftDown() && m_palette )
         {
             m_palette->Hide();
             m_palette->Destroy();
@@ -930,23 +997,25 @@ void ACTION_TOOLBAR::onPaletteEvent( wxCommandEvent& aEvent )
                                       return aAction->GetUIId() == aEvent.GetId();
                                   } );
 
-    if( actionIt != group->GetActions().end() )
+    const TOOL_ACTION* action = ( actionIt != group->GetActions().end() ) ? *actionIt : nullptr;
+
+    // Hide and destroy the palette first so it vanishes immediately, releases
+    // transient window mouse capture, and returns window focus to the canvas
+    // before the tool starts running.
+    palette->Hide();
+    palette->Destroy();
+
+    if( action )
     {
-        const TOOL_ACTION* action = *actionIt;
+        // Update the main toolbar item with the selected action
+        doSelectAction( group, *action );
 
         // Dispatch a tool event
         evt = action->MakeEvent();
         evt->SetHasPosition( false );
         m_toolManager->ProcessEvent( *evt );
         m_toolManager->GetToolHolder()->RefreshCanvas();
-
-        // Update the main toolbar item with the selected action
-        doSelectAction( group, *action );
     }
-
-    // Hide the palette
-    palette->Hide();
-    palette->Destroy();
 }
 
 
@@ -976,66 +1045,15 @@ void ACTION_TOOLBAR::popupPalette( wxAuiToolBarItem* aItem )
     wxPoint pos( ClientToScreen( toolRect.GetPosition() ) );
 
     // True for vertical buttons, false for horizontal
-    bool    dir        = true;
-    size_t  numActions = group->m_actions.size();
-
-    // The size of the palette in the long dimension
-    int paletteLongDim =   ( 2 * PALETTE_BORDER )      // The border on all sides of the buttons
-                         + ( BUTTON_BORDER )           // The border on the start of the buttons
-                         + ( numActions * BUTTON_BORDER )          // The other button borders
-                         + ( numActions * toolRect.GetHeight() );  // The size of the buttons
-
-    // Determine the position of the top left corner of the palette window
-    switch( pane.dock_direction )
-    {
-        case wxAUI_DOCK_TOP:
-            // Top toolbars need to shift the palette window down by the toolbar padding
-            dir = true;                                 // Buttons are vertical in the palette
-            pos = ClientToScreen( toolRect.GetBottomLeft() );
-            pos += wxPoint( -PALETTE_BORDER,            // Shift left to align the button edges
-                            m_bottomPadding );          // Shift down to move away from the toolbar
-            break;
-
-        case wxAUI_DOCK_BOTTOM:
-            // Bottom toolbars need to shift the palette window up by its height (all buttons +
-            // border + toolbar padding)
-            dir = true;                                 // Buttons are vertical in the palette
-            pos = ClientToScreen( toolRect.GetTopLeft() );
-            pos += wxPoint( -PALETTE_BORDER,                       // Shift left to align the button
-                            // Shift up by the entire length of the palette.
-                            -( paletteLongDim + m_topPadding ) );
-            break;
-
-        case wxAUI_DOCK_LEFT:
-            // Left toolbars need to shift the palette window up by the toolbar padding
-            dir = false;                               // Buttons are horizontal in the palette
-            pos = ClientToScreen( toolRect.GetTopRight() );
-            pos += wxPoint( m_rightPadding,            // Shift right to move away from the toolbar
-                            -( PALETTE_BORDER ) );     // Shift up to align the button tops
-            break;
-
-        case wxAUI_DOCK_RIGHT:
-            // Right toolbars need to shift the palette window left by its width (all buttons +
-            // border + toolbar padding)
-            dir = false;                                // Buttons are horizontal in the palette
-            pos = ClientToScreen( toolRect.GetTopLeft() );
-
-            // Shift left by the entire length of the palette.
-            pos += wxPoint( -( paletteLongDim + m_leftPadding ),
-                            -( PALETTE_BORDER  ) );                // Shift up to align the button
-            break;
-    }
+    bool dir = pane.dock_direction != wxAUI_DOCK_LEFT && pane.dock_direction != wxAUI_DOCK_RIGHT;
 
     m_palette = new ACTION_TOOLBAR_PALETTE( GetParent(), dir );
 
-    // We handle the button events in the toolbar class, so connect the right handler
     m_palette->SetGroup( group );
     m_palette->SetButtonSize( toolRect );
     m_palette->Connect( wxEVT_BUTTON, wxCommandEventHandler( ACTION_TOOLBAR::onPaletteEvent ), nullptr, this );
 
 
-    // Add the actions in the group to the palette and update their enabled state
-    // We purposely don't check items in the palette
     for( const TOOL_ACTION* action : group->m_actions )
     {
         wxUpdateUIEvent evt( action->GetUIId() );
@@ -1046,6 +1064,45 @@ void ACTION_TOOLBAR::popupPalette( wxAuiToolBarItem* aItem )
 
         if( evt.GetSetEnabled() )
             m_palette->EnableAction( *action, evt.GetEnabled() );
+    }
+
+    wxSize paletteSize = m_palette->GetFittedSize();
+
+    // Determine the position of the top left corner of the palette window
+    switch( pane.dock_direction )
+    {
+        case wxAUI_DOCK_TOP:
+            // Top toolbars need to shift the palette window down by the toolbar padding
+            pos = ClientToScreen( toolRect.GetBottomLeft() );
+            pos += wxPoint( -PALETTE_BORDER,            // Shift left to align the button edges
+                            m_bottomPadding );          // Shift down to move away from the toolbar
+            break;
+
+        case wxAUI_DOCK_BOTTOM:
+            // Bottom toolbars need to shift the palette window up by its height (all buttons +
+            // border + toolbar padding)
+            pos = ClientToScreen( toolRect.GetTopLeft() );
+            pos += wxPoint( -PALETTE_BORDER, // Shift left to align the button
+                            // Shift up by the entire length of the palette.
+                            -( paletteSize.GetHeight() + m_topPadding ) );
+            break;
+
+        case wxAUI_DOCK_LEFT:
+            // Left toolbars open the palette to the right, with a small extra nudge so it does not
+            // paint over the toolbar icon that opened it.
+            pos = ClientToScreen( toolRect.GetTopRight() );
+            pos += wxPoint( m_rightPadding + PALETTE_BORDER, 0 );
+            break;
+
+        case wxAUI_DOCK_RIGHT:
+            // Right toolbars need to shift the palette window left by its width (all buttons +
+            // border + toolbar padding)
+            pos = ClientToScreen( toolRect.GetTopLeft() );
+
+            // Shift left by the palette length, with a small extra nudge so it does not paint over
+            // the toolbar icon that opened it.
+            pos += wxPoint( -( paletteSize.GetWidth() + m_leftPadding + PALETTE_BORDER ), 0 );
+            break;
     }
 
     // Release the mouse to ensure the first click will be recognized in the palette
@@ -1108,8 +1165,11 @@ void ACTION_TOOLBAR::OnCustomRender(wxDC& aDc, const wxAuiToolBarItem& aItem, co
 
 bool ACTION_TOOLBAR::KiRealize()
 {
+    // Realize() leaves out a hidden overflow button and nothing adds it back once the tools stop fitting
+    SetOverflowVisible( true );
+
 #if wxCHECK_VERSION( 3, 3, 0 )
-    return Realize();
+    bool retval = Realize();
 #else
     wxClientDC dc( this );
 
@@ -1150,14 +1210,15 @@ bool ACTION_TOOLBAR::KiRealize()
     }
 
     Refresh( false );
-    return retval;
 #endif
+
+    SetOverflowVisible( !GetToolBarFits() );
+    return retval;
 }
 
 
 void ACTION_TOOLBAR::onThemeChanged( wxSysColourChangedEvent &aEvent )
 {
-    GetBitmapStore()->ThemeChanged();
     RefreshBitmaps();
 
     aEvent.Skip();
@@ -1212,7 +1273,9 @@ ACTION_TOOLBAR_CONTROL ACTION_TOOLBAR_CONTROLS::ipcScripting( "control.IPCPlugin
                                                               _( "IPC/Scripting plugins" ),
                                                               _( "Region to hold the IPC/Scripting action buttons" ),
                                                               { FRAME_SCH,
-                                                                FRAME_PCB_EDITOR } );
+                                                                FRAME_SCH_SYMBOL_EDITOR,
+                                                                FRAME_PCB_EDITOR,
+                                                                FRAME_FOOTPRINT_EDITOR } );
 
 ACTION_TOOLBAR_CONTROL ACTION_TOOLBAR_CONTROLS::layerSelector( "control.LayerSelector",
                                                                _( "Layer selector" ),

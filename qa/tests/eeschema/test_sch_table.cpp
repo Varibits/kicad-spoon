@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
@@ -124,6 +120,40 @@ BOOST_AUTO_TEST_CASE( TableCompareByCellCount )
     // Smaller table should be < larger table
     BOOST_CHECK( *smallTable < *largeTable );
     BOOST_CHECK( !( *largeTable < *smallTable ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( CellAddrCarriesPastZ )
+{
+    // Issue 25799: column 26 was named "A" again.
+
+    std::unique_ptr<SCH_TABLE> table( createTable( 703, 1406, 0, 0 ) );
+
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 0 )->GetAddr(), "A0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 25 )->GetAddr(), "Z0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 26 )->GetAddr(), "AA0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 27 )->GetAddr(), "AB0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 51 )->GetAddr(), "AZ0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 52 )->GetAddr(), "BA0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 701 )->GetAddr(), "ZZ0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 702 )->GetAddr(), "AAA0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 1, 26 )->GetAddr(), "AA1" );
+}
+
+
+BOOST_AUTO_TEST_CASE( CellAddrResolvesThroughCellFunction )
+{
+    // A reference built from a cell's own address has to reach that cell.
+
+    std::unique_ptr<SCH_TABLE> table( createTable( 30, 30, 0, 0 ) );
+
+    SCH_TABLECELL* target = table->GetCell( 0, 26 );
+    SCH_TABLECELL* source = table->GetCell( 0, 0 );
+
+    target->SetText( wxT( "target" ) );
+    source->SetText( wxString::Format( wxT( "${CELL(\"%s\")}" ), target->GetAddr() ) );
+
+    BOOST_CHECK_EQUAL( source->GetShownText( nullptr, nullptr, INTERNAL ), "target" );
 }
 
 

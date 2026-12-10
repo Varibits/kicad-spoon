@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef DXF2BRD_ITEMS_H
@@ -28,6 +24,7 @@
 #include "graphics_import_plugin.h"
 #include "graphics_importer_buffer.h"
 #include "wx/translation.h"
+#include <wx/arrstr.h>
 
 #include <dl_creationadapter.h>
 #include <dl_dxf.h>
@@ -207,6 +204,19 @@ enum class DXF_IMPORT_UNITS
 
 
 /**
+ * @return the translated names of the units offered for a DXF file without $INSUNITS, in the
+ *         order used by #DxfImportUnitFromChoice().
+ */
+wxArrayString GetDxfImportUnitChoices();
+
+/**
+ * @return the unit at \a aSelection in #GetDxfImportUnitChoices(), or DXF_IMPORT_UNITS::DEFAULT
+ *         when \a aSelection is wxNOT_FOUND or otherwise out of range.
+ */
+DXF_IMPORT_UNITS DxfImportUnitFromChoice( int aSelection );
+
+
+/**
  * This class import DXF ASCII files and convert basic entities to board entities.
  * It depends on the dxflib library.
  */
@@ -231,7 +241,6 @@ public:
     }
 
     bool Load( const wxString& aFileName ) override;
-    bool LoadFromMemory( const wxMemoryBuffer& aMemBuffer ) override;
     bool Import() override;
 
     double GetImageWidth() const override;
@@ -260,7 +269,7 @@ public:
      *
      * DXFs can lack units by design which requires the importing software to make the decision.
      *
-     * @param aUnits is the default unit of the DXF to assume.
+     * @param aUnit is the default unit of the DXF to assume.
      */
     void SetUnit( DXF_IMPORT_UNITS aUnit )
     {
@@ -272,7 +281,7 @@ public:
      *
      * DXF files have no line width explicit parameter, it will be most of time the line width
      * of imported lines.
-     *f
+     *
      * @param aWidth is the line width in mm.
      */
     void SetDefaultLineWidthMM( double aWidth )
@@ -312,19 +321,13 @@ public:
     bool ImportDxfFile( const wxString& aFile );
 
     /**
-     * Implementation of the method used for communicate with this filter.
-     *
-     * @param aMemBuffer is the memory bufferr.
-     */
-    bool ImportDxfFile( const wxMemoryBuffer& aMemBuffer );
-
-    /**
      * @return the list of messages in one string. Each message ends by '\n'
      */
     const wxString& GetMessages() const override
     {
         return m_messages;
     }
+
     // report message to keep trace of not supported dxf entities:
     void ReportMsg( const wxString& aMessage ) override;
 

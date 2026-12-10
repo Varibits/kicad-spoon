@@ -15,19 +15,18 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <advanced_config.h>
+#include <sch_shape.h>
 #include <algorithm>
 #include <cmath>
 #include <memory>
 #include <optional>
 #include <set>
 #include <wx/log.h>
+#include <wx/utils.h>
 #include <trigo.h>
 #include <gal/graphics_abstraction_layer.h>
 #include <tool/tool_manager.h>
@@ -79,6 +78,95 @@ static bool isGraphicItemForDrop( const SCH_ITEM* aItem )
         return static_cast<const SCH_LINE*>( aItem )->IsGraphicLine();
     default:
         return false;
+    }
+}
+
+
+static std::vector<SCH_ITEM*> collectDropItems( const SCH_SELECTION& aSelection )
+{
+    std::vector<SCH_ITEM*> items;
+
+    for( EDA_ITEM* edaItem : aSelection )
+    {
+        SCH_ITEM* schItem = static_cast<SCH_ITEM*>( edaItem );
+
+        items.push_back( schItem );
+
+        if( schItem->Type() == SCH_GROUP_T )
+        {
+            schItem->RunOnChildren(
+                    [&]( SCH_ITEM* aChild )
+                    {
+                        items.push_back( aChild );
+                    },
+                    RECURSE_MODE::RECURSE );
+        }
+    }
+
+    return items;
+}
+
+
+// Distance of a point along a sheet border, clockwise from the top-left corner.
+static long long sheetBorderArc( const SCH_SHEET* aSheet, SHEET_SIDE aSide, const VECTOR2I& aPos )
+{
+    long long left = aSheet->GetPosition().x;
+    long long top = aSheet->GetPosition().y;
+    long long w = aSheet->GetSize().x;
+    long long h = aSheet->GetSize().y;
+    long long right = left + w;
+    long long bot = top + h;
+
+    switch( aSide )
+    {
+    case SHEET_SIDE::TOP: return aPos.x - left;
+    case SHEET_SIDE::RIGHT: return w + ( aPos.y - top );
+    case SHEET_SIDE::BOTTOM: return w + h + ( right - aPos.x );
+    case SHEET_SIDE::LEFT: return 2 * w + h + ( bot - aPos.y );
+    default: return 0;
+    }
+}
+
+
+// Inverse of sheetBorderArc(), turns a border distance back into a point and edge.
+static void sheetBorderPos( const SCH_SHEET* aSheet, long long aArc, VECTOR2I& aPos, SHEET_SIDE& aSide )
+{
+    long long left = aSheet->GetPosition().x;
+    long long top = aSheet->GetPosition().y;
+    long long w = aSheet->GetSize().x;
+    long long h = aSheet->GetSize().y;
+    long long right = left + w;
+    long long bot = top + h;
+    long long perimeter = 2 * ( w + h );
+
+    if( perimeter <= 0 )
+    {
+        aPos = VECTOR2I( (int) left, (int) top );
+        aSide = SHEET_SIDE::TOP;
+        return;
+    }
+
+    aArc = ( ( aArc % perimeter ) + perimeter ) % perimeter;
+
+    if( aArc <= w )
+    {
+        aSide = SHEET_SIDE::TOP;
+        aPos = VECTOR2I( (int) ( left + aArc ), (int) top );
+    }
+    else if( aArc <= w + h )
+    {
+        aSide = SHEET_SIDE::RIGHT;
+        aPos = VECTOR2I( (int) right, (int) ( top + ( aArc - w ) ) );
+    }
+    else if( aArc <= 2 * w + h )
+    {
+        aSide = SHEET_SIDE::BOTTOM;
+        aPos = VECTOR2I( (int) ( right - ( aArc - w - h ) ), (int) bot );
+    }
+    else
+    {
+        aSide = SHEET_SIDE::LEFT;
+        aPos = VECTOR2I( (int) left, (int) ( bot - ( aArc - 2 * w - h ) ) );
     }
 }
 
@@ -170,6 +258,7 @@ void SCH_MOVE_TOOL::Reset( RESET_REASON aReason )
             m_changedDragLines.clear();
             m_specialCaseLabels.clear();
             m_specialCaseSheetPins.clear();
+            m_sheetPinDragArc.clear();
             m_hiddenJunctions.clear();
 
             // Clear any preview
@@ -479,14 +568,40 @@ void SCH_MOVE_TOOL::orthoLineDrag( SCH_COMMIT* aCommit, SCH_LINE* line, const VE
 
 int SCH_MOVE_TOOL::Main( const TOOL_EVENT& aEvent )
 {
+    MOVE_MODE mode = MOVE;
+
     if( aEvent.IsAction( &SCH_ACTIONS::drag ) )
-        m_mode = DRAG;
+        mode = DRAG;
     else if( aEvent.IsAction( &SCH_ACTIONS::breakWire ) )
-        m_mode = BREAK;
+        mode = BREAK;
     else if( aEvent.IsAction( &SCH_ACTIONS::slice ) )
-        m_mode = SLICE;
-    else
-        m_mode = MOVE;
+        mode = SLICE;
+
+    bool requestedModeIsDragLike = mode != MOVE;
+    bool currentModeIsDragLike = m_mode != MOVE;
+
+    if( m_moveInProgress )
+    {
+        if( requestedModeIsDragLike != currentModeIsDragLike )
+        {
+            EDA_ITEM* item = m_selectionTool->GetSelection().Front();
+
+            if( item && !item->IsNew() )
+                m_toolMgr->PostAction( SCH_ACTIONS::restartMove, mode );
+        }
+        else
+        {
+            // Repeating the tool hotkey places the moving items.
+            m_toolMgr->PostAction( ACTIONS::cursorClick );
+        }
+
+        return 0;
+    }
+
+    if( m_inMoveTool )
+        return 0;
+
+    m_mode = mode;
 
     if( SCH_COMMIT* commit = dynamic_cast<SCH_COMMIT*>( aEvent.Commit() ) )
     {
@@ -608,18 +723,9 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
 {
     KIGFX::VIEW_CONTROLS* controls = getViewControls();
     EE_GRID_HELPER        grid( m_toolMgr );
-    bool                  currentModeIsDragLike = ( m_mode != MOVE );
-    bool                  wasDragging = m_moveInProgress && currentModeIsDragLike;
     bool                  didAtLeastOneBreak = false;
 
     m_anchorPos.reset();
-
-    // Check if already in progress and handle state transitions
-    if( checkMoveInProgress( aEvent, aCommit, currentModeIsDragLike, wasDragging ) )
-        return false;
-
-    if( m_inMoveTool )      // Must come after m_moveInProgress checks above...
-        return false;
 
     REENTRANCY_GUARD guard( &m_inMoveTool );
 
@@ -654,7 +760,14 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
     if( EESCHEMA_SETTINGS* cfg = m_frame->eeconfig() )
         netCollisionMarkersEnabled = cfg->m_Selection.drag_net_collision_markers;
 
-    if( !selection.Empty() && netCollisionMarkersEnabled )
+    const bool graphicsOnly = ADVANCED_CFG::GetCfg().m_ConnectivityEngine
+            && std::all_of( selection.begin(), selection.end(),
+                            []( EDA_ITEM* item )
+                            {
+                                return isGraphicItemForDrop( static_cast<SCH_ITEM*>( item ) );
+                            } );
+
+    if( !selection.Empty() && !graphicsOnly && netCollisionMarkersEnabled )
     {
         netCollisionMonitor = std::make_unique<SCH_DRAG_NET_COLLISION_MONITOR>( m_frame, m_view );
         netCollisionMonitor->Initialize( selection );
@@ -662,20 +775,32 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
 
     bool lastCtrlDown = false;
 
+    // When items are pasted via Ctrl+V, the Ctrl key is still held when the move tool
+    // starts. Ctrl disables grid snapping, so the pasted items would track off-grid.
+    // The synthetic move action event carries no modifier bits, so query the live
+    // keyboard state and ignore Ctrl until the user releases and re-presses it.
+    bool pasteHoldingCtrl = false;
+
+    for( EDA_ITEM* item : selection )
+    {
+        if( item->HasFlag( IS_PASTED ) )
+        {
+            pasteHoldingCtrl = wxGetKeyState( WXK_CONTROL );
+            break;
+        }
+    }
+
     Activate();
 
     // Must be done after Activate() so that it gets set into the correct context
     controls->ShowCursor( true );
 
-    m_frame->PushTool( aEvent );
+    SCOPED_TOOL_PUSHER raii( m_frame, aEvent );
 
+    // Note that it's important to go through push/pop even when the selection is empty.
+    // This keeps other tools from having to special-case an empty move.
     if( selection.Empty() )
-    {
-        // Note that it's important to go through push/pop even when the selection is empty.
-        // This keeps other tools from having to special-case an empty move.
-        m_frame->PopTool( aEvent );
         return false;
-    }
 
     bool        restore_state = false;
     TOOL_EVENT  copy = aEvent;
@@ -702,9 +827,21 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
 
         m_frame->GetCanvas()->SetCurrentCursor( currentCursor );
         grid.SetSnap( !evt->Modifier( MD_SHIFT ) );
-        grid.SetUseGrid( getView()->GetGAL()->GetGridSnapping() && !evt->DisableGridSnapping() );
 
         bool ctrlDown = evt->Modifier( MD_CTRL );
+
+        // Only real input events carry modifier state; the synthetic move action does not.
+        bool hasModifierState = evt->Category() == TC_MOUSE || evt->Category() == TC_KEYBOARD;
+
+        if( pasteHoldingCtrl && hasModifierState && !ctrlDown )
+            pasteHoldingCtrl = false;
+
+        // The paste-held Ctrl only masks grid snapping.  Ctrl also forces a graphics-only drop
+        // into a sheet, and that gesture must still honor a physically-held key.
+        bool gridSnapDisabled = ctrlDown && !pasteHoldingCtrl;
+
+        grid.SetUseGrid( getView()->GetGAL()->GetGridSnapping() && !gridSnapDisabled );
+
         lastCtrlDown = ctrlDown;
 
         if( evt->IsAction( &SCH_ACTIONS::restartMove )
@@ -716,9 +853,15 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
         {
             refreshTraits();
 
-            if( !m_moveInProgress )    // Prepare to start moving/dragging
+            if( evt->IsAction( &SCH_ACTIONS::restartMove ) )
             {
-                initializeMoveOperation( aEvent, selection, aCommit, internalPoints, snapLayer );
+                restartMoveOperation( *evt, selection, aCommit, internalPoints, snapLayer );
+                prevPos = m_cursor;
+                refreshTraits();
+            }
+            else if( !m_moveInProgress ) // Prepare to start moving/dragging
+            {
+                startMoveOperation( selection, aCommit, internalPoints, snapLayer );
                 prevPos = m_cursor;
                 refreshTraits();
             }
@@ -778,7 +921,8 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
             }
             else
             {
-                m_cursor = grid.BestSnapAnchor( controls->GetCursorPosition( false ), snapLayer, selection );
+                m_cursor = grid.ResolveSnap( controls->GetCursorPosition( false ), snapLayer, selection, prevPos )
+                                .position;
             }
 
             if( axisLock == AXIS_LOCK::HORIZONTAL )
@@ -787,11 +931,22 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
                 m_cursor.x = prevPos.x;
 
             // Find potential target sheet for dropping
-            SCH_SHEET* sheet = findTargetSheet( selection, m_cursor, selectionHasSheetPins,
-                                                selectionIsGraphicsOnly, ctrlDown );
+            SCH_SHEET* sheet = nullptr;
+
+            if( dropCanRelocateSelection( selection ) )
+            {
+                sheet = findTargetSheet( selection, m_cursor, selectionHasSheetPins, selectionIsGraphicsOnly,
+                                         ctrlDown );
+            }
 
             if( sheet != hoverSheet )
             {
+                if( hoverSheet )
+                {
+                    hoverSheet->ClearFlags( BRIGHTENED );
+                    m_frame->UpdateItem( hoverSheet, false );
+                }
+
                 hoverSheet = sheet;
 
                 if( hoverSheet )
@@ -913,10 +1068,14 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
         //------------------------------------------------------------------------
         // Handle drop
         //
-        else if( evt->IsMouseUp( BUT_LEFT ) || evt->IsClick( BUT_LEFT ) )
+        else if( evt->IsMouseUp( BUT_LEFT )
+                || evt->IsClick( BUT_LEFT )
+                || evt->IsAction( &ACTIONS::cursorClick ) )
         {
             if( m_mode != BREAK )
+            {
                 break; // Finish
+            }
             else
             {
                 didAtLeastOneBreak = true;
@@ -936,7 +1095,8 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
                 }
             }
         }
-        else if( evt->IsDblClick( BUT_LEFT ) )
+        else if( evt->IsDblClick( BUT_LEFT )
+                || evt->IsAction( &ACTIONS::cursorDblClick ) )
         {
             // Double click always finishes, even breaks
             break;
@@ -969,9 +1129,17 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
 
     } while( ( evt = Wait() ) ); //Should be assignment not equality test
 
+    // A shutdown abandons the move rather than committing it
+    if( !evt )
+        restore_state = true;
+
     SCH_SHEET* targetSheet = hoverSheet;
 
     if( selectionHasSheetPins || ( selectionIsGraphicsOnly && !lastCtrlDown ) )
+        targetSheet = nullptr;
+
+    // Re-test the mode, which can change mid-operation
+    if( !dropCanRelocateSelection( selection ) )
         targetSheet = nullptr;
 
     if( hoverSheet )
@@ -982,6 +1150,9 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
 
     if( restore_state )
     {
+        for( const HIDDEN_JUNCTION& hidden : m_hiddenJunctions )
+            m_view->Hide( hidden.m_junction, false );
+
         m_selectionTool->RemoveItemsFromSel( &m_dragAdditions, QUIET_MODE );
 
         // Clear the split-segment selection that preprocessBreakOrSliceSelection() built
@@ -1012,45 +1183,8 @@ bool SCH_MOVE_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, SCH_COMMIT* aComm
 
     m_hiddenJunctions.clear();
     m_view->ClearPreview();
-    m_frame->PopTool( aEvent );
 
     return !restore_state;
-}
-
-
-bool SCH_MOVE_TOOL::checkMoveInProgress( const TOOL_EVENT& aEvent, SCH_COMMIT* aCommit, bool aCurrentModeIsDragLike,
-                                         bool aWasDragging )
-{
-    KIGFX::VIEW_CONTROLS* controls = getViewControls();
-
-    if( !m_moveInProgress )
-        return false;
-
-    if( aCurrentModeIsDragLike != aWasDragging )
-    {
-        EDA_ITEM* sel = m_selectionTool->GetSelection().Front();
-
-        if( sel && !sel->IsNew() )
-        {
-            // Reset the selected items so we can start again with the current drag mode state
-            aCommit->Revert();
-
-            m_selectionTool->RemoveItemsFromSel( &m_dragAdditions, QUIET_MODE );
-            m_anchorPos = m_cursor - m_moveOffset;
-            m_moveInProgress = false;
-            controls->SetAutoPan( false );
-
-            // Give it a kick so it doesn't have to wait for the first mouse movement to refresh
-            m_toolMgr->PostAction( SCH_ACTIONS::restartMove );
-        }
-    }
-    else
-    {
-        // The tool hotkey is interpreted as a click when already dragging/moving
-        m_toolMgr->PostAction( ACTIONS::cursorClick );
-    }
-
-    return true;
 }
 
 
@@ -1094,16 +1228,14 @@ void SCH_MOVE_TOOL::refreshSelectionTraits( const SCH_SELECTION& aSelection, boo
     aHasGraphicItems = false;
     aHasNonGraphicItems = false;
 
-    for( EDA_ITEM* edaItem : aSelection )
+    for( SCH_ITEM* schItem : collectDropItems( aSelection ) )
     {
-        SCH_ITEM* schItem = static_cast<SCH_ITEM*>( edaItem );
-
         if( schItem->Type() == SCH_SHEET_PIN_T )
             aHasSheetPins = true;
 
         if( isGraphicItemForDrop( schItem ) )
             aHasGraphicItems = true;
-        else if( schItem->Type() != SCH_SHEET_T )
+        else if( schItem->Type() != SCH_SHEET_T && schItem->Type() != SCH_GROUP_T )
             aHasNonGraphicItems = true;
     }
 
@@ -1201,14 +1333,54 @@ void SCH_MOVE_TOOL::setupItemsForMove( SCH_SELECTION& aSelection, std::vector<DA
 }
 
 
-void SCH_MOVE_TOOL::initializeMoveOperation( const TOOL_EVENT& aEvent, SCH_SELECTION& aSelection, SCH_COMMIT* aCommit,
-                                             std::vector<DANGLING_END_ITEM>& aInternalPoints,
-                                             GRID_HELPER_GRIDS&              aSnapLayer )
+void SCH_MOVE_TOOL::restartMoveOperation( const TOOL_EVENT& aEvent, SCH_SELECTION& aSelection, SCH_COMMIT* aCommit,
+                                          std::vector<DANGLING_END_ITEM>& aInternalPoints,
+                                          GRID_HELPER_GRIDS&              aSnapLayer )
 {
-    KIGFX::VIEW_CONTROLS* controls = getViewControls();
-    EE_GRID_HELPER        grid( m_toolMgr );
-    SCH_ITEM*             sch_item = static_cast<SCH_ITEM*>( aSelection.Front() );
-    bool                  placingNewItems = sch_item && sch_item->IsNew();
+    // Revert through the active operation's commit before collecting the new drag items.
+    for( const HIDDEN_JUNCTION& hidden : m_hiddenJunctions )
+        m_view->Hide( hidden.m_junction, false );
+
+    m_hiddenJunctions.clear();
+
+    m_selectionTool->RemoveItemsFromSel( &m_dragAdditions, QUIET_MODE );
+    clearNewDragLines();
+    m_view->ClearPreview();
+
+    aCommit->Revert();
+    m_changedDragLines.clear();
+    m_lineConnectionCache.clear();
+
+    m_anchorPos = m_cursor - m_moveOffset;
+    m_moveOffset = VECTOR2I( 0, 0 );
+
+    m_mode = aEvent.Parameter<MOVE_MODE>();
+    m_moveInProgress = false;
+    getViewControls()->SetAutoPan( false );
+
+    preprocessBreakOrSliceSelection( aCommit, aEvent );
+    prepareMoveOperation( aSelection, aCommit, aInternalPoints, aSnapLayer );
+
+    if( m_mode == BREAK && m_breakPos )
+    {
+        m_anchorPos = *m_breakPos;
+        aSelection.SetReferencePoint( *m_anchorPos );
+        m_breakPos.reset();
+    }
+
+    // Leave the actual cursor in place. The event loop reapplies the full displacement,
+    // including orthogonal wire bends and attached label positioning.
+    m_cursor = *m_anchorPos;
+    getViewControls()->SetAutoPan( true );
+    m_moveInProgress = true;
+}
+
+
+void SCH_MOVE_TOOL::prepareMoveOperation( SCH_SELECTION& aSelection, SCH_COMMIT* aCommit,
+                                          std::vector<DANGLING_END_ITEM>& aInternalPoints,
+                                          GRID_HELPER_GRIDS&              aSnapLayer )
+{
+    EE_GRID_HELPER grid( m_toolMgr );
 
     //------------------------------------------------------------------------
     // Setup a drag or a move
@@ -1216,6 +1388,7 @@ void SCH_MOVE_TOOL::initializeMoveOperation( const TOOL_EVENT& aEvent, SCH_SELEC
     m_dragAdditions.clear();
     m_specialCaseLabels.clear();
     m_specialCaseSheetPins.clear();
+    m_sheetPinDragArc.clear();
     aInternalPoints.clear();
     clearNewDragLines();
 
@@ -1230,41 +1403,7 @@ void SCH_MOVE_TOOL::initializeMoveOperation( const TOOL_EVENT& aEvent, SCH_SELEC
     setupItemsForDrag( aSelection, aCommit );
     setupItemsForMove( aSelection, aInternalPoints );
 
-    // Hide junctions connected to line endpoints that are not selected
-    m_hiddenJunctions.clear();
-
-    for( EDA_ITEM* item : aSelection )
-        item->SetFlags( STRUCT_DELETED );
-
-    for( EDA_ITEM* edaItem : aSelection )
-    {
-        if( edaItem->Type() != SCH_LINE_T )
-            continue;
-
-        SCH_LINE* line = static_cast<SCH_LINE*>( edaItem );
-
-        for( const VECTOR2I& pt : line->GetConnectionPoints() )
-        {
-            SCH_JUNCTION* jct = static_cast<SCH_JUNCTION*>( m_frame->GetScreen()->GetItem( pt, 0, SCH_JUNCTION_T ) );
-
-            if( jct && !jct->IsSelected()
-                && std::find( m_hiddenJunctions.begin(), m_hiddenJunctions.end(), jct ) == m_hiddenJunctions.end() )
-            {
-                JUNCTION_HELPERS::POINT_INFO info = JUNCTION_HELPERS::AnalyzePoint( m_frame->GetScreen()->Items(),
-                                                                                    pt, false );
-
-                if( !info.isJunction )
-                {
-                    jct->SetFlags( STRUCT_DELETED );
-                    m_frame->RemoveFromScreen( jct, m_frame->GetScreen() );
-                    aCommit->Removed( jct, m_frame->GetScreen() );
-                }
-            }
-        }
-    }
-
-    for( EDA_ITEM* item : aSelection )
-        item->ClearFlags( STRUCT_DELETED );
+    recordRedundantJunctions( aSelection );
 
     // Generic setup
     aSnapLayer = grid.GetSelectionGrid( aSelection );
@@ -1313,7 +1452,25 @@ void SCH_MOVE_TOOL::initializeMoveOperation( const TOOL_EVENT& aEvent, SCH_SELEC
                 RECURSE_MODE::RECURSE );
 
         schItem->SetStoredPos( schItem->GetPosition() );
+
+        if( schItem->Type() == SCH_SHEET_PIN_T && schItem->GetParent() && !schItem->GetParent()->IsSelected() )
+        {
+            SCH_SHEET_PIN* pin = static_cast<SCH_SHEET_PIN*>( schItem );
+            m_sheetPinDragArc[pin] = sheetBorderArc( pin->GetParent(), pin->GetSide(), pin->GetPosition() );
+        }
     }
+}
+
+
+void SCH_MOVE_TOOL::startMoveOperation( SCH_SELECTION& aSelection, SCH_COMMIT* aCommit,
+                                        std::vector<DANGLING_END_ITEM>& aInternalPoints, GRID_HELPER_GRIDS& aSnapLayer )
+{
+    KIGFX::VIEW_CONTROLS* controls = getViewControls();
+    EE_GRID_HELPER        grid( m_toolMgr );
+    SCH_ITEM*             sch_item = static_cast<SCH_ITEM*>( aSelection.Front() );
+    bool                  placingNewItems = sch_item && sch_item->IsNew();
+
+    prepareMoveOperation( aSelection, aCommit, aInternalPoints, aSnapLayer );
 
     // Set up the starting position and move/drag offset
     m_cursor = controls->GetCursorPosition();
@@ -1327,11 +1484,7 @@ void SCH_MOVE_TOOL::initializeMoveOperation( const TOOL_EVENT& aEvent, SCH_SELEC
         m_breakPos.reset();
     }
 
-    if( aEvent.IsAction( &SCH_ACTIONS::restartMove ) )
-    {
-        wxASSERT_MSG( m_anchorPos, "Should be already set from previous cmd" );
-    }
-    else if( placingNewItems )
+    if( placingNewItems )
     {
         m_anchorPos = aSelection.GetReferencePoint();
     }
@@ -1385,6 +1538,7 @@ void SCH_MOVE_TOOL::initializeMoveOperation( const TOOL_EVENT& aEvent, SCH_SELEC
     }
 
     controls->SetCursorPosition( m_cursor, false );
+
     controls->SetAutoPan( true );
     m_moveInProgress = true;
 }
@@ -1393,8 +1547,10 @@ void SCH_MOVE_TOOL::initializeMoveOperation( const TOOL_EVENT& aEvent, SCH_SELEC
 SCH_SHEET* SCH_MOVE_TOOL::findTargetSheet( const SCH_SELECTION& aSelection, const VECTOR2I& aCursorPos,
                                            bool aHasSheetPins, bool aIsGraphicsOnly, bool aCtrlDown )
 {
+    std::vector<SCH_ITEM*> dropItems = collectDropItems( aSelection );
+
     // Fields are children of their parent item and must not be dropped into a sheet
-    for( EDA_ITEM* it : aSelection )
+    for( SCH_ITEM* it : dropItems )
     {
         if( it->Type() == SCH_FIELD_T )
             return nullptr;
@@ -1403,19 +1559,17 @@ SCH_SHEET* SCH_MOVE_TOOL::findTargetSheet( const SCH_SELECTION& aSelection, cons
     // Determine potential target sheet
     SCH_SHEET* sheet = dynamic_cast<SCH_SHEET*>( m_frame->GetScreen()->GetItem( aCursorPos, 0, SCH_SHEET_T ) );
 
-    if( sheet && ( sheet->IsSelected() || sheet->HasFlag( IS_MOVING ) ) )
-        sheet = nullptr;  // Never target a selected sheet
+    // Don't target a moving sheet
+    if( sheet && ( sheet->IsSelected() || sheet->HasFlag( IS_MOVING ) || sheet->HasSelectedAncestorGroup() ) )
+        sheet = nullptr;
 
     if( !sheet )
     {
         // Build current selection bounding box in its (already moved) position
         BOX2I selBBox;
 
-        for( EDA_ITEM* it : aSelection )
-        {
-            if( SCH_ITEM* schIt = dynamic_cast<SCH_ITEM*>( it ) )
-                selBBox.Merge( schIt->GetBoundingBox() );
-        }
+        for( SCH_ITEM* it : dropItems )
+            selBBox.Merge( it->GetBoundingBox() );
 
         if( selBBox.GetWidth() > 0 && selBBox.GetHeight() > 0 )
         {
@@ -1428,8 +1582,11 @@ SCH_SHEET* SCH_MOVE_TOOL::findTargetSheet( const SCH_SELECTION& aSelection, cons
             {
                 SCH_SHEET* candidate = static_cast<SCH_SHEET*>( it );
 
-                if( candidate->IsSelected() || candidate->IsTopLevelSheet() || candidate->HasFlag( IS_MOVING ) )
+                if( candidate->IsSelected() || candidate->IsTopLevelSheet() || candidate->HasFlag( IS_MOVING )
+                    || candidate->HasSelectedAncestorGroup() )
+                {
                     continue;
+                }
 
                 BOX2I body = candidate->GetBodyBoundingBox();
 
@@ -1446,13 +1603,8 @@ SCH_SHEET* SCH_MOVE_TOOL::findTargetSheet( const SCH_SELECTION& aSelection, cons
     // This indicates the user is trying to connect to the pin, not drop into the sheet.
     if( sheet )
     {
-        for( EDA_ITEM* it : aSelection )
+        for( SCH_ITEM* schItem : dropItems )
         {
-            SCH_ITEM* schItem = dynamic_cast<SCH_ITEM*>( it );
-
-            if( !schItem )
-                continue;
-
             for( const VECTOR2I& pt : schItem->GetConnectionPoints() )
             {
                 if( sheet->GetPin( pt ) )
@@ -1467,6 +1619,9 @@ SCH_SHEET* SCH_MOVE_TOOL::findTargetSheet( const SCH_SELECTION& aSelection, cons
         }
     }
 
+    if( sheet && dropWouldRecurse( aSelection, sheet ) )
+        sheet = nullptr;
+
     bool dropAllowedBySelection = !aHasSheetPins;
     bool dropAllowedByModifiers = !aIsGraphicsOnly || aCtrlDown;
 
@@ -1474,6 +1629,62 @@ SCH_SHEET* SCH_MOVE_TOOL::findTargetSheet( const SCH_SELECTION& aSelection, cons
         sheet = nullptr;
 
     return sheet;
+}
+
+
+bool SCH_MOVE_TOOL::dropWouldRecurse( const SCH_SELECTION& aSelection, const SCH_SHEET* aTargetSheet )
+{
+    SCH_SCREEN* destScreen = aTargetSheet->GetScreen();
+
+    if( !destScreen || destScreen->GetFileName().IsEmpty() )
+        return false;
+
+    std::vector<SCH_SHEET*> movedSheets;
+
+    for( SCH_ITEM* item : collectDropItems( aSelection ) )
+    {
+        if( item->Type() == SCH_SHEET_T )
+            movedSheets.push_back( static_cast<SCH_SHEET*>( item ) );
+    }
+
+    if( movedSheets.empty() )
+        return false;
+
+    SCH_SHEET_LIST hierarchy = m_frame->Schematic().Hierarchy();
+
+    for( SCH_SHEET* movedSheet : movedSheets )
+    {
+        SCH_SHEET_LIST movedHierarchy( movedSheet );
+
+        if( hierarchy.TestForRecursion( movedHierarchy, destScreen->GetFileName() ) )
+            return true;
+    }
+
+    return false;
+}
+
+
+bool SCH_MOVE_TOOL::dropCanRelocateSelection( const SCH_SELECTION& aSelection ) const
+{
+    if( m_mode == MOVE )
+        return true;
+
+    if( m_mode != DRAG )
+        return false;
+
+    if( !m_dragAdditions.empty() || !m_newDragLines.empty() || !m_changedDragLines.empty() )
+        return false;
+
+    if( !m_specialCaseLabels.empty() || !m_specialCaseSheetPins.empty() )
+        return false;
+
+    for( EDA_ITEM* item : aSelection )
+    {
+        if( item->Type() == SCH_LINE_T && item->HasFlag( STARTPOINT ) != item->HasFlag( ENDPOINT ) )
+            return false;
+    }
+
+    return true;
 }
 
 
@@ -1630,8 +1841,87 @@ void SCH_MOVE_TOOL::performItemMove( SCH_SELECTION& aSelection, const VECTOR2I& 
         }
     }
 
+    spreadMovingSheetPinGroups( aSelection );
+
     if( aSelection.HasReferencePoint() )
         aSelection.SetReferencePoint( aSelection.GetReferencePoint() + aDelta );
+}
+
+
+void SCH_MOVE_TOOL::spreadMovingSheetPinGroups( const SCH_SELECTION& aSelection )
+{
+    // Slide pins dragged together by one distance along the border, so they keep their spacing
+    // and wrap around corners instead of collapsing onto a shared point on a perpendicular edge.
+    std::map<SCH_SHEET*, std::vector<SCH_SHEET_PIN*>> groups;
+
+    for( EDA_ITEM* item : aSelection )
+    {
+        if( item->Type() != SCH_SHEET_PIN_T )
+            continue;
+
+        SCH_SHEET_PIN* pin = static_cast<SCH_SHEET_PIN*>( item );
+
+        if( SCH_SHEET* sheet = pin->GetParent(); sheet && !sheet->IsSelected() && m_sheetPinDragArc.count( pin ) )
+        {
+            groups[sheet].push_back( pin );
+        }
+    }
+
+    for( auto& [sheet, pins] : groups )
+    {
+        if( pins.size() < 2 )
+            continue;
+
+        // Only slide as a group when the pins started on the same edge. A mix of edges would
+        // move in opposite directions (the border runs one way), so leave those to the normal
+        // per-pin constraint.
+        auto startSide = [&]( SCH_SHEET_PIN* aPin )
+        {
+            VECTOR2I   pos;
+            SHEET_SIDE side;
+            sheetBorderPos( sheet, m_sheetPinDragArc[aPin], pos, side );
+            return side;
+        };
+
+        SCH_SHEET_PIN* ref = pins.front();
+        SHEET_SIDE     refStartSide = startSide( ref );
+        bool           sameEdge = true;
+
+        for( SCH_SHEET_PIN* pin : pins )
+            sameEdge &= ( startSide( pin ) == refStartSide );
+
+        if( !sameEdge )
+            continue;
+
+        // The reference pin is already on its edge, its border travel drives the group slide.
+        long long refArc = sheetBorderArc( sheet, ref->GetSide(), ref->GetPosition() );
+        long long slide = refArc - m_sheetPinDragArc[ref];
+
+        for( SCH_SHEET_PIN* pin : pins )
+        {
+            VECTOR2I   pos;
+            SHEET_SIDE side;
+            sheetBorderPos( sheet, m_sheetPinDragArc[pin] + slide, pos, side );
+
+            pin->SetSide( side );
+
+            if( side == SHEET_SIDE::LEFT || side == SHEET_SIDE::RIGHT )
+                pin->SetTextY( pos.y );
+            else
+                pin->SetTextX( pos.x );
+
+            updateItem( pin, false );
+        }
+    }
+
+    // Pull attached lines back to the moved pins.
+    for( const auto& [pin, lineEnd] : m_specialCaseSheetPins )
+    {
+        if( lineEnd.second && lineEnd.first->HasFlag( STARTPOINT ) )
+            lineEnd.first->SetStartPoint( pin->GetPosition() );
+        else if( !lineEnd.second && lineEnd.first->HasFlag( ENDPOINT ) )
+            lineEnd.first->SetEndPoint( pin->GetPosition() );
+    }
 }
 
 
@@ -1729,7 +2019,7 @@ bool SCH_MOVE_TOOL::handleMoveToolActions( const TOOL_EVENT* aEvent, SCH_COMMIT*
 
             if( symbol )
             {
-                m_frame->SelectUnit( symbol, unit );
+                m_frame->SelectUnit( symbol, unit, aCommit );
                 m_toolMgr->PostAction( ACTIONS::refreshPreview );
             }
         }
@@ -1741,7 +2031,7 @@ bool SCH_MOVE_TOOL::handleMoveToolActions( const TOOL_EVENT* aEvent, SCH_COMMIT*
 
             if( symbol && symbol->GetBodyStyle() != bodyStyle )
             {
-                m_frame->SelectBodyStyle( symbol, bodyStyle );
+                m_frame->SelectBodyStyle( symbol, bodyStyle, aCommit );
                 m_toolMgr->PostAction( ACTIONS::refreshPreview );
             }
         }
@@ -1781,6 +2071,15 @@ void SCH_MOVE_TOOL::updateStoredPositions( const SCH_SELECTION& aSelection )
         VECTOR2I newPos = schItem->GetPosition();
         schItem->SetStoredPos( newPos );
 
+        // Re-baseline the pin's border distance after a transform (e.g. rotation).
+        if( schItem->Type() == SCH_SHEET_PIN_T )
+        {
+            SCH_SHEET_PIN* pin = static_cast<SCH_SHEET_PIN*>( schItem );
+
+            if( m_sheetPinDragArc.count( pin ) )
+                m_sheetPinDragArc[pin] = sheetBorderArc( pin->GetParent(), pin->GetSide(), pin->GetPosition() );
+        }
+
         wxLogTrace( traceSchMove, "  item[%d] type=%d: stored pos updated (%d,%d) -> (%d,%d)",
                     itemCount++, (int) schItem->Type(), oldPos.x, oldPos.y, newPos.x, newPos.y );
 
@@ -1800,6 +2099,75 @@ void SCH_MOVE_TOOL::updateStoredPositions( const SCH_SELECTION& aSelection )
     }
 
     wxLogTrace( traceSchMove, "updateStoredPositions: complete, updated %d items", itemCount );
+}
+
+
+void SCH_MOVE_TOOL::recordRedundantJunctions( SCH_SELECTION& aSelection )
+{
+    m_hiddenJunctions.clear();
+
+    for( EDA_ITEM* item : aSelection )
+        item->SetFlags( STRUCT_DELETED );
+
+    for( EDA_ITEM* edaItem : aSelection )
+    {
+        if( edaItem->Type() != SCH_LINE_T )
+            continue;
+
+        SCH_LINE* line = static_cast<SCH_LINE*>( edaItem );
+
+        for( const VECTOR2I& pt : line->GetConnectionPoints() )
+        {
+            SCH_JUNCTION* jct = static_cast<SCH_JUNCTION*>( m_frame->GetScreen()->GetItem( pt, 0, SCH_JUNCTION_T ) );
+
+            if( jct && !jct->IsSelected()
+                && std::none_of( m_hiddenJunctions.begin(), m_hiddenJunctions.end(),
+                                 [jct]( const HIDDEN_JUNCTION& aHidden )
+                                 {
+                                     return aHidden.m_junction == jct;
+                                 } ) )
+            {
+                JUNCTION_HELPERS::POINT_INFO info =
+                        JUNCTION_HELPERS::AnalyzePoint( m_frame->GetScreen()->Items(), pt, false );
+
+                if( !info.isJunction )
+                {
+                    m_hiddenJunctions.push_back( { jct, line->m_Uuid, pt == line->GetStartPoint() } );
+                    m_view->Hide( jct, true );
+                }
+            }
+        }
+    }
+
+    for( EDA_ITEM* item : aSelection )
+        item->ClearFlags( STRUCT_DELETED );
+}
+
+
+void SCH_MOVE_TOOL::migrateHiddenJunctions( SCH_COMMIT* aCommit )
+{
+    SCH_SCREEN* screen = m_frame->GetScreen();
+
+    for( const HIDDEN_JUNCTION& hidden : m_hiddenJunctions )
+    {
+        m_view->Hide( hidden.m_junction, false );
+
+        SCH_LINE* line = dynamic_cast<SCH_LINE*>( m_frame->Schematic().ResolveItem( hidden.m_lineId, nullptr, true ) );
+
+        if( !line )
+            continue;
+
+        VECTOR2I newPos = hidden.m_atLineStart ? line->GetStartPoint() : line->GetEndPoint();
+
+        if( newPos != hidden.m_junction->GetPosition()
+            && !screen->IsExplicitJunction( hidden.m_junction->GetPosition() )
+            && screen->IsExplicitJunctionNeeded( newPos ) )
+        {
+            aCommit->Modify( hidden.m_junction, screen );
+            hidden.m_junction->SetPosition( newPos );
+            m_frame->UpdateItem( hidden.m_junction, false, true );
+        }
+    }
 }
 
 
@@ -1865,6 +2233,9 @@ void SCH_MOVE_TOOL::finalizeMoveOperation( SCH_SELECTION& aSelection, SCH_COMMIT
         selectionCopy.Add( line );
 
     lwbTool->TrimOverLappingWires( aCommit, &selectionCopy );
+
+    migrateHiddenJunctions( aCommit );
+
     lwbTool->AddJunctionsIfNeeded( aCommit, &selectionCopy );
 
     // This needs to run prior to `RecalculateConnections` because we need to identify the
@@ -1964,19 +2335,54 @@ void SCH_MOVE_TOOL::moveSelectionToSheet( SCH_SELECTION& aSelection, SCH_SHEET* 
     for( EDA_ITEM* item : aSelection )
     {
         SCH_ITEM* schItem = static_cast<SCH_ITEM*>( item );
+        SCH_ITEM* relocated;
 
-        // Remove from current screen and view manually
-        m_frame->RemoveFromScreen( schItem, srcScreen );
+        std::vector<SCH_ITEM*> originals = { schItem };
+        std::vector<SCH_ITEM*> copies;
 
-        // Move the item
-        schItem->Move( offset );
+        if( schItem->Type() == SCH_GROUP_T )
+        {
+            relocated = static_cast<SCH_GROUP*>( schItem )->DeepClone();
 
-        // Add to destination screen manually (won't add to view since it's not current)
-        destScreen->Append( schItem );
+            schItem->RunOnChildren(
+                    [&]( SCH_ITEM* aChild )
+                    {
+                        originals.push_back( aChild );
+                    },
+                    RECURSE_MODE::RECURSE );
 
-        // Record in commit with CHT_DONE flag to bypass automatic screen/view operations
-        aCommit->Stage( schItem, CHT_REMOVE | CHT_DONE, srcScreen );
-        aCommit->Stage( schItem, CHT_ADD | CHT_DONE, destScreen );
+            relocated->RunOnChildren(
+                    [&]( SCH_ITEM* aChild )
+                    {
+                        copies.push_back( aChild );
+                    },
+                    RECURSE_MODE::RECURSE );
+        }
+        else
+        {
+            relocated = static_cast<SCH_ITEM*>( schItem->Clone() );
+        }
+
+        copies.push_back( relocated );
+
+        for( SCH_ITEM* copy : copies )
+            copy->ClearFlags();
+
+        // Moving a group moves its members
+        relocated->Move( offset );
+
+        // Undo re-inserts these items as they are, so put them back the way they started
+        for( SCH_ITEM* original : originals )
+        {
+            m_frame->RemoveFromScreen( original, srcScreen );
+            aCommit->RemovedForCleanup( original, srcScreen );
+        }
+
+        for( SCH_ITEM* copy : copies )
+        {
+            destScreen->Append( copy );
+            aCommit->Stage( copy, CHT_ADD | CHT_DONE, destScreen );
+        }
     }
 }
 
@@ -2146,11 +2552,16 @@ void SCH_MOVE_TOOL::getConnectedItems( SCH_ITEM* aOriginalItem, const VECTOR2I& 
         case SCH_BUS_BUS_ENTRY_T:
             if( aOriginalItem->Type() == SCH_LINE_T && test->CanConnect( aOriginalItem ) )
             {
-                SCH_TEXT* label = static_cast<SCH_TEXT*>( test );
                 SCH_LINE* line = static_cast<SCH_LINE*>( aOriginalItem );
 
-                if( line->HitTest( aPoint, 1 ) )
-                    aList.push_back( label );
+                for( const VECTOR2I& point : test->GetConnectionPoints() )
+                {
+                    if( line->HitTest( point, 1 ) )
+                    {
+                        aList.push_back( test );
+                        break;
+                    }
+                }
             }
 
             break;
@@ -2635,6 +3046,8 @@ void SCH_MOVE_TOOL::moveItem( EDA_ITEM* aItem, const VECTOR2I& aDelta )
     case SCH_HIER_LABEL_T:
     {
         SCH_LABEL_BASE* label = static_cast<SCH_LABEL_BASE*>( aItem );
+
+        // Drag and Align to Grid position attached labels once the wire geometry is known.
         if( !m_specialCaseLabels.count( label ) )
             label->Move( aDelta );
 
@@ -2709,11 +3122,40 @@ int SCH_MOVE_TOOL::AlignToGrid( const TOOL_EVENT& aEvent )
                 updateItem( aItem, true );
             };
 
+    recordRedundantJunctions( selection );
+
+    m_specialCaseLabels.clear();
     std::vector<EDA_ITEM*> items( selection.begin(), selection.end() );
     AlignSchematicItemsToGrid( m_frame->GetScreen(), items, grid, selectionGrid, callbacks );
 
+    for( const auto& [label, info] : m_specialCaseLabels )
+    {
+        const VECTOR2I start = info.attachedLine->GetStartPoint();
+        const VECTOR2I end = info.attachedLine->GetEndPoint();
+        VECTOR2I       pos = info.originalLabelPos;
+
+        if( pos == info.originalLineStart )
+            pos = start;
+        else if( pos == info.originalLineEnd )
+            pos = end;
+        else if( start - info.originalLineStart == end - info.originalLineEnd )
+            pos += start - info.originalLineStart;
+        else
+            pos = SEG( start, end ).NearestPoint( pos );
+
+        if( pos != label->GetPosition() )
+        {
+            commit.Modify( label, m_frame->GetScreen() );
+            label->SetPosition( pos );
+            updateItem( label, true );
+        }
+    }
+
+    m_specialCaseLabels.clear();
+
     SCH_LINE_WIRE_BUS_TOOL* lwbTool = m_toolMgr->GetTool<SCH_LINE_WIRE_BUS_TOOL>();
     lwbTool->TrimOverLappingWires( &commit, &selection );
+    migrateHiddenJunctions( &commit );
     lwbTool->AddJunctionsIfNeeded( &commit, &selection );
 
     m_toolMgr->PostEvent( EVENTS::SelectedItemsMoved );

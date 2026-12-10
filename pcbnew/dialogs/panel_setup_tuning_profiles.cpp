@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <dialogs/panel_setup_tuning_profiles.h>
@@ -33,16 +29,19 @@
 #include <widgets/paged_dialog.h>
 
 PANEL_SETUP_TUNING_PROFILES::PANEL_SETUP_TUNING_PROFILES( wxWindow* aParentWindow, PCB_EDIT_FRAME* aFrame,
-                                                          BOARD* aBoard,
+                                                          BOARD*                           aBoard,
                                                           std::shared_ptr<TUNING_PROFILES> aTimeDomainParameters ) :
         PANEL_SETUP_TUNING_PROFILES_BASE( aParentWindow ),
         m_tuningProfileParameters( std::move( aTimeDomainParameters ) ),
         m_dlg( dynamic_cast<DIALOG_SHIM*>( aParentWindow ) ),
         m_frame( aFrame ),
         m_board( aFrame->GetBoard() ),
-        m_unitsProvider( std::make_unique<UNITS_PROVIDER>( pcbIUScale, m_frame->GetUserUnits() ) )
+        m_unitsProvider( std::make_unique<UNITS_PROVIDER>( pcbIUScale, m_frame->GetUserUnits() ) ),
+        m_numCopperLayers( m_board->GetCopperLayerCount() )
 {
     Freeze();
+
+    PAGED_DIALOG::ExcludeBookTitlesFromSearchIndex( m_tuningProfiles );
 
     m_addTuningProfileButton->SetBitmap( KiBitmapBundle( BITMAPS::small_plus ) );
     m_removeTuningProfileButton->SetBitmap( KiBitmapBundle( BITMAPS::small_trash ) );
@@ -59,7 +58,7 @@ PANEL_SETUP_TUNING_PROFILES::~PANEL_SETUP_TUNING_PROFILES()
 bool PANEL_SETUP_TUNING_PROFILES::TransferDataToWindow()
 {
     m_tuningProfiles->DeleteAllPages();
-    SyncCopperLayers( m_board->GetCopperLayerCount() );
+    SyncCopperLayers( m_numCopperLayers );
 
     const std::vector<TUNING_PROFILE>& tuningProfiles = m_tuningProfileParameters->GetTuningProfiles();
 
@@ -69,6 +68,8 @@ bool PANEL_SETUP_TUNING_PROFILES::TransferDataToWindow()
         m_tuningProfiles->AddPage( panel, profile.m_ProfileName, true );
         panel->LoadProfile( profile );
     }
+
+    PAGED_DIALOG::InvalidateSearchIndex( this );
 
     return true;
 }
@@ -94,6 +95,7 @@ bool PANEL_SETUP_TUNING_PROFILES::TransferDataFromWindow()
 
 void PANEL_SETUP_TUNING_PROFILES::SyncCopperLayers( const int aNumCopperLayers )
 {
+    m_numCopperLayers = aNumCopperLayers;
     m_prevLayerNamesToIDs = m_layerNamesToIDs;
     m_copperLayerIdsToIndex.clear();
     m_copperIndexToLayerId.clear();
@@ -112,7 +114,7 @@ void PANEL_SETUP_TUNING_PROFILES::SyncCopperLayers( const int aNumCopperLayers )
         ++layerIdx;
     }
 
-    if( m_prevLayerNamesToIDs.empty() )
+    if( m_tuningProfiles->GetPageCount() == 0 )
         m_prevLayerNamesToIDs = m_layerNamesToIDs;
 
     for( size_t i = 0; i < m_tuningProfiles->GetPageCount(); ++i )
@@ -127,6 +129,8 @@ void PANEL_SETUP_TUNING_PROFILES::OnAddTuningProfileClick( wxCommandEvent& event
 {
     PANEL_SETUP_TUNING_PROFILE_INFO* panel = new PANEL_SETUP_TUNING_PROFILE_INFO( m_tuningProfiles, this );
     m_tuningProfiles->AddPage( panel, "Profile ", true );
+
+    PAGED_DIALOG::InvalidateSearchIndex( this );
 }
 
 
@@ -136,6 +140,8 @@ void PANEL_SETUP_TUNING_PROFILES::OnRemoveTuningProfileClick( wxCommandEvent& ev
     {
         const size_t pageIdx = m_tuningProfiles->FindPage( page );
         m_tuningProfiles->RemovePage( pageIdx );
+
+        PAGED_DIALOG::InvalidateSearchIndex( this );
     }
 }
 
@@ -166,11 +172,13 @@ void PANEL_SETUP_TUNING_PROFILES::UpdateProfileName( PANEL_SETUP_TUNING_PROFILE_
 }
 
 
-void PANEL_SETUP_TUNING_PROFILES::ImportSettingsFrom( const std::shared_ptr<TUNING_PROFILES>& aOtherParameters )
+void PANEL_SETUP_TUNING_PROFILES::ImportSettingsFrom( const std::shared_ptr<TUNING_PROFILES>& aOtherParameters,
+                                                      const int                               aNumCopperLayers )
 {
     std::shared_ptr<TUNING_PROFILES> savedSettings = m_tuningProfileParameters;
 
     m_tuningProfileParameters = aOtherParameters;
+    m_numCopperLayers = aNumCopperLayers;
     TransferDataToWindow();
 
     m_tuningProfileParameters = std::move( savedSettings );
@@ -192,4 +200,28 @@ std::vector<wxString> PANEL_SETUP_TUNING_PROFILES::GetDelayProfileNames() const
     }
 
     return names;
+}
+
+
+std::map<wxString, wxString> PANEL_SETUP_TUNING_PROFILES::TakeProfileRenames()
+{
+    std::map<wxString, wxString> renames;
+
+    for( size_t i = 0; i < m_tuningProfiles->GetPageCount(); ++i )
+    {
+        auto* panel = static_cast<PANEL_SETUP_TUNING_PROFILE_INFO*>( m_tuningProfiles->GetPage( i ) );
+
+        const wxString lastSyncedName = panel->GetLastSyncedName();
+        const wxString currentName = panel->GetProfileName();
+
+        if( currentName.IsEmpty() )
+            continue;
+
+        if( !lastSyncedName.IsEmpty() && lastSyncedName != currentName )
+            renames[lastSyncedName] = currentName;
+
+        panel->SetLastSyncedName( currentName );
+    }
+
+    return renames;
 }

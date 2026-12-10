@@ -14,18 +14,13 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "drc_re_via_style_overlay_panel.h"
 #include "drc_re_via_style_constraint_data.h"
 #include "drc_rule_editor_utils.h"
 
-#include <dialogs/rule_editor_dialog_base.h>
 #include <eda_base_frame.h>
 #include <base_units.h>
 #include <widgets/unit_binder.h>
@@ -56,8 +51,6 @@ DRC_RE_VIA_STYLE_OVERLAY_PANEL::DRC_RE_VIA_STYLE_OVERLAY_PANEL(
     }
 
     // Via type dropdown
-    const DRC_RE_FIELD_POSITION& viaTypePos = positions[4];
-
     wxArrayString choices;
     choices.Add( _( "Any" ) );
     choices.Add( _( "Through" ) );
@@ -65,16 +58,10 @@ DRC_RE_VIA_STYLE_OVERLAY_PANEL::DRC_RE_VIA_STYLE_OVERLAY_PANEL(
     choices.Add( _( "Blind" ) );
     choices.Add( _( "Buried" ) );
 
-    m_viaTypeChoice = new wxChoice( this, wxID_ANY, wxPoint( viaTypePos.xStart, viaTypePos.yTop ),
-                                    wxSize( viaTypePos.xEnd - viaTypePos.xStart, -1 ), choices );
-
+    m_viaTypeChoice = new wxChoice( this, wxID_ANY, wxDefaultPosition, wxDefaultSize, choices );
     m_viaTypeChoice->SetSelection( static_cast<int>( m_data->GetViaType() ) );
 
-    m_viaTypeLabel = new wxStaticText( this, wxID_ANY, viaTypePos.labelText );
-    wxSize labelSize = m_viaTypeLabel->GetBestSize();
-    m_viaTypeLabel->SetPosition(
-            wxPoint( viaTypePos.xStart - labelSize.GetWidth() - 4,
-                     viaTypePos.yTop + ( m_viaTypeChoice->GetBestSize().GetHeight() - labelSize.GetHeight() ) / 2 ) );
+    AddControl( wxS( "via_type" ), positions[4], m_viaTypeChoice );
 
     // Create via diameter fields (min/max)
     auto* minViaDiameterField =
@@ -106,88 +93,10 @@ DRC_RE_VIA_STYLE_OVERLAY_PANEL::DRC_RE_VIA_STYLE_OVERLAY_PANEL(
                                            maxViaHoleField->GetLabel(), false, false );
     maxViaHoleField->SetUnitBinder( m_maxViaHoleSizeBinder.get() );
 
-    // Diameter row decorations
-    {
-        const DRC_RE_FIELD_POSITION& minPos = positions[0];
-        const DRC_RE_FIELD_POSITION& maxPos = positions[1];
-        int                          fieldHeight = minViaDiameterField->GetControl()->GetBestSize().GetHeight();
-
-        auto*  openDia = new wxStaticText( this, wxID_ANY, wxS( "(" ) );
-        wxSize openSize = openDia->GetBestSize();
-        openDia->SetPosition( wxPoint( minPos.xStart - openSize.GetWidth() - 2,
-                                       minPos.yTop + ( fieldHeight - openSize.GetHeight() ) / 2 ) );
-
-        auto*         dashDia = new wxStaticText( this, wxID_ANY, wxS( "-" ) );
-        wxSize        dashSize = dashDia->GetBestSize();
-        wxStaticText* minMmLabel = minViaDiameterField->GetLabel();
-        int           afterMinLabel = minMmLabel->GetPosition().x + minMmLabel->GetBestSize().GetWidth();
-        int           gapMid = ( afterMinLabel + maxPos.xStart ) / 2;
-        dashDia->SetPosition(
-                wxPoint( gapMid - dashSize.GetWidth() / 2, minPos.yTop + ( fieldHeight - dashSize.GetHeight() ) / 2 ) );
-
-        auto*         closeDia = new wxStaticText( this, wxID_ANY, wxS( ")" ) );
-        wxSize        closeSize = closeDia->GetBestSize();
-        wxStaticText* mmLabel = maxViaDiameterField->GetLabel();
-        int           afterLabel = mmLabel->GetPosition().x + mmLabel->GetBestSize().GetWidth();
-        closeDia->SetPosition( wxPoint( afterLabel + 2, minPos.yTop + ( fieldHeight - closeSize.GetHeight() ) / 2 ) );
-    }
-
-    // Hole row decorations
-    {
-        const DRC_RE_FIELD_POSITION& minPos = positions[2];
-        const DRC_RE_FIELD_POSITION& maxPos = positions[3];
-        int                          fieldHeight = minViaHoleField->GetControl()->GetBestSize().GetHeight();
-
-        auto*  openHole = new wxStaticText( this, wxID_ANY, wxS( "(" ) );
-        wxSize openSize = openHole->GetBestSize();
-        openHole->SetPosition( wxPoint( minPos.xStart - openSize.GetWidth() - 2,
-                                        minPos.yTop + ( fieldHeight - openSize.GetHeight() ) / 2 ) );
-
-
-        auto*         dashHole = new wxStaticText( this, wxID_ANY, wxS( "-" ) );
-        wxSize        dashSize = dashHole->GetBestSize();
-        wxStaticText* minMmLabel = minViaHoleField->GetLabel();
-        int           afterMinLabel = minMmLabel->GetPosition().x + minMmLabel->GetBestSize().GetWidth();
-        int           gapMid = ( afterMinLabel + maxPos.xStart ) / 2;
-        dashHole->SetPosition(
-                wxPoint( gapMid - dashSize.GetWidth() / 2, minPos.yTop + ( fieldHeight - dashSize.GetHeight() ) / 2 ) );
-
-        auto*         closeHole = new wxStaticText( this, wxID_ANY, wxS( ")" ) );
-        wxSize        closeSize = closeHole->GetBestSize();
-        wxStaticText* mmLabel = maxViaHoleField->GetLabel();
-        int           afterLabel = mmLabel->GetPosition().x + mmLabel->GetBestSize().GetWidth();
-        closeHole->SetPosition( wxPoint( afterLabel + 2, minPos.yTop + ( fieldHeight - closeSize.GetHeight() ) / 2 ) );
-    }
-
-    auto notifyModified = [this]( wxCommandEvent& )
-    {
-        RULE_EDITOR_DIALOG_BASE* dlg = RULE_EDITOR_DIALOG_BASE::GetDialog( this );
-        if( dlg )
-            dlg->SetModified();
-    };
-
-    auto notifySave = [this]( wxCommandEvent& aEvent )
-    {
-        RULE_EDITOR_DIALOG_BASE* dlg = RULE_EDITOR_DIALOG_BASE::GetDialog( this );
-        if( dlg )
-            dlg->OnSave( aEvent );
-    };
-
-    minViaDiameterField->GetControl()->Bind( wxEVT_TEXT, notifyModified );
-    maxViaDiameterField->GetControl()->Bind( wxEVT_TEXT, notifyModified );
-    minViaHoleField->GetControl()->Bind( wxEVT_TEXT, notifyModified );
-    maxViaHoleField->GetControl()->Bind( wxEVT_TEXT, notifyModified );
-
-    minViaDiameterField->GetControl()->Bind( wxEVT_TEXT_ENTER, notifySave );
-    maxViaDiameterField->GetControl()->Bind( wxEVT_TEXT_ENTER, notifySave );
-    minViaHoleField->GetControl()->Bind( wxEVT_TEXT_ENTER, notifySave );
-    maxViaHoleField->GetControl()->Bind( wxEVT_TEXT_ENTER, notifySave );
-
-    m_viaTypeChoice->Bind( wxEVT_CHOICE, notifyModified );
 
     // Position all fields and update the panel layout
-    PositionFields();
     TransferDataToWindow();
+    PositionFields();
 }
 
 
@@ -198,11 +107,19 @@ bool DRC_RE_VIA_STYLE_OVERLAY_PANEL::TransferDataToWindow()
 
     // Convert mm values to internal units and set them in the unit binders
     // Use ChangeDoubleValue to avoid triggering modification events during loading
-    m_minViaDiameterBinder->ChangeDoubleValue( pcbIUScale.mmToIU( m_data->GetMinViaDiameter() ) );
-    m_maxViaDiameterBinder->ChangeDoubleValue( pcbIUScale.mmToIU( m_data->GetMaxViaDiameter() ) );
+    auto show = []( UNIT_BINDER* aBinder, double aMM )
+    {
+        // An open end is shown as an empty field, not as zero.
+        if( aMM > 0 )
+            aBinder->ChangeDoubleValue( pcbIUScale.mmToIU( aMM ) );
+        else
+            aBinder->ChangeValue( wxEmptyString );
+    };
 
-    m_minViaHoleSizeBinder->ChangeDoubleValue( pcbIUScale.mmToIU( m_data->GetMinViaHoleSize() ) );
-    m_maxViaHoleSizeBinder->ChangeDoubleValue( pcbIUScale.mmToIU( m_data->GetMaxViaHoleSize() ) );
+    show( m_minViaDiameterBinder.get(), m_data->GetMinViaDiameter() );
+    show( m_maxViaDiameterBinder.get(), m_data->GetMaxViaDiameter() );
+    show( m_minViaHoleSizeBinder.get(), m_data->GetMinViaHoleSize() );
+    show( m_maxViaHoleSizeBinder.get(), m_data->GetMaxViaHoleSize() );
 
     m_viaTypeChoice->SetSelection( static_cast<int>( m_data->GetViaType() ) );
 

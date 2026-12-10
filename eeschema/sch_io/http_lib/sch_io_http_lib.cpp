@@ -14,21 +14,57 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
+#include <algorithm>
+#include <chrono>
+#include <string_view>
+
+#include <bs_thread_pool.hpp>
 #include <wx/log.h>
 #include <wx/tokenzr.h>
 
 #include <fmt.h>
+#include <hash.h>
 #include <lib_symbol.h>
 
 #include <libraries/symbol_library_adapter.h>
 #include <http_lib/http_lib_connection.h>
 #include "sch_io_http_lib.h"
 #include <ki_exception.h>
+
+
+static bool fetchCategoryParts( HTTP_LIB_CONNECTION& aConn, const HTTP_LIB_CATEGORY& aCategory,
+                                std::vector<HTTP_LIB_PART>& aParts )
+{
+    if( !aConn.SelectAll( aCategory, aParts ) )
+        return false;
+
+    for( HTTP_LIB_PART& part : aParts )
+    {
+        if( part.detailsLoaded )
+            continue;
+
+        if( HTTP_LIB_PART fullPart; aConn.SelectOne( part.id, fullPart ) )
+        {
+            // The detail record may omit description/keywords info that the category record had
+            if( fullPart.desc.empty() )
+                fullPart.desc = part.desc;
+
+            if( fullPart.keywords.empty() )
+                fullPart.keywords = part.keywords;
+
+            fullPart.id = part.id;
+            fullPart.name = part.name;
+            part = std::move( fullPart );
+        }
+    }
+
+    return true;
+}
 
 
 SCH_IO_HTTP_LIB::SCH_IO_HTTP_LIB() :
@@ -38,14 +74,304 @@ SCH_IO_HTTP_LIB::SCH_IO_HTTP_LIB() :
 }
 
 
+void SCH_IO_HTTP_LIB::stopBackgroundRefresh()
+{
+    // The wait predicate and shutdown need the same mutex to avoid a lost wakeup.
+    {
+        std::lock_guard lock( m_refreshMutex );
+        m_refreshRunning = false;
+    }
+
+    m_refreshCV.notify_all();
+
+    if( m_refreshThread.joinable() )
+        m_refreshThread.join();
+}
+
+
+void SCH_IO_HTTP_LIB::startBackgroundRefresh()
+{
+    if( m_refreshRunning.exchange( true ) )
+        return;
+
+    wxLogTrace( traceHTTPLib, wxT( "Starting background refresh thread" ) );
+    m_refreshThread = std::thread( &SCH_IO_HTTP_LIB::backgroundRefreshWorker, this );
+}
+
+
+void SCH_IO_HTTP_LIB::backgroundRefreshWorker()
+{
+    BS::this_thread::set_os_thread_name( "httplib bg" );
+
+    while( m_refreshRunning.load() )
+    {
+        long long maxAge = 0;
+
+        {
+            std::shared_lock lock( m_cacheMutex );
+
+            if( m_settings )
+                maxAge = std::max( m_settings->m_Source.timeout_categories, m_settings->m_Source.timeout_parts );
+        }
+
+        if( maxAge <= 0 )
+            maxAge = 1;
+
+        // Hold a shared lock on m_cacheMutex while accessing m_conn so connect() (which takes a
+        // unique lock to reset/replace m_conn) can't destroy the object out from under us.
+        std::shared_lock connGuard( m_cacheMutex );
+
+        if( m_conn && m_cachePopulated.load() )
+        {
+            wxLogTrace( traceHTTPLib, wxT( "Initiating background refresh" ) );
+
+            try
+            {
+                std::map<std::string, HTTP_LIB_CATEGORY> categoryData;
+                bool                                     fetchSuccess = true;
+
+                for( const HTTP_LIB_CATEGORY& category : m_conn->getCategories() )
+                {
+                    std::vector<HTTP_LIB_PART> foundParts;
+
+                    if( !fetchCategoryParts( *m_conn, category, foundParts ) )
+                    {
+                        wxLogTrace( traceHTTPLib, wxT( "Background refresh: fetch failed for category %s" ),
+                                    category.name );
+                        fetchSuccess = false;
+                        break;
+                    }
+
+                    HTTP_LIB_CATEGORY cached = category;
+                    cached.cachedParts = std::move( foundParts );
+                    categoryData[category.id] = std::move( cached );
+                }
+
+                if( fetchSuccess )
+                {
+                    size_t signature = computeSignature( categoryData );
+                    bool   dataChanged = false;
+
+                    {
+                        connGuard.unlock();
+                        std::unique_lock lock( m_cacheMutex );
+
+                        if( signature != m_cacheSignature )
+                            dataChanged = true;
+                    }
+
+                    if( dataChanged )
+                    {
+                        wxLogTrace( traceHTTPLib, wxT( "Background refresh: new data" ) );
+
+                        materializeCache( m_libraryPath, categoryData );
+
+                        {
+                            std::unique_lock lock( m_cacheMutex );
+                            m_cacheSignature = signature;
+                        }
+                    }
+                    else
+                    {
+                        wxLogTrace( traceHTTPLib, wxT( "Background refresh: no new data" ) );
+                    }
+                }
+            }
+            catch( const IO_ERROR& e )
+            {
+                wxLogTrace( traceHTTPLib, wxT( "Background refresh failed: %s" ), e.What() );
+            }
+            catch( const std::exception& e )
+            {
+                wxLogTrace( traceHTTPLib, wxT( "Background refresh failed: %s" ), e.what() );
+            }
+        }
+
+        {
+            std::unique_lock lock( m_refreshMutex );
+
+            m_refreshCV.wait_for( lock, std::chrono::seconds( maxAge ),
+                                  [this]()
+                                  {
+                                      return !m_refreshRunning.load();
+                                  } );
+        }
+    }
+}
+
+
+size_t SCH_IO_HTTP_LIB::computeSignature( const std::map<std::string, HTTP_LIB_CATEGORY>& aCategoryData ) const
+{
+    size_t signature = 0;
+
+    for( const auto& [catId, category] : aCategoryData )
+    {
+        hash_combine( signature, std::string_view( catId ) );
+        hash_combine( signature, std::string_view( category.name ) );
+
+        for( const HTTP_LIB_PART& part : category.cachedParts )
+        {
+            hash_combine( signature, std::string_view( part.id ) );
+            hash_combine( signature, std::string_view( part.name ) );
+            hash_combine( signature, std::string_view( part.symbolIdStr ) );
+            hash_combine( signature, part.exclude_from_bom );
+            hash_combine( signature, part.exclude_from_board );
+            hash_combine( signature, part.exclude_from_sim );
+            hash_combine( signature, std::string_view( part.desc ) );
+            hash_combine( signature, std::string_view( part.keywords ) );
+
+            for( const auto& [fieldName, fieldProps] : part.fields )
+            {
+                hash_combine( signature, std::string_view( fieldName ) );
+                hash_combine( signature, std::string_view( std::get<0>( fieldProps ) ) );
+                hash_combine( signature, std::get<1>( fieldProps ) );
+            }
+
+            for( const std::string& filter : part.fp_filters )
+                hash_combine( signature, std::string_view( filter ) );
+
+            if( !part.symbolIdStr.empty() )
+            {
+                LIB_ID symbolId;
+                symbolId.Parse( part.symbolIdStr );
+
+                if( symbolId.IsValid() && m_adapter )
+                {
+                    const UTF8& nickname = symbolId.GetLibNickname();
+                    hash_combine( signature, std::string_view( nickname.c_str() ) );
+
+                    if( std::optional<int> libHash = m_adapter->GetLibraryModifyHash( nickname ) )
+                        hash_combine( signature, *libHash );
+                }
+            }
+        }
+    }
+
+    return signature;
+}
+
+
+void SCH_IO_HTTP_LIB::materializeCache( const wxString& aLibraryPath,
+                                        const std::map<std::string, HTTP_LIB_CATEGORY>& aCategoryData )
+{
+    std::map<wxString, std::unique_ptr<LIB_SYMBOL>>         newSymbolCache;
+    std::map<wxString, std::pair<std::string, std::string>> newPartIdMap;
+    std::set<wxString>                                      newCustomFields;
+
+    for( const HTTP_LIB_CATEGORY& category : aCategoryData | std::views::values )
+    {
+        for( const HTTP_LIB_PART& part : category.cachedParts )
+        {
+            wxString symbolName( part.name );
+            newPartIdMap[symbolName] = { part.id, category.id };
+
+            LIB_SYMBOL* symbol = loadSymbolFromPart( aLibraryPath, symbolName, category, part, newCustomFields );
+
+            if( symbol )
+                newSymbolCache[symbolName] = std::unique_ptr<LIB_SYMBOL>( symbol );
+        }
+    }
+
+    {
+        std::unique_lock lock( m_cacheMutex );
+
+        m_symbolCache = std::move( newSymbolCache );
+        m_partIdMap = std::move( newPartIdMap );
+        m_customFields = std::move( newCustomFields );
+
+        m_cachePopulated = true;
+        m_modifyHash++;
+    }
+}
+
+
+void SCH_IO_HTTP_LIB::cacheLib( const wxString& aLibraryPath )
+{
+    if( m_inCacheLib )
+        return;
+
+    // After the initial load the background refresh thread handles all cache updates.
+    {
+        std::shared_lock lock( m_cacheMutex );
+
+        if( m_cachePopulated )
+            return;
+    }
+
+    m_inCacheLib = true;
+
+    struct CACHE_LIB_GUARD
+    {
+        bool* flag;
+        ~CACHE_LIB_GUARD() { *flag = false; }
+    } cacheLibGuard{ &m_inCacheLib };
+
+    m_libraryPath = aLibraryPath;
+
+    std::map<std::string, HTTP_LIB_CATEGORY> categoryData;
+
+    for( const HTTP_LIB_CATEGORY& category : m_conn->getCategories() )
+    {
+        std::vector<HTTP_LIB_PART> foundParts;
+
+        if( !fetchCategoryParts( *m_conn, category, foundParts ) )
+        {
+            if( !m_conn->GetLastError().empty() )
+            {
+                THROW_IO_ERROR( wxString::Format( _( "Error retrieving data from HTTP library %s: %s" ), category.name,
+                                                  m_conn->GetLastError() ) );
+            }
+
+            continue;
+        }
+
+        HTTP_LIB_CATEGORY cached = category;
+        cached.cachedParts = std::move( foundParts );
+        categoryData[category.id] = std::move( cached );
+    }
+
+    size_t signature = computeSignature( categoryData );
+
+    {
+        std::unique_lock lock( m_cacheMutex );
+
+        if( m_cachePopulated && signature == m_cacheSignature )
+            return;
+    }
+
+    materializeCache( aLibraryPath, categoryData );
+
+    {
+        std::unique_lock lock( m_cacheMutex );
+        m_cacheSignature = signature;
+    }
+
+    if( !m_refreshRunning.load() )
+        startBackgroundRefresh();
+}
+
+
 void SCH_IO_HTTP_LIB::EnumerateSymbolLib( wxArrayString& aSymbolNameList, const wxString& aLibraryPath,
                                           const std::map<std::string, UTF8>* aProperties )
 {
-    std::vector<LIB_SYMBOL*> symbols;
-    EnumerateSymbolLib( symbols, aLibraryPath, aProperties );
+    wxCHECK_RET( m_adapter, "HTTP plugin missing library manager adapter handle!" );
+    ensureSettings( aLibraryPath );
+    ensureConnection();
 
-    for( LIB_SYMBOL* symbol : symbols )
-        aSymbolNameList.Add( symbol->GetName() );
+    if( !m_conn )
+        THROW_IO_ERROR( m_lastError );
+
+    cacheLib( aLibraryPath );
+
+    bool powerSymbolsOnly = aProperties && aProperties->contains( SYMBOL_LIBRARY_ADAPTER::PropPowerSymsOnly );
+
+    std::shared_lock lock( m_cacheMutex );
+
+    for( const auto& [name, symbol] : m_symbolCache )
+    {
+        if( !powerSymbolsOnly || symbol->IsPower() )
+            aSymbolNameList.Add( name );
+    }
 }
 
 
@@ -59,38 +385,25 @@ void SCH_IO_HTTP_LIB::EnumerateSymbolLib( std::vector<LIB_SYMBOL*>& aSymbolList,
     if( !m_conn )
         THROW_IO_ERROR( m_lastError );
 
-    bool powerSymbolsOnly = ( aProperties && aProperties->contains( SYMBOL_LIBRARY_ADAPTER::PropPowerSymsOnly ) );
+    cacheLib( aLibraryPath );
 
-    for( const HTTP_LIB_CATEGORY& category : m_conn->getCategories() )
+    bool powerSymbolsOnly = aProperties && aProperties->contains( SYMBOL_LIBRARY_ADAPTER::PropPowerSymsOnly );
+
+    std::shared_lock lock( m_cacheMutex );
+
+    for( const std::unique_ptr<LIB_SYMBOL>& symbol : m_symbolCache | std::views::values )
     {
-        bool refresh_cache = true;
-
-        // Check if there is already a part in our cache, if not fetch it
-        if( m_cachedCategories.find( category.id ) != m_cachedCategories.end() )
-        {
-            // check if it's outdated, if so re-fetch
-            if( std::difftime( std::time( nullptr ), m_cachedCategories[category.id].lastCached )
-                < m_settings->m_Source.timeout_categories )
-            {
-                refresh_cache = false;
-            }
-        }
-
-        if( refresh_cache )
-        {
-            syncCache( category );
-        }
-
-        for( const HTTP_LIB_PART& part : m_cachedCategories[category.id].cachedParts )
-        {
-            wxString libIDString( part.name );
-
-            LIB_SYMBOL* symbol = loadSymbolFromPart( aLibraryPath, libIDString, category, part );
-
-            if( symbol && ( !powerSymbolsOnly || symbol->IsPower() ) )
-                aSymbolList.emplace_back( symbol );
-        }
+        if( !powerSymbolsOnly || symbol->IsPower() )
+            aSymbolList.emplace_back( symbol->Duplicate() );
     }
+}
+
+
+void SCH_IO_HTTP_LIB::CheckLibrary( const wxString& aLibraryPath,
+                                    const std::map<std::string, UTF8>* aProperties )
+{
+    ensureSettings( aLibraryPath );
+    ensureConnection();
 }
 
 
@@ -104,71 +417,85 @@ LIB_SYMBOL* SCH_IO_HTTP_LIB::LoadSymbol( const wxString& aLibraryPath, const wxS
     if( !m_conn )
         THROW_IO_ERROR( m_lastError );
 
-    std::string part_id = "";
+    cacheLib( aLibraryPath );
 
-    std::string partName( aAliasName.ToUTF8() );
-
-    const HTTP_LIB_CATEGORY* foundCategory = nullptr;
-    HTTP_LIB_PART            result;
-
-    std::vector<HTTP_LIB_CATEGORY> categories = m_conn->getCategories();
-
-    if( m_conn->GetCachedParts().empty() )
-        syncCache();
-
-    std::tuple  relations = m_conn->GetCachedParts()[partName];
-    std::string associatedCatID = std::get<1>( relations );
-
-    // get the matching category
-    for( const HTTP_LIB_CATEGORY& categoryIter : categories )
     {
-        if( categoryIter.id == associatedCatID )
+        std::shared_lock lock( m_cacheMutex );
+
+        if( auto it = m_symbolCache.find( aAliasName ); it != m_symbolCache.end() )
+            return it->second->Duplicate();
+    }
+
+    // Cache miss: fall back to a direct per-part fetch.  In the steady state every known part
+    // is materialized, so this path only serves an uncached-but-known part.
+    std::string partId;
+    std::string categoryId;
+
+    {
+        std::shared_lock lock( m_cacheMutex );
+
+        if( auto it = m_partIdMap.find( aAliasName ); it != m_partIdMap.end() )
         {
-            foundCategory = &categoryIter;
-            break;
+            partId = it->second.first;
+            categoryId = it->second.second;
         }
     }
 
-    // return Null if no category was found. This should never happen
-    if( foundCategory == nullptr )
+    if( partId.empty() )
     {
-        wxLogTrace( traceHTTPLib, wxT( "loadSymbol: no category found for %s" ), partName );
+        wxLogTrace( traceHTTPLib, wxT( "LoadSymbol: no cached part found for %s" ), aAliasName );
         return nullptr;
     }
 
-    // get the matching query ID
-    for( const HTTP_LIB_PART& part : m_cachedCategories[foundCategory->id].cachedParts )
+    const HTTP_LIB_CATEGORY* foundCategory = nullptr;
+
+    for( const HTTP_LIB_CATEGORY& category : m_conn->getCategories() )
     {
-        if( part.id == std::get<0>( relations ) )
+        if( category.id == categoryId )
         {
-            part_id = part.id;
+            foundCategory = &category;
             break;
         }
     }
 
-    if( m_conn->SelectOne( part_id, result ) )
+    if( !foundCategory )
     {
-        wxLogTrace( traceHTTPLib, wxT( "LoadSymbol: SelectOne (%s) found in %s" ), part_id, foundCategory->name );
-    }
-    else
-    {
-        wxLogTrace( traceHTTPLib, wxT( "LoadSymbol: SelectOne (%s) failed for category %s" ), part_id,
-                    foundCategory->name );
-
-        THROW_IO_ERROR( m_lastError );
+        wxLogTrace( traceHTTPLib, wxT( "LoadSymbol: no category found for %s" ), aAliasName );
+        return nullptr;
     }
 
-    wxCHECK( foundCategory, nullptr );
+    HTTP_LIB_PART result;
 
-    return loadSymbolFromPart( aLibraryPath, aAliasName, *foundCategory, result );
+    if( !m_conn->SelectOne( partId, result ) )
+    {
+        wxLogTrace( traceHTTPLib, wxT( "LoadSymbol: SelectOne (%s) failed for category %s" ),
+                    partId, foundCategory->name );
+        THROW_IO_ERROR( wxString::Format( _( "Error retrieving part %s from HTTP library: %s" ),
+                                          partId, m_conn->GetLastError() ) );
+    }
+
+    wxLogTrace( traceHTTPLib, wxT( "LoadSymbol: SelectOne (%s) found in %s" ),
+                partId, foundCategory->name );
+
+    // This transient symbol is not placed in the shared cache; collect its custom fields into a
+    // local set so the background materializer's m_customFields is never mutated off-thread.
+    std::set<wxString> transientFields;
+
+    return loadSymbolFromPart( aLibraryPath, aAliasName, *foundCategory, result, transientFields );
 }
 
 
 void SCH_IO_HTTP_LIB::GetSubLibraryNames( std::vector<wxString>& aNames )
 {
-    ensureSettings( wxEmptyString );
-
     aNames.clear();
+
+    ensureSettings( wxEmptyString );
+    connect();
+
+    // connect() leaves m_conn null when the endpoint is unreachable so a network loss
+    // degrades to an empty result instead of a null dereference while building the tree.
+    if( !m_conn )
+        return;
 
     std::set<wxString> categoryNames;
 
@@ -185,6 +512,12 @@ void SCH_IO_HTTP_LIB::GetSubLibraryNames( std::vector<wxString>& aNames )
 
 wxString SCH_IO_HTTP_LIB::GetSubLibraryDescription( const wxString& aName )
 {
+    ensureSettings( wxEmptyString );
+    connect();
+
+    if( !m_conn )
+        return wxEmptyString;
+
     return m_conn->getCategoryDescription( std::string( aName.mb_str() ) );
 }
 
@@ -192,6 +525,7 @@ wxString SCH_IO_HTTP_LIB::GetSubLibraryDescription( const wxString& aName )
 void SCH_IO_HTTP_LIB::GetAvailableSymbolFields( std::vector<wxString>& aNames )
 {
     // TODO: Implement this sometime; This is currently broken...
+    std::shared_lock lock( m_cacheMutex );
     std::copy( m_customFields.begin(), m_customFields.end(), std::back_inserter( aNames ) );
 }
 
@@ -208,40 +542,31 @@ void SCH_IO_HTTP_LIB::ensureSettings( const wxString& aSettingsPath )
             [&]()
             {
                 if( !m_settings->LoadFromFile() )
-                {
-                    THROW_IO_ERROR( wxString::Format( _( "HTTP library settings file %s missing or invalid." ),
-                                                      aSettingsPath ) );
-                }
+                    THROW_IO_ERRORF( _( "HTTP library settings file %s missing or invalid." ), aSettingsPath );
 
                 if( m_settings->m_Source.api_version.empty() )
                 {
-                    THROW_IO_ERROR( wxString::Format( _( "HTTP library settings file %s is missing the API version "
-                                                         "number." ),
-                                                      aSettingsPath ) );
+                    THROW_IO_ERRORF( _( "HTTP library settings file %s is missing the API version number." ),
+                                     aSettingsPath );
                 }
 
                 if( m_settings->getSupportedAPIVersion() != m_settings->m_Source.api_version )
                 {
-                    THROW_IO_ERROR( wxString::Format( _( "HTTP library settings file %s uses API version %s, but "
-                                                         "KiCad requires version %s." ),
-                                                      aSettingsPath, m_settings->m_Source.api_version,
-                                                      m_settings->getSupportedAPIVersion() ) );
+                    THROW_IO_ERRORF( _( "HTTP library settings file %s uses API version %s, but KiCad requires "
+                                        "version %s." ),
+                                     aSettingsPath,
+                                     m_settings->m_Source.api_version,
+                                     m_settings->getSupportedAPIVersion() );
                 }
 
                 if( m_settings->m_Source.root_url.empty() )
-                {
-                    THROW_IO_ERROR( wxString::Format( _( "HTTP library settings file %s is missing the root URL." ),
-                                                      aSettingsPath ) );
-                }
+                    THROW_IO_ERRORF( _( "HTTP library settings file %s is missing the root URL." ), aSettingsPath );
 
                 // map lib source type
                 m_settings->m_Source.type = m_settings->get_HTTP_LIB_SOURCE_TYPE();
 
                 if( m_settings->m_Source.type == HTTP_LIB_SOURCE_TYPE::INVALID )
-                {
-                    THROW_IO_ERROR( wxString::Format( _( "HTTP library settings file %s has invalid library type." ),
-                                                      aSettingsPath ) );
-                }
+                    THROW_IO_ERRORF( _( "HTTP library settings file %s has invalid library type." ), aSettingsPath );
 
                 // make sure that the root url finishes with a forward slash
                 if( m_settings->m_Source.root_url.at( m_settings->m_Source.root_url.length() - 1 ) != '/' )
@@ -249,6 +574,9 @@ void SCH_IO_HTTP_LIB::ensureSettings( const wxString& aSettingsPath )
 
                 // Append api version to root URL
                 m_settings->m_Source.root_url += m_settings->m_Source.api_version + "/";
+
+                if( m_sourcePatcher )
+                    m_sourcePatcher( m_settings->m_Source );
             };
 
     if( !m_settings && !aSettingsPath.IsEmpty() )
@@ -260,7 +588,7 @@ void SCH_IO_HTTP_LIB::ensureSettings( const wxString& aSettingsPath )
 
         tryLoad();
     }
-    else if( m_settings )
+    else if( !m_conn && m_settings )
     {
         // If we have valid settings but no connection yet; reload settings in case user is editing
         tryLoad();
@@ -279,11 +607,7 @@ void SCH_IO_HTTP_LIB::ensureConnection()
     connect();
 
     if( !m_conn || !m_conn->IsValidEndpoint() )
-    {
-        THROW_IO_ERROR( wxString::Format( _( "Could not connect to %s. Errors: %s" ),
-                                          m_settings->m_Source.root_url,
-                                          m_lastError ) );
-    }
+        THROW_IO_ERRORF( _( "Could not connect to %s. Errors: %s" ), m_settings->m_Source.root_url, m_lastError );
 }
 
 
@@ -291,59 +615,31 @@ void SCH_IO_HTTP_LIB::connect()
 {
     wxCHECK_RET( m_settings, "Call ensureSettings before connect()!" );
 
-    if( !m_conn )
     {
-        m_conn = std::make_unique<HTTP_LIB_CONNECTION>( m_settings->m_Source, true );
+        std::unique_lock connLock( m_cacheMutex );
 
-        if( !m_conn->IsValidEndpoint() )
+        if( !m_conn )
         {
-            m_lastError = m_conn->GetLastError();
+            if( m_connectionFactory )
+                m_conn = m_connectionFactory( m_settings->m_Source );
+            else
+                m_conn = std::make_unique<HTTP_LIB_CONNECTION>( m_settings->m_Source, true );
 
-            // Make sure we release pointer so we are able to query API again next time
-            m_conn.reset();
+            if( !m_conn->IsValidEndpoint() )
+            {
+                m_lastError = m_conn->GetLastError();
 
-            return;
+                // Make sure we release pointer so we are able to query API again next time
+                m_conn.reset();
+            }
         }
     }
 }
 
 
-void SCH_IO_HTTP_LIB::syncCache()
-{
-    for( const HTTP_LIB_CATEGORY& category : m_conn->getCategories() )
-        syncCache( category );
-}
-
-
-void SCH_IO_HTTP_LIB::syncCache( const HTTP_LIB_CATEGORY& category )
-{
-    std::vector<HTTP_LIB_PART> found_parts;
-
-    if( !m_conn->SelectAll( category, found_parts ) )
-    {
-        if( !m_conn->GetLastError().empty() )
-        {
-            THROW_IO_ERROR( wxString::Format( _( "Error retrieving data from HTTP library %s: %s" ),
-                                              category.name,
-                                              m_conn->GetLastError() ) );
-        }
-
-        return;
-    }
-
-    // remove cached parts
-    m_cachedCategories[category.id].cachedParts.clear();
-
-    // Copy newly cached data across
-    m_cachedCategories[category.id].cachedParts = found_parts;
-    m_cachedCategories[category.id].lastCached = std::time( nullptr );
-}
-
-
-LIB_SYMBOL* SCH_IO_HTTP_LIB::loadSymbolFromPart( const wxString& aLibraryPath,
-                                                 const wxString& aSymbolName,
-                                                 const HTTP_LIB_CATEGORY& aCategory,
-                                                 const HTTP_LIB_PART& aPart )
+LIB_SYMBOL* SCH_IO_HTTP_LIB::loadSymbolFromPart( const wxString& aLibraryPath, const wxString& aSymbolName,
+                                                 const HTTP_LIB_CATEGORY& aCategory, const HTTP_LIB_PART& aPart,
+                                                 std::set<wxString>& aCustomFields )
 {
     LIB_SYMBOL* symbol = nullptr;
     LIB_SYMBOL* originalSymbol = nullptr;
@@ -360,8 +656,41 @@ LIB_SYMBOL* SCH_IO_HTTP_LIB::loadSymbolFromPart( const wxString& aLibraryPath,
     {
         symbolId.Parse( symbolIdStr );
 
+        // A part's symbolIdStr may resolve back into this same HTTP library (issue #24249,
+        // e.g. a mistyped library nickname).  The adapter routes that lookup back into
+        // SCH_IO_HTTP_LIB::LoadSymbol, which would re-enter loadSymbolFromPart until the stack
+        // overflows.  Track in-flight LIB_IDs and skip the recursive load on re-entry.
+        struct CYCLE_GUARD
+        {
+            std::unordered_set<wxString>* set;
+            wxString                      key;
+            bool                          owns = false;
+
+            ~CYCLE_GUARD()
+            {
+                if( owns )
+                    set->erase( key );
+            }
+        } guard{ &m_inProgressLoads, {}, false };
+
+        bool cycle = false;
+
         if( symbolId.IsValid() )
-            originalSymbol = m_adapter->LoadSymbol( symbolId );
+        {
+            guard.key = symbolId.Format().wx_str();
+            guard.owns = m_inProgressLoads.insert( guard.key ).second;
+            cycle = !guard.owns;
+
+            if( cycle )
+            {
+                wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: cycle detected resolving '%s' (part '%s'); "
+                                               "skipping recursive load" ), symbolIdStr, aSymbolName );
+            }
+            else
+            {
+                originalSymbol = m_adapter->LoadSymbol( symbolId );
+            }
+        }
 
         if( originalSymbol )
         {
@@ -372,21 +701,28 @@ LIB_SYMBOL* SCH_IO_HTTP_LIB::loadSymbolFromPart( const wxString& aLibraryPath,
             symbol->SetName( aSymbolName );
 
             LIB_ID libId = symbol->GetLibId();
-            libId.SetLibNickname( libNickname );
+            libId.SetLibNickname( LIB_ID::FixIllegalLibNicknameChars( libNickname ) );
             libId.SetSubLibraryName( aCategory.name );
             symbol->SetLibId( libId );
         }
+        else if( cycle )
+        {
+            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: source symbol '%s' is a self-reference, will "
+                                           "create empty symbol" ), symbolIdStr );
+        }
         else if( !symbolId.IsValid() )
         {
-            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: source symbol id '%s' is invalid, "
-                                           "will create empty symbol" ), symbolIdStr );
+            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: source symbol id '%s' is invalid, will create "
+                                           "empty symbol" ), symbolIdStr );
         }
         else
         {
-            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: source symbol '%s' not found, "
-                                           "will create empty symbol" ), symbolIdStr );
+            wxLogTrace( traceHTTPLib, wxT( "loadSymbolFromPart: source symbol '%s' not found, will create empty "
+                                           "symbol" ), symbolIdStr );
         }
     }
+
+    std::lock_guard lock( m_symbolLoadMutex );
 
     if( !symbol )
     {
@@ -395,7 +731,7 @@ LIB_SYMBOL* SCH_IO_HTTP_LIB::loadSymbolFromPart( const wxString& aLibraryPath,
         symbol = new LIB_SYMBOL( aSymbolName );
 
         LIB_ID libId = symbol->GetLibId();
-        libId.SetLibNickname( libNickname );
+        libId.SetLibNickname( LIB_ID::FixIllegalLibNicknameChars( libNickname ) );
         libId.SetSubLibraryName( aCategory.name );
         symbol->SetLibId( libId );
     }
@@ -476,23 +812,51 @@ LIB_SYMBOL* SCH_IO_HTTP_LIB::loadSymbolFromPart( const wxString& aLibraryPath,
                 field->SetVisible( std::get<1>( fieldProperties ) );
                 symbol->AddField( field );
 
-                m_customFields.insert( fieldName );
+                aCustomFields.insert( fieldName );
             }
         }
     }
 
-    symbol->SetDescription( aPart.desc );
-    symbol->SetKeyWords( aPart.keywords );
+    // The detail record may omit description/keywords info that the category record had
+    if( !aPart.desc.empty() )
+        symbol->SetDescription( aPart.desc );
+
+    if( !aPart.keywords.empty() )
+        symbol->SetKeyWords( aPart.keywords );
 
     for( const std::string& filter : aPart.fp_filters )
         fp_filters.push_back( filter );
 
     symbol->SetFPFilters( fp_filters );
 
+    // Pin-to-pad maps (issue #2282): attach non-destructively.  Prefer the spec-form named maps +
+    // associations when the payload supplies them; otherwise fall back to the legacy flat form for
+    // one release, bound to the symbol's concrete Footprint field (fp_filters may carry globs).
+    if( !aPart.named_pin_maps.IsEmpty() || !aPart.associated_footprints.empty() )
+    {
+        symbol->SetPinMaps( aPart.named_pin_maps );
+        symbol->SetAssociatedFootprints( aPart.associated_footprints );
+    }
+    else
+    {
+        const wxString assignedFootprint = symbol->GetFootprintField().GetText();
+
+        if( !aPart.pin_map.empty() && !assignedFootprint.IsEmpty() )
+        {
+            const wxString mapName = wxS( "HTTP Library" );
+
+            symbol->PinMaps().AddOrReplace( MakeLegacyPinMap( mapName, aPart.pin_map ) );
+
+            LIB_ID fpId;
+            fpId.Parse( assignedFootprint );
+            symbol->SetAssociatedFootprints( { { fpId, mapName } } );
+        }
+    }
+
     return symbol;
 }
 
-void SCH_IO_HTTP_LIB::SaveSymbol( const wxString& aLibraryPath, const LIB_SYMBOL* aSymbol,
+void SCH_IO_HTTP_LIB::SaveSymbol( const wxString& aLibraryPath, std::unique_ptr<LIB_SYMBOL> aSymbol,
                                   const std::map<std::string, UTF8>* aProperties )
 {
     // TODO: Implement this sometime;

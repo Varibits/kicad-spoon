@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include <cmath>
 
@@ -31,8 +31,6 @@
 #include <properties/property_mgr.h>
 #include <properties/property.h>
 
-
-extern double DoubleFromString( const wxString& TextValue );
 
 void PANEL_TRANSLINE::OnTranslineEpsilonR_Button( wxCommandEvent& event )
 {
@@ -243,7 +241,7 @@ void PANEL_TRANSLINE::TranslineTypeSelection( enum TRANSLINE_TYPE_ID aType )
             break;
         }
 
-        wxASSERT ( data );
+        wxCHECK2( data, continue );
         data->name->SetToolTip( prm->m_ToolTip );
         data->name->SetLabel( prm->m_DlgLabel != wxS( "" ) ? prm->m_DlgLabel + wxS( ':' ) : wxString( wxS( "" ) ) );
         prm->m_ValueCtrl = data->value;

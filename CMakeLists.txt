@@ -14,12 +14,7 @@
 #  GNU General Public License for more details.
 #
 #  You should have received a copy of the GNU General Public License
-#  along with this program; if not, you may find one here:
-
-#  http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
-#  or you may search the http://www.gnu.org website for the version 2 license,
-#  or you may write to the Free Software Foundation, Inc.,
-#  51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
 if( MSVC )
@@ -77,6 +72,9 @@ if( APPLE )
     # Apple, in their infinite wisdom, has decided to mark OpenGL as deprecated.
     # Luckily we can silence warnings about its deprecation.
     add_compile_definitions( GL_SILENCE_DEPRECATION=1 )
+
+    # Per-source LANGUAGE OBJCXX on the Metal backend only takes effect once the language is enabled here.
+    enable_language( OBJCXX )
 endif()
 
 # Create a flag to identify the non-Apple unix systems
@@ -127,6 +125,18 @@ option( KICAD_UPDATE_CHECK
     "Build in update check"
     ON )
 
+cmake_dependent_option( KICAD_BUILD_NATIVE_MODEL_PREVIEW
+    "Build native operating-system 3D model preview components"
+    OFF "MINGW"
+    ON )
+
+if( KICAD_BUILD_NATIVE_MODEL_PREVIEW )
+    add_compile_definitions( KICAD_NATIVE_MODEL_PREVIEW )
+endif()
+
+set( KICAD_BUNDLE_ID "org.kicad.kicad"
+    CACHE STRING "Bundle identifier for the containing KiCad application" )
+
 cmake_dependent_option( KICAD_WAYLAND
     "Support Wayland features"
     ON "UNIX_NOT_APPLE"
@@ -141,11 +151,6 @@ cmake_dependent_option( KICAD_BUILD_FLATPAK
 cmake_dependent_option( KICAD_BUILD_NIGHTLY_FLATPAK
     "Build a Nightly flatpak (requires KICAD_BUILD_FLATPAK=ON)"
     OFF "UNIX_NOT_APPLE"
-    OFF )
-
-cmake_dependent_option( KICAD_WIN32_DPI_AWARE
-    "Turn on DPI awareness for Windows builds only"
-    OFF "WIN32"
     OFF )
 
 cmake_dependent_option( KICAD_WIN32_VERIFY_CODESIGN
@@ -246,6 +251,11 @@ option( KICAD_USE_PCH
     "Enable precompiled header support"
     ON )
 
+option( KICAD_UNITY_BUILD_WXFB
+    "Compile wxFormBuilder generated sources in batches, without the precompiled header"
+    ON )
+mark_as_advanced( KICAD_UNITY_BUILD_WXFB )
+
 # Advanced option to make link maps (only available on linux)
 cmake_dependent_option( KICAD_MAKE_LINK_MAPS
     "Create link maps for artifacts"
@@ -279,14 +289,6 @@ option( KICAD_GAL_PROFILE
     "Enable profiling info for GAL"
     OFF )
 
-option( KICAD_IPC_API
-    "Enable IPC API"
-    ON )
-
-option( KICAD_IDF_TOOLS
-    "Build additional idf tools"
-    ON )
-
 # Global setting: exports are explicit
 set( CMAKE_CXX_VISIBILITY_PRESET "hidden" )
 set( CMAKE_VISIBILITY_INLINES_HIDDEN ON )
@@ -298,6 +300,13 @@ set( CMAKE_POSITION_INDEPENDENT_CODE ON )
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Xcode older than 26 gates std::jthread / std::stop_token behind the
+# experimental library. Enable it for C++20.
+if( APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" )
+    add_compile_options( -fexperimental-library )
+    add_link_options( -fexperimental-library )
+endif()
 
 # Check if the current generator is multi-config (Ninja Multi-Config, Visual Studio, Xcode)
 get_property(IS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
@@ -320,10 +329,6 @@ add_compile_definitions( $<$<BOOL:${KICAD_USE_VALGRIND}>:KICAD_USE_VALGRIND> )
 add_compile_definitions( $<$<BOOL:${KICAD_GAL_PROFILE}>:KICAD_GAL_PROFILE> )
 add_compile_definitions( $<$<BOOL:${KICAD_WIN32_VERIFY_CODESIGN}>:KICAD_WIN32_VERIFY_CODESIGN> )
 add_compile_definitions( $<$<BOOL:${KICAD_UPDATE_CHECK}>:KICAD_UPDATE_CHECK> )
-
-if( KICAD_IPC_API )
-    add_definitions( -DKICAD_IPC_API )
-endif()
 
 # Ensure DEBUG is defined for all platforms in Debug builds
 add_compile_definitions( $<$<CONFIG:Debug>:DEBUG> )
@@ -363,8 +368,6 @@ if( WIN32 )
     # In fully standards-compliant mode, M_PI et al. are defined only if
     # _USE_MATH_DEFINES is set.
     add_compile_definitions( _USE_MATH_DEFINES )
-
-    add_compile_definitions( $<$<BOOL:${KICAD_WIN32_DPI_AWARE}>:KICAD_WIN32_DPI_AWARE=1> )
 endif()
 
 add_compile_definitions( $<$<BOOL:${KICAD_BUILD_ARCH_X86}>:KICAD_BUILD_ARCH_X86> )
@@ -432,7 +435,7 @@ if( CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang" )
         set( CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g1 -ggdb1" )
     else()
         set( CMAKE_C_FLAGS_DEBUG   "${CMAKE_C_FLAGS_DEBUG} -g3 -ggdb3" )
-        set( CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUGS} -g3 -ggdb3" )
+        set( CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g3 -ggdb3" )
     endif()
 
     check_cxx_compiler_flag( "-ftrivial-auto-var-init=pattern" COMPILER_SUPPORTS_TRIVIAL_PATTERN_INIT )
@@ -512,10 +515,6 @@ if( CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang" )
         # include dir to allow getting the version header
         list(APPEND mingw_resource_compiler_INCLUDE_DIRS ${CMAKE_BINARY_DIR}/ )
         list(APPEND mingw_resource_compiler_DEFINES KICAD_BUILD_ARCH=${KICAD_BUILD_ARCH} )
-        if( KICAD_WIN32_DPI_AWARE )
-            list(APPEND mingw_resource_compiler_DEFINES KICAD_WIN32_DPI_AWARE=1 )
-        endif()
-
         set( CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -s" )
 
         # for some reasons, cmake does do use always a response file to send the list of objects
@@ -611,6 +610,9 @@ if( MSVC )
     foreach( type EXE SHARED MODULE)
         # /DEBUG: create PDB
         string( APPEND CMAKE_${type}_LINKER_FLAGS " /DEBUG /MANIFEST:NO" )
+        # /PDBPAGESIZE: the default 4 KiB pages cap a PDB at 4 GiB, which an incrementally linked
+        # debug eeschema reaches
+        string( APPEND CMAKE_${type}_LINKER_FLAGS_DEBUG " /PDBPAGESIZE:8192" )
         # /OPT:REF: omit unreferenced code
         string( APPEND CMAKE_${type}_LINKER_FLAGS_RELEASE " /OPT:REF" )
         string( APPEND CMAKE_${type}_LINKER_FLAGS_RELWITHDEBINFO " /OPT:REF" )
@@ -782,6 +784,7 @@ mark_as_advanced( KICAD_BIN
     KICAD_TEMPLATE )
 
 include( Functions )
+include( RHIShaderCompilation )
 
 include( ExternalProject )
 
@@ -836,6 +839,27 @@ find_package( libgit2 1.5 REQUIRED )
 # Set include directories for libgit
 include_directories(${LIBGIT2_INCLUDE_DIRS})
 
+# Find SQLite3, required by the database library backend
+find_package( SQLite3 REQUIRED )
+
+# The SDK library of macOS fails to read a write-ahead log database that no program has open, and the only
+# workaround writes to the user's database, so a build must link Homebrew or vcpkg SQLite instead
+if( APPLE )
+    if( SQLite3_LIBRARY MATCHES "^/usr/lib/" OR SQLite3_LIBRARY MATCHES "\\.sdk/" OR SQLite3_LIBRARY MATCHES "/SDKs/" )
+        message( FATAL_ERROR "SQLite3 was found in the macOS SDK (${SQLite3_LIBRARY}), which cannot read WAL "
+                             "databases KiCad promises to read.  Set SQLite3_ROOT to a Homebrew or vcpkg SQLite, for "
+                             "example -DSQLite3_ROOT=/opt/homebrew/opt/sqlite, and remove SQLite3_LIBRARY and "
+                             "SQLite3_INCLUDE_DIR from the CMake cache if it already found the SDK copy." )
+    endif()
+endif()
+
+# Newer CMake renames the imported target and deprecates the old name
+if( TARGET SQLite3::SQLite3 )
+    set( KICAD_SQLITE3_TARGET SQLite3::SQLite3 )
+else()
+    set( KICAD_SQLITE3_TARGET SQLite::SQLite3 )
+endif()
+
 #
 # Find Boost headers and libraries, required.
 set( BOOST_REQUESTED_COMPONENTS locale )    # locale is required by nanoodbc/database libraries
@@ -875,7 +899,7 @@ if( NOT OCC_FOUND )
                          " OpenCASCADE was not found!\n"
                          "================================================================\n")
 endif()
-if( OCC_VERSION_STRING VERSION_LESS 7.6.0 )
+if( OCC_VERSION_STRING VERSION_LESS 7.5.0 )
     MESSAGE( FATAL_ERROR "================================================================\n"
                          "OpenCASCADE version ${OCC_VERSION_STRING} was found.\n"
                          "  KiCad requires a minimum version of 7.6.0\n"
@@ -886,9 +910,8 @@ include_directories( SYSTEM ${OCC_INCLUDE_DIR} )
 # Try to find Protobuf with modern approach first, fallback to legacy if needed
 set( _protobuf_found FALSE )
 
-# KiCad 11 relies on proto3 optional behavior available since 3.15
-# Should be set to 3.15 but not enforcing yet
-set( PROTOBUF_MIN_VERSION 3.12 )
+# KiCad 11 relies on protobuf 3.15+
+set( PROTOBUF_MIN_VERSION 3.15 )
 
 if( NOT KICAD_USE_CMAKE_FINDPROTOBUF )
     message( STATUS "Attempting to find Protobuf using CONFIG mode..." )
@@ -993,6 +1016,12 @@ else()
     message( FATAL_ERROR "Unable to detect wxWidgets port")
 endif()
 
+if( UNIX_NOT_APPLE AND KICAD_BUILD_NATIVE_MODEL_PREVIEW
+    AND NOT _wx_selected_config MATCHES "^gtk3" )
+    message( FATAL_ERROR
+        "Native 3D model picker previews require a wxWidgets GTK 3 build; detected '${_wx_selected_config}'" )
+endif()
+
 if( NOT MSVC )
     if( ${wxWidgets_VERSION_STRING} VERSION_LESS 3.2 )
         message( FATAL_ERROR "wxWidgets 3.2.0 or greater is required" )
@@ -1060,9 +1089,7 @@ if( KICAD_USE_SENTRY )
     add_compile_definitions( KICAD_USE_SENTRY )
 endif()
 
-if( KICAD_IPC_API )
-    find_package( nng REQUIRED )
-endif()
+find_package( nng REQUIRED )
 
 #================================================
 # Add the doxygen target
@@ -1074,7 +1101,6 @@ add_subdirectory( doxygen )
 # Generate config.h.
 configure_file( ${PROJECT_SOURCE_DIR}/cmake/config.h.cmake
     ${CMAKE_BINARY_DIR}/config.h )
-
 
 #================================================
 # "make uninstall" rules
@@ -1101,18 +1127,24 @@ list( APPEND CMAKE_CTEST_ARGUMENTS "--output-on-failure" )
 # 'CMakeLists.txt' files to process
 #================================================
 
+# Desktop application identifiers, shared by resource metadata generation and the
+# runtime Wayland app_id in kicommon (must be visible before both subdirectories).
+if( UNIX AND NOT APPLE )
+    include( ${KICAD_CMAKE_MODULE_PATH}/KiCadAppNames.cmake )
+endif()
+
 # Binaries ( CMake targets )
 add_subdirectory( api )
 add_subdirectory( resources )
 add_subdirectory( thirdparty )
 add_subdirectory( libs )
+add_subdirectory( mdw/runtime )
 add_subdirectory( common )
 add_subdirectory( 3d-viewer )
 add_subdirectory( eeschema )
 add_subdirectory( gerbview )
 add_subdirectory( pcbnew )
 add_subdirectory( pagelayout_editor )
-add_subdirectory( bitmap2component )
 add_subdirectory( pcb_calculator )
 add_subdirectory( plugins )             # 3D plugins must be built before kicad
 add_subdirectory( cvpcb )               # must be after pcbnew
@@ -1122,6 +1154,12 @@ add_subdirectory( utils )
 
 if( KICAD_BUILD_QA_TESTS )
     add_subdirectory( qa )
+endif()
+
+# Must follow every directory that defines targets
+if( KICAD_UNITY_BUILD_WXFB )
+    include( WxFormBuilderUnity )
+    kicad_unity_wxformbuilder_sources()
 endif()
 
 # Demos
@@ -1151,6 +1189,16 @@ if( APPLE )
 
     # As of CMP0082 (CMake 3.14), the install rules are run in order, so we can just
     # declare it last.
+
+    install( CODE "
+        cmake_policy( SET CMP0012 NEW )
+
+        if( ${KICAD_APPLE_MAKE_RELOCATEABLE_BUNDLE} )
+            message( STATUS \"Making the finished bundle relocateable...\" )
+            include( ${KICAD_CMAKE_MODULE_PATH}/InstallSteps/RefixupMacOS.cmake )
+            refix_kicad_bundle( ${OSX_BUNDLE_INSTALL_DIR} )
+        endif()
+    " COMPONENT Runtime )
 
     add_subdirectory( signing )
 endif()

@@ -17,11 +17,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -31,10 +27,14 @@
 #ifndef SCH_IO_KICAD_SEXPR_PARSER_H_
 #define SCH_IO_KICAD_SEXPR_PARSER_H_
 
+#include <eda_fill.h>
 #include <symbol_library_common.h>
+#include <lib_id.h>
+#include <line_ending.h>
 #include <progress_reporter.h>
 #include <schematic_lexer.h>
 #include <sch_file_versions.h>
+#include <pin_map.h>
 #include <default_values.h>    // For some default values
 #include <map>
 #include <set>
@@ -82,7 +82,8 @@ class SCH_IO_KICAD_SEXPR_PARSER : public SCHEMATIC_LEXER
 public:
     SCH_IO_KICAD_SEXPR_PARSER( LINE_READER* aLineReader = nullptr,
                       PROGRESS_REPORTER* aProgressReporter = nullptr, unsigned aLineCount = 0,
-                      SCH_SHEET* aRootSheet = nullptr, bool aIsAppending = false );
+                      SCH_SHEET* aRootSheet = nullptr, bool aIsAppending = false,
+                      bool aIsSheetLoad = false );
 
     void ParseLib( LIB_SYMBOL_MAP& aSymbolLibMap );
 
@@ -111,7 +112,7 @@ public:
      * @param aFileVersion The schematic file version to parser.  Defaults to the schematic
      *                     file being parsed when \a aIsCopyableOnly is false.
      */
-    void ParseSchematic( SCH_SHEET* aSheet, bool aIsCopyablyOnly = false,
+    void ParseSchematic( SCH_SHEET* aSheet, bool aIsCopyableOnly = false,
                          int aFileVersion = SEXPR_SCHEMATIC_FILE_VERSION );
 
     int GetParsedRequiredVersion() const { return m_requiredVersion; }
@@ -136,8 +137,8 @@ public:
 
     struct CHAIN_TERMINAL
     {
-        wxString ref;
-        wxString pin;
+        wxString refDes;
+        wxString pinNum;
     };
     using CHAIN_TERMINALS = std::pair<CHAIN_TERMINAL, CHAIN_TERMINAL>;
 
@@ -164,6 +165,7 @@ private:
         LIB_ID            libId;
         std::vector<KIID> memberUuids;
         bool              locked = false;
+        std::map<wxString, wxString> customProperties;
     };
 
     void checkpoint();
@@ -211,6 +213,9 @@ private:
 
     bool parseBool();
 
+    void parseCustomProperty( EDA_ITEM* aItem );
+    void parseCustomProperty( std::map<wxString, wxString>& aProps );
+
     /**
      * Parses a boolean flag inside a list that existed before boolean normalization.
      *
@@ -228,9 +233,16 @@ private:
     /**
      * Parse stroke definition \a aStroke.
      *
-     * @param aStrokeDef A reference to the #STROKE_PARAMS structure to write to.
+     * @param aStroke A reference to the #STROKE_PARAMS structure to write to.
      */
     void parseStroke( STROKE_PARAMS& aStroke );
+
+    /**
+     * Parse a line ending definition from the token stream.
+     *
+     * @param aEnding A reference to the #LINE_ENDING structure to write to.
+     */
+    void parseLineEnding( LINE_ENDING& aEnding );
 
     void parseFill( FILL_PARAMS& aFill );
 
@@ -246,6 +258,13 @@ private:
     void parseBodyStyles( std::unique_ptr<LIB_SYMBOL>& aSymbol );
     void parsePinNames( std::unique_ptr<LIB_SYMBOL>& aSymbol );
     void parsePinNumbers( std::unique_ptr<LIB_SYMBOL>& aSymbol );
+
+    void    parseAssociatedFootprints( std::unique_ptr<LIB_SYMBOL>& aSymbol );
+    void    parsePinMaps( std::unique_ptr<LIB_SYMBOL>& aSymbol );
+    PIN_MAP parseOnePinMap();
+
+    PIN_MAP_INSTANCE_OVERRIDE parsePinMapOverride();
+    LIB_ID                     parseSymbolOverride();
 
     SCH_FIELD* parseProperty( std::unique_ptr<LIB_SYMBOL>& aSymbol );
 
@@ -271,7 +290,7 @@ private:
     void parseGroupMembers( GROUP_INFO& aGroupInfo );
 
     SCH_SHEET_PIN* parseSchSheetPin( SCH_SHEET* aSheet );
-    SCH_FIELD* parseSchField( SCH_ITEM* aParent );
+    SCH_FIELD*          parseSchField( SCH_ITEM* aParent, std::set<FIELD_T>* aReadMandatoryFields = nullptr );
     SCH_SYMBOL* parseSchematicSymbol();
     SCH_BITMAP* parseImage();
     SCH_SHEET* parseSheet();
@@ -315,6 +334,7 @@ private:
     int      m_bodyStyle;         ///< The current body style being parsed.
     wxString m_symbolName;        ///< The current symbol name.
     bool     m_appending;         ///< Appending load status.
+    bool     m_sheetLoad;         ///< Loading a sheet into an already open schematic.
 
     std::set<KIID>     m_uuids;
 

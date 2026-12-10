@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "altium_binary_parser.h"
@@ -58,9 +54,7 @@ ALTIUM_COMPOUND_FILE::ALTIUM_COMPOUND_FILE( const wxString& aFilePath )
     FILE* fp = wxFopen( aFilePath, "rb" );
 
     if( fp == nullptr )
-    {
-        THROW_IO_ERROR( wxString::Format( _( "Cannot open file '%s'." ), aFilePath ) );
-    }
+        THROW_IO_ERRORF( _( "Cannot open file '%s'." ), aFilePath );
 
     fseek( fp, 0, SEEK_END );
     long len = ftell( fp );
@@ -117,13 +111,26 @@ void ALTIUM_COMPOUND_FILE::InitFromBuffer( const void* aBuffer, size_t aLen )
 }
 
 
+size_t ALTIUM_COMPOUND_FILE::GetValidatedStreamSize( const CFB::COMPOUND_FILE_ENTRY* aEntry ) const
+{
+    uint64_t size = m_reader->GetStreamSize( aEntry );
+
+    if( size > m_reader->GetBufferLen() )
+        throw CFB::FileCorrupted();
+
+    return static_cast<size_t>( size );
+}
+
+
 bool ALTIUM_COMPOUND_FILE::DecodeIntLibStream( const CFB::COMPOUND_FILE_ENTRY& cfe,
                                                ALTIUM_COMPOUND_FILE* aOutput )
 {
     wxCHECK( aOutput, false );
-    wxCHECK( cfe.size >= 1, false );
 
-    size_t         streamSize = cfe.size;
+    size_t         streamSize = GetValidatedStreamSize( &cfe );
+
+    wxCHECK( streamSize >= 1, false );
+
     wxMemoryBuffer buffer( streamSize );
     buffer.SetDataLen( streamSize );
 
@@ -202,37 +209,36 @@ ALTIUM_COMPOUND_FILE::GetLibSymbols( const CFB::COMPOUND_FILE_ENTRY* aStart ) co
 
     std::map<wxString, ALTIUM_SYMBOL_DATA> folders;
 
-    m_reader->EnumFiles( root, 1, [&]( const CFB::COMPOUND_FILE_ENTRY* tentry,
-                                       const CFB::utf16string&, int ) -> int
-    {
-        wxString dirName = UTF16ToWstring( tentry->name, tentry->nameLen );
+    m_reader->EnumFiles( root, 1,
+            [&]( const CFB::COMPOUND_FILE_ENTRY* tentry, const CFB::utf16string&, int ) -> int
+            {
+                wxString dirName = UTF16ToWstring( tentry->name, tentry->nameLen / 2 - 1 );
 
-        if( m_reader->IsStream( tentry ) )
-            return 0;
+                if( m_reader->IsStream( tentry ) )
+                    return 0;
 
-        m_reader->EnumFiles( tentry, 1,
-                    [&]( const CFB::COMPOUND_FILE_ENTRY* entry,
-                         const CFB::utf16string&, int ) -> int
-                    {
-                        std::wstring fileName = UTF16ToWstring( entry->name, entry->nameLen );
+                m_reader->EnumFiles( tentry, 1,
+                            [&]( const CFB::COMPOUND_FILE_ENTRY* entry, const CFB::utf16string&, int ) -> int
+                            {
+                                std::wstring fileName = UTF16ToWstring( entry->name, entry->nameLen / 2 - 1 );
 
-                        if( m_reader->IsStream( entry ) && fileName == L"Data" )
-                            folders[dirName].m_symbol = entry;
+                                if( m_reader->IsStream( entry ) && fileName == L"Data" )
+                                    folders[dirName].m_symbol = entry;
 
-                        if( m_reader->IsStream( entry ) && fileName == L"PinFrac" )
-                            folders[dirName].m_pinsFrac = entry;
+                                if( m_reader->IsStream( entry ) && fileName == L"PinFrac" )
+                                    folders[dirName].m_pinsFrac = entry;
 
-                        if( m_reader->IsStream( entry ) && fileName == L"PinWideText" )
-                            folders[dirName].m_pinsWideText = entry;
+                                if( m_reader->IsStream( entry ) && fileName == L"PinWideText" )
+                                    folders[dirName].m_pinsWideText = entry;
 
-                        if( m_reader->IsStream( entry ) && fileName == L"PinTextData" )
-                            folders[dirName].m_pinsTextData = entry;
+                                if( m_reader->IsStream( entry ) && fileName == L"PinTextData" )
+                                    folders[dirName].m_pinsTextData = entry;
 
-                        return 0;
-                    } );
+                                return 0;
+                            } );
 
-        return 0;
-    } );
+                return 0;
+            } );
 
     return folders;
 }
@@ -256,7 +262,7 @@ ALTIUM_COMPOUND_FILE::EnumDir( const std::wstring& aDir ) const
                 if( m_reader->IsStream( tentry ) )
                     return 0;
 
-                std::wstring dirName = UTF16ToWstring( tentry->name, tentry->nameLen );
+                std::wstring dirName = UTF16ToWstring( tentry->name, tentry->nameLen / 2 - 1 );
 
                 if( dirName != aDir )
                     return 0;
@@ -269,7 +275,7 @@ ALTIUM_COMPOUND_FILE::EnumDir( const std::wstring& aDir ) const
                             if( m_reader->IsStream( entry ) )
                             {
                                 std::wstring fileName =
-                                        UTF16ToWstring( entry->name, entry->nameLen );
+                                        UTF16ToWstring( entry->name, entry->nameLen / 2 - 1 );
 
                                 files[fileName] = entry;
                             }
@@ -326,8 +332,9 @@ ALTIUM_BINARY_PARSER::ALTIUM_BINARY_PARSER( const ALTIUM_COMPOUND_FILE&     aFil
                               const CFB::COMPOUND_FILE_ENTRY* aEntry )
 {
     m_subrecord_end = nullptr;
-    m_size          = static_cast<size_t>( aEntry->size );
     m_error         = false;
+
+    m_size = aFile.GetValidatedStreamSize( aEntry );
     m_content.reset( new char[m_size] );
     m_pos = m_content.get();
 
@@ -445,15 +452,24 @@ std::map<wxString, wxString> ALTIUM_BINARY_PARSER::ReadProperties(
             value.Replace( wxT( "ÿ" ), wxT( " " ) );
         }
 
-        if( canonicalKey == wxT( "DESIGNATOR" )
-                || canonicalKey == wxT( "NAME" )
-                || canonicalKey == wxT( "TEXT" ) )
-        {
-            if( kv[ wxT( "RECORD" ) ] != wxT( "4" ) )
-                value = AltiumPropertyToKiCadString( value.Trim() );
-        }
-
         kv.insert( { canonicalKey, value.Trim() } );
+    }
+
+    // DESIGNATOR/NAME/TEXT carry Altium overbar markup that must be converted for every record
+    // type except RECORD=4 (LABEL). Older schematics emit those keys ahead of RECORD, so the type
+    // is only reliably known once the whole record has been read; deciding mid-stream both misses
+    // the exemption and, via operator[], leaves an empty RECORD that shadows the real value.
+    auto recordIt = kv.find( wxT( "RECORD" ) );
+
+    if( recordIt == kv.end() || recordIt->second != wxT( "4" ) )
+    {
+        for( const wxString key : { wxT( "DESIGNATOR" ), wxT( "NAME" ), wxT( "TEXT" ) } )
+        {
+            auto valueIt = kv.find( key );
+
+            if( valueIt != kv.end() )
+                valueIt->second = AltiumPropertyToKiCadString( valueIt->second );
+        }
     }
 
     return kv;

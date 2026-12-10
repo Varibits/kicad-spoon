@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef DIALOG_SHIM_
@@ -30,6 +26,7 @@
 #include <kiway_holder.h>
 #include <wx/dialog.h>
 #include <map>
+#include <optional>
 #include <set>
 #include <vector>
 #include <wx/variant.h>
@@ -46,6 +43,21 @@ class wxSpinDoubleEvent;
 class wxStyledTextEvent;
 class wxPropertyGridEvent;
 class wxDataViewEvent;
+
+
+/**
+ * Constrain a window rectangle so it fits entirely within a display's client area.
+ *
+ * The size is capped to the client area, then the top-left corner is pulled back so the
+ * whole rectangle is visible (the corner is preferred over the bottom-right edge so the
+ * title bar stays reachable).  Used to tame geometry restored from a different, possibly
+ * higher-DPI, monitor that would otherwise land off-screen or oversized.
+ *
+ * @param aRect       The window rectangle to constrain, in screen coordinates.
+ * @param aClientArea The target display's client (work) area, in screen coordinates.
+ * @return The constrained rectangle.
+ */
+KICOMMON_API wxRect ClampRectToDisplay( const wxRect& aRect, const wxRect& aClientArea );
 
 
 /**
@@ -103,6 +115,12 @@ public:
 
     bool Show( bool show ) override;
 
+    /**
+     * Raise the dialog, without presenting an already shown dialog where presenting can unmap
+     * it (see KIPLATFORM::UI::ActivateWithoutPresenting()).
+     */
+    void Raise() override;
+
     bool Enable( bool enable ) override;
 
     void OnPaint( wxPaintEvent &event );
@@ -145,9 +163,18 @@ public:
     void LoadControlState();
 
     /**
-     * Save control values and geometry to the current project's local settings.
+     * While we did this in LoadControlState(), we need to re-apply if after setting
+     * the dialog size.  Well, sometimes we need to re-apply it.
      */
-    void SaveControlState();
+    void ReloadSashPositions();
+
+    /**
+     * Save control values and geometry to the current project's local settings.
+     *
+     * @param aPosition the restorable position captured while the dialog was still shown.  Without
+     *                  it a hidden dialog keeps its previously saved geometry.
+     */
+    void SaveControlState( const std::optional<wxPoint>& aPosition = std::nullopt );
 
     /**
      * Opt out of control state saving.
@@ -172,7 +199,39 @@ public:
      */
     void RegisterUnitBinder( UNIT_BINDER* aUnitBinder, wxWindow* aWindow );
 
+    /**
+     * Remove a UNIT_BINDER from the control-state save/restore map.
+     *
+     * Called from ~UNIT_BINDER so that a destroyed binder never leaves a dangling pointer behind
+     * for SaveControlState()/LoadControlState() to dereference when a later control reuses the
+     * freed window's address.
+     *
+     * @param aUnitBinder the binder being destroyed
+     */
+    void UnregisterUnitBinder( UNIT_BINDER* aUnitBinder );
+
+    /**
+     * A mode agnostic way to close a dialog.
+     *
+     * This replaces the protected method wxDialog::EndDialog() which unfortunately was not made virtual
+     * and knows nothing of our custom QuasiModal behavior.
+     *
+     * @warning Do not call EndModal or EndQuasimodal directly.  This is a bug because it's not
+     *          known in advance how the dialog was opened and cannot be guaranteed not to change in
+     *          the future.
+     *
+     * @param aReturnCode is the return code from ending Modal and QuasiModal dialogs.
+     */
+    void EndDialogShim( int aReturnCode );
+
 protected:
+    /**
+     * Bring aCtrl into view before undo or redo changes it.
+     *
+     * @return false when it cannot be shown, which leaves the step where it is.
+     */
+    virtual bool showHistoryControl( wxWindow* aCtrl ) { return true; }
+
     /**
      * In all dialogs, we must call the same functions to fix minimal dlg size, the default
      * position and perhaps some others to fix a few issues depending on Windows Managers
@@ -184,6 +243,17 @@ protected:
      * wxInitDialogEvent handler.
      */
     void finishDialogSettings();
+
+    /**
+     * Constrain the dialog's minimum size, size and position to the work area of the display
+     * it occupies, so a dialog whose content or restored geometry is larger than the monitor
+     * still fits, its bottom controls stay reachable, and it never lands off-screen.
+     *
+     * Geometry restored from a different monitor, or inflated by the per-monitor DPI rescale
+     * that fires when the dialog moves to the saved monitor, can otherwise leave the dialog
+     * off-screen or larger than the display with no way to shrink it. Only shrinks; never grows.
+     */
+    void clampToWorkArea();
 
     /**
      * Set the dialog to the given dimensions in "dialog units". These are units equivalent
@@ -224,24 +294,16 @@ protected:
      */
     virtual void TearDownQuasiModal() {}
 
-    /**                                                                                                               
-     * Reset undo/redo tracking after dynamically replacing child panels.
-     *                                                                                                                
-     * Clears the undo/redo stacks and current value baselines, then registers
-     * undo/redo event handlers on the new children.
+    /**
+     * Tell the undo mechanism to snapshot the current value of a control and record it
+     * as an undo step when the value changes.
      *
-     * @param aChildren The child window list of the newly created panel.
+     * If you call this from an event handler that generates multiple change events,
+     * they will be coalesced into a single undo step.
      */
-    void resetUndoRedoForNewContent( wxWindowList& aChildren ); 
+    void recordControlChange( wxWindow* aCtrl );
 
-    /**                                                                                                                   
-     * Remove UNIT_BINDER registrations for a window and all its descendants.
-     *
-     * Call before destroying a panel whose children have registered unit binders.
-     *
-     * @param aWindow The root window whose subtree should be unregistered.
-     */
-    void unregisterUnitBinders( wxWindow* aWindow );
+    std::string GetPersistenceKey() const;
 
 private:
     /**
@@ -249,6 +311,13 @@ private:
      * EndQuasiModal which is possible with any dialog derived from #DIALOG_SHIM.
      */
     void OnCloseWindow( wxCloseEvent& aEvent );
+    void OnActivate( wxActivateEvent& aEvent );
+
+    /**
+     * Focus the requested initial target if it is visible, otherwise focus the dialog
+     * itself so keyboard events (especially ESC) are always delivered.
+     */
+    void forceInitialFocus();
 
     void OnSize( wxSizeEvent& aEvent );
     void OnMove( wxMoveEvent& aEvent );
@@ -261,19 +330,45 @@ private:
 
     void onChildSetFocus( wxFocusEvent& aEvent );
 
+    void onParentActivate( wxActivateEvent& aEvent );
+
+    /**
+     * Start listening for activation on the disabled quasi-modal parent, if not already bound.
+     */
+    void bindParentActivate();
+
+    /**
+     * Stop listening for activation on the disabled parent, if currently bound.
+     *
+     * @param aForget also drops the stored parent so the binding cannot be restored; pass false
+     *                to only suspend the binding across a true-modal sub-dialog.
+     */
+    void unbindParentActivate( bool aForget = true );
+
     void onInitDialog( wxInitDialogEvent& aEvent );
 
     /**
      * Set focus back to the parent frame's tool canvas if available, otherwise to the
      * parent window. Prevents focus from landing on auxiliary panels like the properties
      * panel when the mouse happens to hover over them at dialog close time.
+     *
+     * @param aDeferUntilFrameActive also re-asserts the focus from an idle callback, needed only
+     *                               for the GTK quasi-modal teardown race where the dialog is
+     *                               still the active top-level window when this is called.
      */
-    void focusParentCanvas();
+    void focusParentCanvas( bool aDeferUntilFrameActive = false );
 
     std::string generateKey( const wxWindow* aWin ) const;
 
     void registerUndoRedoHandlers( wxWindowList& aChildren );
-    void recordControlChange( wxWindow* aCtrl );
+
+    /**
+     * Apply outstanding control changes to the undo stack, and clear the pending list.
+     *
+     * Runs at the end of the current event handler.
+     */
+    void flushPendingControlChanges();
+
     void onCommandEvent( wxCommandEvent& aEvent );
     void onSpinEvent( wxSpinEvent& aEvent );
     void onSpinDoubleEvent( wxSpinDoubleEvent& aEvent );
@@ -281,6 +376,8 @@ private:
     void onGridCellChanged( wxGridEvent& aEvent );
     void onPropertyGridChanged( wxPropertyGridEvent& aEvent );
     void onDataViewListChanged( wxDataViewEvent& aEvent );
+    void      onTrackedControlDestroyed( wxWindowDestroyEvent& aEvent );
+    void      forgetControlHistory( wxWindow* aCtrl );
     void doUndo();
     void doRedo();
     wxVariant getControlValue( wxWindow* aCtrl );
@@ -306,6 +403,8 @@ protected:
     wxGUIEventLoop*        m_qmodal_loop;  // points to nested event_loop, NULL means not qmodal
                                            // and dismissed
     bool                   m_qmodal_showing;
+    wxWindow*              m_qmodal_parent;
+    bool                   m_qmodal_parent_activate_bound;
     WINDOW_DISABLER*       m_qmodal_parent_disabler;
 
     EDA_BASE_FRAME*        m_parentFrame;
@@ -326,13 +425,16 @@ protected:
         wxWindow* ctrl;
         wxVariant before;
         wxVariant after;
+        unsigned  id;
     };
 
     std::vector<UNDO_STEP>            m_undoStack;
     std::vector<UNDO_STEP>            m_redoStack;
     std::map<wxWindow*, wxVariant>    m_currentValues;
+    std::set<wxWindow*>               m_controlsWithPendingChanges;
     std::set<wxWindow*>               m_noControlUndoRedo;
     bool                              m_handlingUndoRedo;
+    unsigned                          m_lastUndoStepId = 0;
     bool                              m_childReleased;
 };
 

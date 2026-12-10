@@ -16,17 +16,16 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
 #include <boost/test/data/test_case.hpp>
 
 #include <geometry/seg.h>
+
+#include <cmath>
+#include <random>
 
 namespace
 {
@@ -777,6 +776,49 @@ BOOST_AUTO_TEST_CASE( LineDistance )
 
     BOOST_TEST( seg.LineDistance( { 5, 0 } ) == 0 );
     BOOST_TEST( seg.LineDistance( { 5, 8 } ) == 8 );
+}
+
+BOOST_AUTO_TEST_CASE( SquaredDistanceLongSegmentNoCancellation )
+{
+    SEG          seg( { 0, 0 }, { 700000000, 700000001 } );
+    const VECTOR2I pt( 350001004, 350000992 );
+
+    // True distance is 8.84 nm, the old |ap|^2 - e^2/f form returned 0
+    BOOST_CHECK_LE( std::abs( seg.SquaredDistance( pt ) - 78 ), 1 );
+    BOOST_CHECK_EQUAL( seg.Distance( pt ), 8 );
+    BOOST_CHECK( !seg.Collide( SEG( pt, pt ), 0 ) );
+}
+
+BOOST_AUTO_TEST_CASE( SquaredDistanceLongSegmentRandom )
+{
+    std::mt19937                            rng( 12345 );
+    std::uniform_int_distribution<int64_t>  coord( -500000000, 500000000 );
+    std::uniform_int_distribution<int>      offs( -40, 40 );
+    std::uniform_real_distribution<double>  frac( 0.05, 0.95 );
+
+    for( int i = 0; i < 2000; ++i )
+    {
+        const VECTOR2I a( coord( rng ), coord( rng ) );
+        const VECTOR2I b( coord( rng ), coord( rng ) );
+        const double   t = frac( rng );
+        const VECTOR2I p( int( a.x + t * ( double( b.x ) - a.x ) ) + offs( rng ),
+                          int( a.y + t * ( double( b.y ) - a.y ) ) + offs( rng ) );
+
+        const long double abx = (long double) b.x - a.x;
+        const long double aby = (long double) b.y - a.y;
+        const long double apx = (long double) p.x - a.x;
+        const long double apy = (long double) p.y - a.y;
+        const long double e = apx * abx + apy * aby;
+        const long double f = abx * abx + aby * aby;
+
+        if( e <= 0 || e >= f )
+            continue;
+
+        const long double cr = abx * apy - aby * apx;
+        const long double expected = cr * cr / f;
+
+        BOOST_CHECK_LE( std::abs( (long double) SEG( a, b ).SquaredDistance( p ) - expected ), 1.0L );
+    }
 }
 
 BOOST_AUTO_TEST_CASE( LineDistanceSided )
@@ -1597,6 +1639,34 @@ BOOST_AUTO_TEST_CASE( IntersectLineVerticalSegmentsCorrection )
     bool intersects2 = verticalSeg.IntersectsLine( 0.5, 2.0, intersection );  // y = 0.5x + 2
     BOOST_CHECK( intersects2 );
     BOOST_CHECK_EQUAL( intersection, VECTOR2I( 5, 5 ) );  // At x=5: y = 0.5*5 + 2 = 4.5 ≈ 5 (round up)
+}
+
+// The hatch generator sweeps unbounded lines past every segment, so most offsets miss by a wide
+// margin.  Rounding the miss into an int before rejecting it faulted on a discarded value, and
+// qa_kimath installs no assert thrower, so arm one here or the checks below still pass
+BOOST_AUTO_TEST_CASE( IntersectLineVerticalSegmentMissBeyondIntRange )
+{
+    SEG      verticalSeg( { 95808800, -71602600 }, { 95808800, -66903600 } );
+    VECTOR2I intersection;
+    bool     hit = true;
+
+    wxAssertHandler_t prevHandler = wxSetAssertHandler( &KI_TEST::wxAssertThrower );
+
+    // At x = 95808800 this line sits at y = -2315308800, past the bottom of the int range
+    BOOST_CHECK_NO_THROW( hit = verticalSeg.IntersectsLine( -1.0, -2219500000.0, intersection ) );
+    BOOST_CHECK( !hit );
+
+    // ...and the same going the other way
+    BOOST_CHECK_NO_THROW( hit = verticalSeg.IntersectsLine( 1.0, 2219500000.0, intersection ) );
+    BOOST_CHECK( !hit );
+
+    // A hit still lands, so the reordered range check did not simply reject everything
+    BOOST_CHECK_NO_THROW( hit = verticalSeg.IntersectsLine( -1.0, 26000000.0, intersection ) );
+
+    wxSetAssertHandler( prevHandler );
+
+    BOOST_CHECK( hit );
+    BOOST_CHECK_EQUAL( intersection, VECTOR2I( 95808800, -69808800 ) );
 }
 
 BOOST_AUTO_TEST_CASE( IntersectLineParallelDetection )

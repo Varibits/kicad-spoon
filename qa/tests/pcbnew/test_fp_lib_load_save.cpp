@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
@@ -27,9 +23,14 @@
 #include <board.h>
 #include <kiid.h>
 #include <footprint.h>
+#include <pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h>
 #include <pcbnew_utils/board_file_utils.h>
 #include <pcbnew_utils/board_test_utils.h>
+#include <qa_utils/file_utils.h>
 #include <settings/settings_manager.h>
+
+#include <filesystem>
+#include <fstream>
 
 namespace
 {
@@ -44,6 +45,9 @@ struct FPLIB_LOAD_FP_TEST_CASE
 
     // If set, the expected number of pads in the footprint
     std::optional<unsigned> m_expectedPadCount;
+
+    // If set, the expected number of zones in the footprint
+    std::optional<unsigned> m_expectedZoneCount;
 
     // For printing the test name
     friend std::ostream& operator<<( std::ostream& os, const FPLIB_LOAD_FP_TEST_CASE& aTestCase )
@@ -61,7 +65,15 @@ const std::vector<FPLIB_LOAD_FP_TEST_CASE> FpLibLoadSave_testCases{
             20240108U,
             // 2 SMD pads, 2 paste pads
             4U,
+            0U,
     },
+    {
+            "plugins/kicad_sexpr/Issue25447_FpHasZoneWithNetName",
+            "zone_with_netname",
+            20260831U,
+            1U,
+            1U,
+    }
 };
 
 } // namespace
@@ -82,8 +94,31 @@ BOOST_DATA_TEST_CASE( FpLibLoadSave, boost::unit_test::data::make( FpLibLoadSave
         {
             BOOST_CHECK_EQUAL( aBoard.Pads().size(), *testCase.m_expectedPadCount );
         }
+        if( testCase.m_expectedZoneCount )
+        {
+            BOOST_CHECK_EQUAL( aBoard.Zones().size(), *testCase.m_expectedZoneCount );
+        }
     };
 
     KI_TEST::LoadAndTestFootprintFile( testCase.m_libraryPath, testCase.m_fpName, true,
                                         doFootprintTest, testCase.m_expectedFootprintVersion );
+}
+
+
+BOOST_AUTO_TEST_CASE( FpLibIsWritableWithUnreadableFootprint )
+{
+    KI_TEST::SCOPED_TEMP_DIR    tmp( "kicad_qa_fp_lib_writable" );
+    const std::filesystem::path lib = tmp.CreateChildDir( "Broken.pretty" );
+
+    std::ofstream( lib / "Bad.kicad_mod" ) << "(footprint \"Bad\"\n";
+
+    // Priming the cache first would hide the bug, as the editor's plugin has none
+    PCB_IO_KICAD_SEXPR plugin;
+    bool               writable = false;
+
+    BOOST_CHECK_NO_THROW( writable = plugin.IsLibraryWritable( tmp.ChildPathStr( "Broken.pretty" ) ) );
+    BOOST_CHECK_MESSAGE( writable, "a writable library directory reported as read-only" );
+
+    // createNewLibrary() takes this throw as "no such library"
+    BOOST_CHECK_THROW( plugin.IsLibraryWritable( tmp.ChildPathStr( "Absent.pretty" ) ), IO_ERROR );
 }

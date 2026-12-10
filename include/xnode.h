@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef XNODE_H_
@@ -86,6 +82,16 @@ public:
     {
     }
 
+    /**
+     * Append a child in constant time.
+     *
+     * wxXmlNode::AddChild() walks the child list to find its end, so filling a node with n
+     * children costs O(n^2).  The end of the list is cached instead.
+     */
+    void AddChild( wxXmlNode* aChild ) override;
+
+    bool RemoveChild( wxXmlNode* aChild ) override;
+
     void AddAttribute( const wxString& aName, const wxString& aValue ) override;
 
     void AddAttribute( const wxString& aName, int aValue );
@@ -94,7 +100,7 @@ public:
 
     void AddAttribute( wxXmlAttribute* aAttr ) override
     {
-        wxASSERT_MSG( dynamic_cast<XATTR*>( aAttr ), "use XATTR instead of wxXmlAttribute!" );
+        wxCHECK_RET( dynamic_cast<XATTR*>( aAttr ), "use XATTR instead of wxXmlAttribute!" );
         return wxXmlNode::AddAttribute( aAttr );
     }
 
@@ -139,6 +145,9 @@ public:
      */
     wxString Format() const;
 
+private:
+    /// Cached end of the child list
+    wxXmlNode* m_lastChild = nullptr;
 };
 
 #endif  // XNODE_H_

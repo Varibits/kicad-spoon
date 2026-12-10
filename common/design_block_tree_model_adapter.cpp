@@ -13,8 +13,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <pgm_base.h>
@@ -31,6 +31,7 @@
 #include <design_block.h>
 #include <design_block_library_adapter.h>
 #include <design_block_tree_model_adapter.h>
+#include <kiplatform/ui.h>
 
 wxObjectDataPtr<LIB_TREE_MODEL_ADAPTER>
 DESIGN_BLOCK_TREE_MODEL_ADAPTER::Create( EDA_BASE_FRAME* aParent, DESIGN_BLOCK_LIBRARY_ADAPTER* aLibs,
@@ -41,16 +42,20 @@ DESIGN_BLOCK_TREE_MODEL_ADAPTER::Create( EDA_BASE_FRAME* aParent, DESIGN_BLOCK_L
 }
 
 
-DESIGN_BLOCK_TREE_MODEL_ADAPTER::DESIGN_BLOCK_TREE_MODEL_ADAPTER( EDA_BASE_FRAME* aParent,
+DESIGN_BLOCK_TREE_MODEL_ADAPTER::DESIGN_BLOCK_TREE_MODEL_ADAPTER( EDA_BASE_FRAME*               aParent,
                                                                   DESIGN_BLOCK_LIBRARY_ADAPTER* aLibs,
-                                                                  APP_SETTINGS_BASE::LIB_TREE& aSettings,
-                                                                  TOOL_INTERACTIVE* aContextMenuTool ) :
-        LIB_TREE_MODEL_ADAPTER( aParent, wxT( "pinned_design_block_libs" ),
-                                Kiface().KifaceSettings()->m_DesignBlockChooserPanel.tree ),
+                                                                  APP_SETTINGS_BASE::LIB_TREE&  aSettings,
+                                                                  TOOL_INTERACTIVE*             aContextMenuTool ) :
+        LIB_TREE_MODEL_ADAPTER( aParent, wxT( "pinned_design_block_libs" ), aSettings ),
         m_libs( aLibs ),
         m_frame( aParent ),
         m_contextMenuTool( aContextMenuTool )
 {
+    auto width = m_cfg.column_widths.find( wxT( "Item" ) );
+
+    // Leave part of Description visible in the default 300-pixel docked pane.
+    if( width == m_cfg.column_widths.end() || !IsValidColumnWidth( width->second ) )
+        m_colWidths[wxT( "Item" )] = 225;
 }
 
 
@@ -70,7 +75,14 @@ void DESIGN_BLOCK_TREE_MODEL_ADAPTER::AddLibraries( EDA_BASE_FRAME* aParent )
         bool pinned = alg::contains( cfg->m_Session.pinned_design_block_libs, libName )
                       || alg::contains( project.m_PinnedDesignBlockLibs, libName );
 
-        DoAddLibrary( libName, row->Description(), getDesignBlocks( aParent, libName ), pinned, true );
+        std::vector<LIB_TREE_ITEM*> designBlocks = getDesignBlocks( aParent, libName );
+
+        // Design blocks come back in filesystem enumeration order, so they are not presorted;
+        // let AssignIntrinsicRanks() sort them by name.
+        DoAddLibrary( libName, row->Description(), designBlocks, pinned, false );
+
+        for( LIB_TREE_ITEM* designBlock : designBlocks )
+            delete designBlock;
     }
 
     m_tree.AssignIntrinsicRanks( m_shownColumns );
@@ -79,6 +91,12 @@ void DESIGN_BLOCK_TREE_MODEL_ADAPTER::AddLibraries( EDA_BASE_FRAME* aParent )
 
 void DESIGN_BLOCK_TREE_MODEL_ADAPTER::ClearLibraries()
 {
+    // A queued GtkTreeView scroll target holds a row reference into the nodes we are about to
+    // free.  Unlike UpdateSearchString's reset, this teardown happens out-of-band, so the later
+    // CancelPendingScroll would flush the reference against freed memory.  Drop it here while the
+    // rows it points at are still valid (#24757).
+    KIPLATFORM::UI::CancelPendingScroll( m_widget );
+
     m_tree.Clear();
 }
 

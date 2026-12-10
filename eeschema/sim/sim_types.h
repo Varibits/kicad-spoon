@@ -17,17 +17,16 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * https://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef SIM_TYPES_H
 #define SIM_TYPES_H
 
-///< Possible simulation types
+#include <cmath>
+#include <limits>
+
+/// Possible simulation types
 enum SIM_TYPE
 {
     ST_UNKNOWN,
@@ -45,7 +44,7 @@ enum SIM_TYPE
     ST_LAST
 };
 
-///< Possible trace types
+/// Possible trace types
 enum SIM_TRACE_TYPE
 {
     // Y axis
@@ -55,6 +54,8 @@ enum SIM_TRACE_TYPE
     SPT_AC_GAIN       = 0x0008,
     SPT_POWER         = 0x0010,
     SPT_SP_AMP        = 0x0020,
+    SPT_SP_SMITH      = 0x0040,
+    SPT_SP_MASK       = SPT_SP_AMP | SPT_AC_PHASE | SPT_SP_SMITH,
     SPT_Y_AXIS_MASK   = 0x00FF,
 
     // X axis
@@ -66,5 +67,25 @@ enum SIM_TRACE_TYPE
 
     SPT_UNKNOWN       = 0x0000
 };
+
+
+/**
+ * Convert a linear magnitude to decibels.
+ *
+ * A node carrying no signal is a routine AC result, not an error, and its zero magnitude has no
+ * logarithm.  Reporting NaN lets consumers leave a gap rather than draw the node at some finite
+ * level it never had.
+ *
+ * @param aMagnitude is a linear magnitude, normally non-negative.
+ * @return the magnitude in dB, or NaN if it has none.
+ */
+inline double MagnitudeToDb( double aMagnitude )
+{
+    // Also catches a NaN magnitude, which has no dB value either
+    if( !( aMagnitude > 0.0 ) )
+        return std::numeric_limits<double>::quiet_NaN();
+
+    return 20.0 * std::log10( aMagnitude );
+}
 
 #endif /* SIM_TYPES_H */

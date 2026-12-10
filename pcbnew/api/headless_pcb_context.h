@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef KICAD_HEADLESS_PCB_CONTEXT_H
@@ -54,15 +54,33 @@ public:
 
     bool CanAcceptApiCommands() const override { return true; }
 
+    bool IsContentModified() const override { return m_contentModified; }
+
+    void SetContentModified( bool aModified = true ) override;
+
     bool SaveBoard() override;
 
+    bool SaveBoardAs( const wxString& aFileName ) override;
+
     bool SavePcbCopy( const wxString& aFileName, bool aCreateProject, bool aHeadless ) override;
+
+    bool ReadNetlistFromFile( const wxString& aFilename, NETLIST& aNetlist, REPORTER& aReporter ) override;
+
+    std::unique_ptr<BOARD_NETLIST_UPDATER> MakeNetlistUpdater() override;
+
+    void OnNetlistChanged( BOARD_NETLIST_UPDATER& aUpdater, bool aInteractive = true ) override;
+
+    bool RevertToSaved() override;
 
 private:
     std::unique_ptr<BOARD> m_board;
     PROJECT* m_project;
     KIWAY* m_kiway;
     std::unique_ptr<TOOL_MANAGER> m_toolManager;
+
+    // Board currently doesn't track its own modification state the way SCH_SCREEN does
+    // This could be cleaned up in the future
+    bool m_contentModified = false;
 };
 
 #endif

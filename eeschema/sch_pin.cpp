@@ -18,15 +18,19 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <sch_render_settings.h>
 #include "sch_pin.h"
 
+#include <algorithm>
+#include <connectivity/conn_pin_name.h>
+#include <lib_id.h>
+#include <lib_symbol.h>
+#include <pin_map.h>
+#include <sch_symbol.h>
+#include <sch_sheet_path.h>
 #include <api/api_enums.h>
 #include <api/api_utils.h>
 #include <base_units.h>
@@ -45,43 +49,182 @@
 #include <properties/property_mgr.h>
 #include <api/schematic/schematic_types.pb.h>
 
+int StackedPinIconSize( const SCH_PIN& aPin )
+{
+    // Zeroing the number text size is how a symbol hides one pin's number, and the indicator has
+    // to outlive that or the stack disappears with nothing to show for it
+    int size = aPin.GetNumberTextSize();
+
+    if( size <= 0 )
+        size = aPin.GetNameTextSize();
+
+    if( size <= 0 )
+        size = schIUScale.MilsToIU( DEFAULT_PINNUM_SIZE );
+
+    return std::min( size, schIUScale.mmToIU( 1.5 ) );
+}
+
+
+VECTOR2I StackedPinIconExtents( int aSize )
+{
+    const int thickness = std::max( aSize / 8, 1 );
+    const int pitch = aSize * 3 / 10;
+
+    return { aSize * 4 / 5, 2 * pitch + thickness };
+}
+
+
+void BuildStackedPinIconBars( int aSize, bool aVertical, const std::function<void( const BOX2I& )>& aEmit )
+{
+    const int thickness = std::max( aSize / 8, 1 );
+    const int pitch = aSize * 3 / 10;
+    const int length = aSize * 4 / 5;
+
+    for( int bar = -1; bar <= 1; ++bar )
+    {
+        if( aVertical )
+            aEmit( BOX2I::ByCenter( { bar * pitch, 0 }, { thickness, length } ) );
+        else
+            aEmit( BOX2I::ByCenter( { 0, bar * pitch }, { length, thickness } ) );
+    }
+}
+
+
+std::optional<STACKED_PIN_SUMMARY> SummarizeStackedPinForDisplay( const wxString&   aPinNumber,
+                                                                  PIN_NUMBER_DISPLAY aDisplay )
+{
+    if( aDisplay != PIN_NUMBER_DISPLAY::FIRST_AND_ICON && aDisplay != PIN_NUMBER_DISPLAY::FIRST_AND_COUNT
+        && aDisplay != PIN_NUMBER_DISPLAY::ICON_ONLY )
+        return std::nullopt;
+
+    if( !aPinNumber.StartsWith( "[" ) || !aPinNumber.EndsWith( "]" ) )
+        return std::nullopt;
+
+    wxString first;
+    int      count = 0;
+
+    // Malformed notation falls through to the full block rather than reporting a first pad
+    // and a count that the author never wrote
+    if( !SummarizeStackedPinNotation( aPinNumber, &first, &count ) || count < 2 )
+        return std::nullopt;
+
+    if( aDisplay == PIN_NUMBER_DISPLAY::ICON_ONLY )
+        return STACKED_PIN_SUMMARY{};
+
+    if( aDisplay == PIN_NUMBER_DISPLAY::FIRST_AND_ICON )
+        return STACKED_PIN_SUMMARY{ first, wxString() };
+
+    return STACKED_PIN_SUMMARY{ first, wxString::Format( wxS( "%d" ), count ) };
+}
+
+
+STACKED_PIN_SUMMARY_LAYOUT LayoutStackedPinSummary( const STACKED_PIN_SUMMARY& aSummary, int aTextSize, int aIconSize,
+                                                    int aPinLength, KIFONT::FONT* aFont,
+                                                    const KIFONT::METRICS& aFontMetrics )
+{
+    const VECTOR2I icon = StackedPinIconExtents( aIconSize );
+    const int      headGap = aIconSize / 4;
+    const int      tailGap = aIconSize / 8;
+    const int      tailSize = std::max( aTextSize * 3 / 5, 0 );
+
+    auto measure =
+            [&]( const wxString& aText, int aSize ) -> VECTOR2I
+            {
+                if( aText.IsEmpty() || aSize <= 0 )
+                    return { 0, 0 };
+
+                return aFont->StringBoundaryLimits( aText, VECTOR2D( aSize, aSize ), GetPenSizeForNormal( aSize ),
+                                                    false, false, aFontMetrics );
+            };
+
+    const VECTOR2I head = measure( aSummary.m_Head, aTextSize );
+    const VECTOR2I tail = measure( aSummary.m_Tail, tailSize );
+    const int      headSpan = head.x > 0 ? head.x + headGap : 0;
+    const int      tailSpan = tail.x > 0 ? tail.x + tailGap : 0;
+    const int      width = headSpan + icon.x + tailSpan;
+
+    STACKED_PIN_SUMMARY_LAYOUT layout;
+    layout.m_TailSize = tail.x > 0 ? tailSize : 0;
+    layout.m_TailDrop = tail.x > 0 ? aTextSize / 5 : 0;
+
+    // The text size is the line height the number would have had, so an icon alone keeps the room a number takes.
+    // The block grows about the line centre so the head sits at the same height in every mode.
+    const int tailReach = tail.x > 0 ? 2 * ( layout.m_TailDrop + tail.y / 2 ) : 0;
+
+    layout.m_Extents = { width, std::max( { head.y, icon.y, aTextSize, tailReach } ) };
+    layout.m_HeadStart = -width / 2;
+    layout.m_IconCentre = layout.m_HeadStart + headSpan + icon.x / 2;
+    layout.m_TailStart = layout.m_HeadStart + headSpan + icon.x + tailGap;
+    layout.m_OutwardShift = std::max( ( width - aPinLength ) / 2, 0 );
+
+    return layout;
+}
+
+
 wxString FormatStackedPinForDisplay( const wxString& aPinNumber, int aPinLength, int aTextSize, KIFONT::FONT* aFont,
-                                     const KIFONT::METRICS& aFontMetrics )
+                                     const KIFONT::METRICS& aFontMetrics, PIN_NUMBER_DISPLAY aDisplay )
 {
     // Check if this is stacked pin notation: [A,B,C]
     if( !aPinNumber.StartsWith( "[" ) || !aPinNumber.EndsWith( "]" ) )
         return aPinNumber;
+
+    if( aDisplay == PIN_NUMBER_DISPLAY::FIRST )
+    {
+        wxString first;
+        int      count = 0;
+
+        if( SummarizeStackedPinNotation( aPinNumber, &first, &count ) )
+            return first;
+    }
+    else if( std::optional<STACKED_PIN_SUMMARY> summary = SummarizeStackedPinForDisplay( aPinNumber, aDisplay ) )
+    {
+        // The icon and the tail belong to the layout, which draws them around this text.
+        return summary->m_Head;
+    }
+
+    // Escaping must never reach the user, so every display form below is built from the unescaped
+    // items.  Range notation (e.g. 1-5) is preserved rather than expanded.
+    wxString              inner = aPinNumber.Mid( 1, aPinNumber.Length() - 2 );
+    std::vector<wxString> parts = SplitStackedPinDisplayItems( inner );
+
+    if( parts.empty() )
+        return aPinNumber; // malformed; fallback
+
+    for( wxString& part : parts )
+        part.Trim( true ).Trim( false );
+
+    // Build the single-line (unescaped) form and check whether it fits along the pin.
+    wxString singleLine = "[";
+
+    for( size_t i = 0; i < parts.size(); ++i )
+    {
+        if( i > 0 )
+            singleLine += ",";
+
+        singleLine += parts[i];
+    }
+
+    singleLine += "]";
 
     const int minPinTextWidth = schIUScale.MilsToIU( 50 );
     const int maxPinTextWidth = std::max( aPinLength, minPinTextWidth );
 
     VECTOR2D fontSize( aTextSize, aTextSize );
     int      penWidth = GetPenSizeForNormal( aTextSize );
-    VECTOR2I textExtents = aFont->StringBoundaryLimits( aPinNumber, fontSize, penWidth, false, false, aFontMetrics );
+    VECTOR2I textExtents = aFont->StringBoundaryLimits( singleLine, fontSize, penWidth, false, false, aFontMetrics );
 
     if( textExtents.x <= maxPinTextWidth )
-        return aPinNumber; // Fits already
+        return singleLine; // Fits already
 
-    // Strip brackets and split by comma
-    wxString      inner = aPinNumber.Mid( 1, aPinNumber.Length() - 2 );
-    wxArrayString parts;
-    wxStringSplit( inner, parts, ',' );
-
-    if( parts.empty() )
-        return aPinNumber; // malformed; fallback
-
-    // Build multi-line representation inside braces, each line trimmed
+    // Build multi-line representation inside braces.
     wxString result = "[";
 
     for( size_t i = 0; i < parts.size(); ++i )
     {
-        wxString line = parts[i];
-        line.Trim( true ).Trim( false );
-
         if( i > 0 )
             result += "\n";
 
-        result += line;
+        result += parts[i];
     }
 
     result += "]";
@@ -131,6 +274,8 @@ SCH_PIN::SCH_PIN( LIB_SYMBOL* aParentSymbol ) :
         m_hidden( false ),
         m_numTextSize( schIUScale.MilsToIU( DEFAULT_PINNUM_SIZE ) ),
         m_nameTextSize( schIUScale.MilsToIU( DEFAULT_PINNAME_SIZE ) ),
+        m_numberDisplay( PIN_NUMBER_DISPLAY::ALL ),
+        m_stackIconOnName( false ),
         m_isDangling( true )
 {
     if( SYMBOL_EDITOR_SETTINGS* cfg = GetAppSettings<SYMBOL_EDITOR_SETTINGS>( "symbol_editor" ) )
@@ -158,6 +303,8 @@ SCH_PIN::SCH_PIN( LIB_SYMBOL* aParentSymbol, const wxString& aName, const wxStri
         m_hidden( false ),
         m_numTextSize( aNumTextSize ),
         m_nameTextSize( aNameTextSize ),
+        m_numberDisplay( PIN_NUMBER_DISPLAY::ALL ),
+        m_stackIconOnName( false ),
         m_isDangling( true )
 {
     SetName( aName );
@@ -173,12 +320,15 @@ SCH_PIN::SCH_PIN( SCH_SYMBOL* aParentSymbol, SCH_PIN* aLibPin ) :
         m_orientation( PIN_ORIENTATION::INHERIT ),
         m_shape( GRAPHIC_PINSHAPE::INHERIT ),
         m_type( ELECTRICAL_PINTYPE::PT_INHERIT ),
+        m_numberDisplay( PIN_NUMBER_DISPLAY::INHERIT ),
+        m_stackIconOnName( false ),
         m_isDangling( true )
 {
     wxASSERT( aParentSymbol );
 
     SetName( m_libPin->GetName() );
     SetNumber( m_libPin->GetNumber() );
+    SetCustomProperties( m_libPin->GetCustomProperties() );
     m_position = m_libPin->GetPosition();
 
     m_layer = LAYER_PIN;
@@ -194,6 +344,8 @@ SCH_PIN::SCH_PIN( SCH_SYMBOL* aParentSymbol, const wxString& aNumber, const wxSt
         m_type( ELECTRICAL_PINTYPE::PT_INHERIT ),
         m_number( aNumber ),
         m_alt( aAlt ),
+        m_numberDisplay( PIN_NUMBER_DISPLAY::INHERIT ),
+        m_stackIconOnName( false ),
         m_isDangling( true )
 {
     wxASSERT( aParentSymbol );
@@ -216,6 +368,8 @@ SCH_PIN::SCH_PIN( const SCH_PIN& aPin ) :
         m_numTextSize( aPin.m_numTextSize ),
         m_nameTextSize( aPin.m_nameTextSize ),
         m_alt( aPin.m_alt ),
+        m_numberDisplay( aPin.m_numberDisplay ),
+        m_stackIconOnName( aPin.m_stackIconOnName ),
         m_isDangling( aPin.m_isDangling )
 {
     SetName( aPin.m_name );
@@ -247,10 +401,37 @@ SCH_PIN& SCH_PIN::operator=( const SCH_PIN& aPin )
     m_hidden = aPin.m_hidden;
     m_numTextSize = aPin.m_numTextSize;
     m_nameTextSize = aPin.m_nameTextSize;
+    m_numberDisplay = aPin.m_numberDisplay;
+    m_stackIconOnName = aPin.m_stackIconOnName;
     m_isDangling = aPin.m_isDangling;
     m_layoutCache.reset();
 
     return *this;
+}
+
+
+void SCH_PIN::swapData( SCH_ITEM* aItem )
+{
+    wxCHECK( aItem && aItem->Type() == SCH_PIN_T, /* void */ );
+
+    SCH_PIN* pin = static_cast<SCH_PIN*>( aItem );
+
+    std::swap( m_libPin, pin->m_libPin );
+    std::swap( m_alternates, pin->m_alternates );
+    std::swap( m_alt, pin->m_alt );
+    std::swap( m_name, pin->m_name );
+    std::swap( m_number, pin->m_number );
+    std::swap( m_position, pin->m_position );
+    std::swap( m_length, pin->m_length );
+    std::swap( m_orientation, pin->m_orientation );
+    std::swap( m_shape, pin->m_shape );
+    std::swap( m_type, pin->m_type );
+    std::swap( m_hidden, pin->m_hidden );
+    std::swap( m_numTextSize, pin->m_numTextSize );
+    std::swap( m_nameTextSize, pin->m_nameTextSize );
+    std::swap( m_numberDisplay, pin->m_numberDisplay );
+    std::swap( m_stackIconOnName, pin->m_stackIconOnName );
+    std::swap( m_isDangling, pin->m_isDangling );
 }
 
 
@@ -264,7 +445,7 @@ void SCH_PIN::Serialize( google::protobuf::Any& aContainer ) const
     pin.set_name( GetBaseName().ToUTF8() );
     pin.set_number( GetNumber().ToUTF8() );
 
-    PackVector2( *pin.mutable_position(), GetPosition(), schIUScale );
+    PackVector2( *pin.mutable_position(), GetLocalPosition(), schIUScale );
     PackDistance( *pin.mutable_length(), GetLength(), schIUScale );
     pin.set_orientation( ToProtoEnum<PIN_ORIENTATION, SchematicPinOrientation>( GetOrientation() ) );
 
@@ -286,7 +467,15 @@ void SCH_PIN::Serialize( google::protobuf::Any& aContainer ) const
     if( !m_alt.IsEmpty() && m_alt != GetBaseName() )
         pin.set_active_alternate( m_alt.ToUTF8() );
 
-    aContainer.PackFrom( pin );
+    kiapi::common::PackCustomProperties( pin.mutable_custom_properties(), *this );
+
+    if( m_numberDisplay != PIN_NUMBER_DISPLAY::INHERIT )
+        pin.set_number_display( ToProtoEnum<PIN_NUMBER_DISPLAY, SchematicPinNumberDisplay>( m_numberDisplay ) );
+
+    pin.set_stack_icon_on_name( m_stackIconOnName );
+
+    if( !aContainer.PackFrom( pin ) )
+        wxFAIL_MSG( wxT( "Failed to pack SCH_PIN" ) );
 }
 
 
@@ -310,6 +499,7 @@ bool SCH_PIN::Deserialize( const google::protobuf::Any& aContainer )
 
     m_type = FromProtoEnum<ELECTRICAL_PINTYPE>( pin.electrical_type() );
     m_shape = FromProtoEnum<GRAPHIC_PINSHAPE>( pin.shape() );
+
     SetVisible( pin.visible() );
 
     m_nameTextSize = UnpackDistance( pin.name_text_size(), schIUScale );
@@ -325,6 +515,14 @@ bool SCH_PIN::Deserialize( const google::protobuf::Any& aContainer )
         alt.m_Type = FromProtoEnum<ELECTRICAL_PINTYPE>( altProto.electrical_type() );
         alts.emplace( alt.m_Name, alt );
     }
+
+    kiapi::common::UnpackCustomProperties( pin.custom_properties(), *this );
+
+    // Absent means inherit, which reads as the full list on a pin with no library pin behind it
+    m_numberDisplay = pin.has_number_display() ? FromProtoEnum<PIN_NUMBER_DISPLAY>( pin.number_display() )
+                                               : PIN_NUMBER_DISPLAY::INHERIT;
+
+    m_stackIconOnName = pin.stack_icon_on_name();
 
     if( m_layoutCache )
         m_layoutCache->MarkDirty( PIN_LAYOUT_CACHE::DIRTY_FLAGS::ALL );
@@ -552,9 +750,11 @@ bool SCH_PIN::IsDangling() const
 }
 
 
-void SCH_PIN::SetIsDangling( bool aIsDangling )
+bool SCH_PIN::SetIsDangling( bool aIsDangling )
 {
+    const bool changed = m_isDangling != aIsDangling;
     m_isDangling = aIsDangling;
+    return changed;
 }
 
 
@@ -593,18 +793,9 @@ bool SCH_PIN::Matches( const EDA_SEARCH_DATA& aSearchData, void* aAuxData ) cons
         return true;
     }
 
-    SCH_CONNECTION* connection = nullptr;
     SCH_SHEET_PATH* sheetPath = reinterpret_cast<SCH_SHEET_PATH*>( aAuxData );
 
-    if( schSearchData.searchNetNames && sheetPath && ( connection = Connection( sheetPath ) ) )
-    {
-        wxString netName = connection->GetNetName();
-
-        if( EDA_ITEM::Matches( netName, aSearchData ) )
-            return true;
-    }
-
-    return false;
+    return schSearchData.searchNetNames && sheetPath && MatchesNetName( aSearchData, sheetPath );
 }
 
 
@@ -678,19 +869,7 @@ const wxString& SCH_PIN::GetShownNumber() const
 
 std::vector<wxString> SCH_PIN::GetStackedPinNumbers( bool* aValid ) const
 {
-    const wxString& shown = GetShownNumber();
-    wxLogTrace( traceStackedPins, "GetStackedPinNumbers: shown='%s'", shown );
-
-    std::vector<wxString> numbers = ExpandStackedPinNotation( shown, aValid );
-
-    // Log the expansion for debugging
-    wxLogTrace( traceStackedPins, "Expanded '%s' to %zu pins", shown, numbers.size() );
-    for( const wxString& num : numbers )
-    {
-        wxLogTrace( traceStackedPins, wxString::Format( " -> '%s'", num ) );
-    }
-
-    return numbers;
+    return ExpandStackedPinNotation( GetShownNumber(), aValid );
 }
 
 
@@ -701,24 +880,169 @@ int SCH_PIN::GetStackedPinCount( bool* aValid ) const
 }
 
 
-std::optional<wxString> SCH_PIN::GetSmallestLogicalNumber() const
+void SCH_PIN::SetNumberDisplay( PIN_NUMBER_DISPLAY aDisplay )
 {
-    bool valid = false;
-    auto numbers = GetStackedPinNumbers( &valid );
+    if( m_numberDisplay == aDisplay )
+        return;
 
-    if( valid && !numbers.empty() )
-        return numbers.front();    // Already in ascending order
+    m_numberDisplay = aDisplay;
 
-    return std::nullopt;
+    if( m_layoutCache )
+        m_layoutCache->MarkDirty( PIN_LAYOUT_CACHE::DIRTY_FLAGS::NUMBER );
 }
 
 
-wxString SCH_PIN::GetEffectivePadNumber() const
+PIN_NUMBER_DISPLAY SCH_PIN::GetNumberDisplay() const
 {
-    if( auto smallest = GetSmallestLogicalNumber() )
-        return *smallest;
+    if( m_numberDisplay == PIN_NUMBER_DISPLAY::INHERIT )
+    {
+        if( !m_libPin )
+            return PIN_NUMBER_DISPLAY::ALL;
 
-    return GetShownNumber();
+        return m_libPin->GetNumberDisplay();
+    }
+
+    return m_numberDisplay;
+}
+
+
+bool SCH_PIN::IsStackedNotation() const
+{
+    bool      valid = false;
+    const int count = GetStackedPinCount( &valid );
+
+    return valid && count > 1;
+}
+
+
+bool SCH_PIN::ShowsStackIconInline() const
+{
+    const PIN_NUMBER_DISPLAY display = GetNumberDisplay();
+
+    return ( display == PIN_NUMBER_DISPLAY::FIRST_AND_ICON || display == PIN_NUMBER_DISPLAY::FIRST_AND_COUNT
+             || display == PIN_NUMBER_DISPLAY::ICON_ONLY )
+           && IsStackedNotation();
+}
+
+
+void SCH_PIN::SetStackIconOnName( bool aShow )
+{
+    m_stackIconOnName = aShow;
+}
+
+
+bool SCH_PIN::GetStackIconOnName() const
+{
+    return m_libPin ? m_libPin->GetStackIconOnName() : m_stackIconOnName;
+}
+
+
+bool SCH_PIN::ShowsStackIconOnName() const
+{
+    return GetStackIconOnName() && IsStackedNotation();
+}
+
+
+wxString SCH_PIN::GetSmallestStackedPadNumber() const
+{
+    const std::vector<wxString> numbers = GetStackedPinNumbers();
+
+    // Existing net names use the first authored pad, independently of display ordering.
+    return numbers.empty() ? GetShownNumber() : numbers.front();
+}
+
+
+wxString SCH_PIN::GetEffectivePadNumber( const SCH_SHEET_PATH& aSheet, const wxString& aVariantName,
+                                         const LIB_ID& aFootprintLibId, const std::set<wxString>* aFootprintPadNumbers,
+                                         PAD_RESOLUTION* aState ) const
+{
+    const wxString& pinNumber = GetNumber();
+    const PIN_MAP*  map = nullptr;
+
+    if( const SCH_SYMBOL* symbol = dynamic_cast<const SCH_SYMBOL*>( GetParentSymbol() ) )
+    {
+        PIN_MAP_INSTANCE_OVERRIDE ovr = symbol->GetPinMapOverride( &aSheet, aVariantName );
+
+        const LIB_SYMBOL* lib = symbol->GetLibSymbolRef().get();
+
+        if( ovr.m_Mode == PIN_MAP_OVERRIDE_MODE::USE_NAMED_MAP && lib )
+            map = lib->GetEffectivePinMaps().FindByName( ovr.m_ActiveMapName );
+
+        // Library default, or a named map that no longer exists, resolves through the footprint.
+        if( !map && ovr.m_Mode != PIN_MAP_OVERRIDE_MODE::FORCE_IDENTITY && lib )
+        {
+            for( const ASSOCIATED_FOOTPRINT& assoc : lib->GetEffectiveAssociatedFootprints() )
+            {
+                if( assoc.m_FootprintLibId == aFootprintLibId )
+                {
+                    map = lib->GetEffectivePinMaps().FindByName( assoc.m_MapName );
+                    break;
+                }
+            }
+        }
+
+        // Instance-local sparse edits patch the resolved map, but are ignored under forced
+        // identity per the PIN_MAP_INSTANCE_OVERRIDE contract.
+        if( ovr.m_Mode != PIN_MAP_OVERRIDE_MODE::FORCE_IDENTITY )
+        {
+            for( const PIN_MAP_ENTRY& edit : ovr.m_Edits )
+            {
+                if( edit.m_PinNumber == pinNumber )
+                {
+                    if( aState )
+                        *aState = PAD_RESOLUTION::MAPPED;
+
+                    return edit.m_PadNumber;
+                }
+            }
+        }
+    }
+
+    // 1. MAPPED - an explicit entry wins and needs no footprint.
+    if( map && map->HasEntry( pinNumber ) )
+    {
+        if( aState )
+            *aState = PAD_RESOLUTION::MAPPED;
+
+        return map->GetPadNumber( pinNumber );
+    }
+
+    if( aFootprintPadNumbers && HasIdentityPad( pinNumber, *aFootprintPadNumbers ) )
+    {
+        if( aState )
+            *aState = PAD_RESOLUTION::IDENTITY;
+
+        return pinNumber;
+    }
+
+    // 3. UNMAPPED, or assumed identity when no footprint is available (the painter path).
+    if( aState )
+        *aState = aFootprintPadNumbers ? PAD_RESOLUTION::UNMAPPED : PAD_RESOLUTION::IDENTITY;
+
+    return aFootprintPadNumbers ? wxString() : pinNumber;
+}
+
+
+bool SCH_PIN::HasIdentityPad( const wxString& aPinNumber, const std::set<wxString>& aPads )
+{
+    if( aPads.contains( aPinNumber ) )
+        return true;
+
+    bool valid = false;
+    const auto numbers = ExpandStackedPinNotation( aPinNumber, &valid );
+    return valid && std::any_of( numbers.begin(), numbers.end(),
+                                [&]( const wxString& number ) { return aPads.contains( number ); } );
+}
+
+
+wxString SCH_PIN::GetEffectivePadNumber( const SCH_SHEET_PATH& aSheet, const wxString& aVariantName ) const
+{
+    LIB_ID footprintLibId;
+
+    if( const SCH_SYMBOL* symbol = dynamic_cast<const SCH_SYMBOL*>( GetParentSymbol() ) )
+        footprintLibId.Parse( symbol->GetFootprintFieldText( &aSheet, RESOLVED, aVariantName ) );
+
+    return GetEffectivePadNumber( aSheet, aVariantName, footprintLibId, nullptr );
 }
 
 
@@ -974,13 +1298,21 @@ void SCH_PIN::PlotPinTexts( PLOTTER *aPlotter, const VECTOR2I &aPinPos, PIN_ORIE
     if( aDrawPinNum && !number.IsEmpty() )
     {
         const KIFONT::METRICS& metrics = GetFontMetrics();
-        number = FormatStackedPinForDisplay( number, GetLength(), GetNumberTextSize(), font, metrics );
+        number = FormatStackedPinForDisplay( number, GetLength(), GetNumberTextSize(), font, metrics,
+                                             GetNumberDisplay() );
     }
+
+    // A zeroed number text size hides the text but must not take the icon with it, so the
+    // number branches below still have to run
+    std::optional<STACKED_PIN_SUMMARY> summary;
+
+    if( aDrawPinNum )
+        summary = SummarizeStackedPinForDisplay( GetShownNumber(), GetNumberDisplay() );
 
     if( name.IsEmpty() || m_nameTextSize == 0 )
         aDrawPinName = false;
 
-    if( number.IsEmpty() || m_numTextSize == 0 )
+    if( ( number.IsEmpty() || m_numTextSize == 0 ) && !summary )
         aDrawPinNum = false;
 
     if( !aDrawPinNum && !aDrawPinName )
@@ -988,8 +1320,12 @@ void SCH_PIN::PlotPinTexts( PLOTTER *aPlotter, const VECTOR2I &aPinPos, PIN_ORIE
 
     int namePenWidth = settings->GetDefaultPenWidth();
     int numPenWidth  = settings->GetDefaultPenWidth();
-    int name_offset = schIUScale.MilsToIU( PIN_TEXT_MARGIN ) + namePenWidth;
-    int num_offset  = schIUScale.MilsToIU( PIN_TEXT_MARGIN ) + numPenWidth;
+
+    // Include the painter's clearance (PIN_LAYOUT_CACHE::getPinTextOffset()) so plotted pin text
+    // sits where it's drawn on screen, not a few mils closer to the pin.
+    int pinTextOffset = schIUScale.MilsToIU( KiROUND( 24 * getRenderSettings( aPlotter )->m_TextOffsetRatio ) );
+    int name_offset = pinTextOffset + schIUScale.MilsToIU( PIN_TEXT_MARGIN ) + namePenWidth;
+    int num_offset  = pinTextOffset + schIUScale.MilsToIU( PIN_TEXT_MARGIN ) + numPenWidth;
 
     COLOR4D nameColor = settings->GetLayerColor( LAYER_PINNAM );
     COLOR4D numColor  = settings->GetLayerColor( LAYER_PINNUM );
@@ -1024,6 +1360,10 @@ void SCH_PIN::PlotPinTexts( PLOTTER *aPlotter, const VECTOR2I &aPinPos, PIN_ORIE
     default: break;
     }
 
+    // Keep a multi-line stacked block on the authored side of a mirrored symbol (issue 24894)
+    const bool flipStacked =
+            number.Contains( wxT( "\n" ) ) && StackedTextSideFlipped( getRenderSettings( aPlotter )->m_Transform );
+
     auto plotSimpleText =
             [&]( int x, int y, const EDA_ANGLE& angle, GR_TEXT_H_ALIGN_T hJustify, GR_TEXT_V_ALIGN_T vJustify,
                  const wxString& txt, int size, int penWidth, const COLOR4D& col )
@@ -1038,139 +1378,294 @@ void SCH_PIN::PlotPinTexts( PLOTTER *aPlotter, const VECTOR2I &aPinPos, PIN_ORIE
                 aPlotter->PlotText( VECTOR2I( x, y ), col, txt, attrs, font, GetFontMetrics() );
             };
 
-    auto plotMultiLineWithBraces =
-            [&]( int anchorX, int anchorY, EDA_ANGLE angle, GR_TEXT_V_ALIGN_T vAlign, bool /*numberBlock*/ )
+    auto plotStackIcon =
+            [&]( const VECTOR2I& aCentre, int aSize, bool aVertical )
             {
-                // If not multi-line formatted, just plot single line centered.
-                if( !number.StartsWith( "[" ) || !number.EndsWith( "]" ) || !number.Contains( "\n" ) )
-                {
-                    plotSimpleText( anchorX, anchorY, angle, GR_TEXT_H_ALIGN_CENTER, vAlign, number,
-                                    GetNumberTextSize(), numPenWidth, numColor );
-                    return;
-                }
+                aPlotter->SetColor( numColor );
 
-                wxString content = number.Mid( 1, number.Length() - 2 );
-                wxArrayString lines;
-                wxStringSplit( content, lines, '\n' );
-
-                if( lines.size() <= 1 )
-                {
-                    plotSimpleText( anchorX, anchorY, angle, GR_TEXT_H_ALIGN_CENTER, vAlign, content,
-                                    GetNumberTextSize(), numPenWidth, numColor );
-                    return;
-                }
-
-                int textSize = GetNumberTextSize();
-                int lineSpacing = KiROUND( textSize * 1.3 );
-                const KIFONT::METRICS& metrics = GetFontMetrics();
-
-                // Measure line widths for brace spacing
-                int maxLineWidth = 0;
-                for( const wxString& rawLine : lines )
-                {
-                    wxString trimmed = rawLine; trimmed.Trim(true).Trim(false);
-                    VECTOR2I ext = font->StringBoundaryLimits( trimmed, VECTOR2D( textSize, textSize ),
-                                                               GetPenSizeForNormal( textSize ), false, false, metrics );
-                    if( ext.x > maxLineWidth )
-                        maxLineWidth = ext.x;
-                }
-
-                // Determine starting position
-                int startX = anchorX;
-                int startY = anchorY;
-
-                if( angle == ANGLE_VERTICAL )
-                {
-                    int totalWidth = ( (int) lines.size() - 1 ) * lineSpacing;
-                    startX -= totalWidth;
-                }
-                else
-                {
-                    int totalHeight = ( (int) lines.size() - 1 ) * lineSpacing;
-                    startY -= totalHeight;
-                }
-
-                for( size_t i = 0; i < lines.size(); ++i )
-                {
-                    wxString l = lines[i]; l.Trim( true ).Trim( false );
-                    int lx = startX + ( angle == ANGLE_VERTICAL ? (int) i * lineSpacing : 0 );
-                    int ly = startY + ( angle == ANGLE_VERTICAL ? 0 : (int) i * lineSpacing );
-                    plotSimpleText( lx, ly, angle, GR_TEXT_H_ALIGN_CENTER, vAlign, l, textSize, numPenWidth, numColor );
-                }
-
-                // Now draw braces emulating SCH_PAINTER brace geometry
-                auto plotBrace =
-                        [&]( const VECTOR2I& top, const VECTOR2I& bottom, bool leftOrTop, bool isVerticalText )
+                BuildStackedPinIconBars( aSize, aVertical,
+                        [&]( const BOX2I& aBar )
                         {
-                            // Build 4 small segments approximating curly brace
-                            VECTOR2I mid = ( top + bottom ) / 2;
-                            int braceWidth = textSize / 3; // same scale as painter
-                            VECTOR2I p1 = top;
-                            VECTOR2I p5 = bottom;
-                            VECTOR2I p2 = top;
-                            VECTOR2I p3 = mid;
-                            VECTOR2I p4 = bottom;
-                            int offset = leftOrTop ? -braceWidth : braceWidth;
+                            aPlotter->Rect( aBar.GetPosition() + aCentre, aBar.GetEnd() + aCentre,
+                                            FILL_T::FILLED_SHAPE, 0 );
+                        } );
+            };
 
-                            if( isVerticalText )
-                            {
-                                // Text vertical => brace extends in Y (horizontal brace lines across X axis set)
-                                // For vertical orientation we offset Y for p2/p3/p4
-                                p2.y += offset / 2;
-                                p3.y += offset;
-                                p4.y += offset / 2;
-                            }
-                            else
-                            {
-                                // Horizontal text => brace extends in X
-                                p2.x += offset / 2;
-                                p3.x += offset;
-                                p4.x += offset / 2;
-                            }
+    auto plotSummary =
+            [&]( int anchorX, int anchorY, const EDA_ANGLE& angle, GR_TEXT_V_ALIGN_T vAlign )
+            {
+                const int                        textSize = GetNumberTextSize();
+                const int                        iconSize = StackedPinIconSize( *this );
+                const bool                       vertical = ( angle == ANGLE_VERTICAL );
+                const STACKED_PIN_SUMMARY_LAYOUT layout =
+                        LayoutStackedPinSummary( *summary, textSize, iconSize, GetLength(), font, GetFontMetrics() );
 
-                            aPlotter->MoveTo( p1 ); aPlotter->FinishTo( p2 );
-                            aPlotter->MoveTo( p2 ); aPlotter->FinishTo( p3 );
-                            aPlotter->MoveTo( p3 ); aPlotter->FinishTo( p4 );
-                            aPlotter->MoveTo( p4 ); aPlotter->FinishTo( p5 );
-                        };
+                // The anchor is the line's edge nearest the pin, so step half a line height away from it
+                int across = 0;
 
-                aPlotter->SetCurrentLineWidth( numPenWidth );
-                int braceWidth = textSize / 3;
-                int extraHeight = textSize / 3; // extend beyond text block
+                if( vAlign == GR_TEXT_V_ALIGN_BOTTOM )
+                    across = -layout.m_Extents.y / 2;
+                else if( vAlign == GR_TEXT_V_ALIGN_TOP )
+                    across = layout.m_Extents.y / 2;
 
-                if( angle == ANGLE_VERTICAL )
+                // Offsets run along the reading direction, which is up the sheet for vertical text
+                // The free end of a pin is where its connection point is. Reading runs up the sheet for
+                // vertical text, so the free end is at lower offsets for RIGHT and UP pins.
+                const bool freeEndAhead = aPinOrient == PIN_ORIENTATION::PIN_LEFT
+                                          || aPinOrient == PIN_ORIENTATION::PIN_DOWN;
+                const int  shift = freeEndAhead ? layout.m_OutwardShift : -layout.m_OutwardShift;
+
+                // A drop moves down the text, which is towards +X for vertical text
+                auto place = [&]( int aAlong, int aDrop = 0 ) -> VECTOR2I
                 {
-                    // Lines spaced horizontally, braces horizontal (above & below)
-                    int totalWidth = ( (int) lines.size() - 1 ) * lineSpacing;
-                    VECTOR2I braceStart( startX - 2 * extraHeight, anchorY );
-                    VECTOR2I braceEnd( startX + totalWidth + extraHeight, anchorY );
-                    int braceSpacing = maxLineWidth / 2 + braceWidth;
+                    aAlong += shift;
 
-                    VECTOR2I topStart = braceStart;     topStart.y -= braceSpacing;
-                    VECTOR2I topEnd   = braceEnd;       topEnd.y   -= braceSpacing;
-                    VECTOR2I bottomStart = braceStart;  bottomStart.y += braceSpacing;
-                    VECTOR2I bottomEnd   = braceEnd;    bottomEnd.y   += braceSpacing;
+                    return vertical ? VECTOR2I( anchorX + across + aDrop, anchorY - aAlong )
+                                    : VECTOR2I( anchorX + aAlong, anchorY + across + aDrop );
+                };
 
-                    plotBrace( topStart, topEnd, true,  true );  // leftOrTop=true
-                    plotBrace( bottomStart, bottomEnd, false, true );
+                if( textSize > 0 && !summary->m_Head.IsEmpty() )
+                {
+                    const VECTOR2I pos = place( layout.m_HeadStart );
+                    plotSimpleText( pos.x, pos.y, angle, GR_TEXT_H_ALIGN_LEFT, GR_TEXT_V_ALIGN_CENTER, summary->m_Head,
+                                    textSize, numPenWidth, numColor );
+                }
+
+                if( textSize > 0 && !summary->m_Tail.IsEmpty() )
+                {
+                    const VECTOR2I pos = place( layout.m_TailStart, layout.m_TailDrop );
+                    plotSimpleText( pos.x, pos.y, angle, GR_TEXT_H_ALIGN_LEFT, GR_TEXT_V_ALIGN_CENTER, summary->m_Tail,
+                                    layout.m_TailSize, numPenWidth, numColor );
+                }
+
+                plotStackIcon( place( layout.m_IconCentre ), iconSize, vertical );
+            };
+
+    // Mirrors PIN_LAYOUT_CACHE, minus the gap for an alternate icon, which only exists on screen
+    auto plotNameStackIcon =
+            [&]()
+            {
+                const int      iconSize = std::min( GetNameTextSize(), schIUScale.mmToIU( 1.5 ) );
+                const int      reach = iconSize * 3 / 4;
+                const int      nameSize = GetNameTextSize();
+                const VECTOR2I nameExtent = font->StringBoundaryLimits( name, VECTOR2D( nameSize, nameSize ),
+                                                                        GetPenSizeForNormal( nameSize ), false, false,
+                                                                        GetFontMetrics() );
+                const bool     vertical = ( aPinOrient == PIN_ORIENTATION::PIN_UP
+                                            || aPinOrient == PIN_ORIENTATION::PIN_DOWN );
+                const VECTOR2I mid( ( x1 + aPinPos.x ) / 2, ( y1 + aPinPos.y ) / 2 );
+
+                VECTOR2I centre;
+
+                if( aTextInside )
+                {
+                    VECTOR2I inward;
+
+                    switch( aPinOrient )
+                    {
+                    case PIN_ORIENTATION::PIN_LEFT: inward = { -1, 0 }; break;
+                    case PIN_ORIENTATION::PIN_UP:   inward = { 0, -1 }; break;
+                    case PIN_ORIENTATION::PIN_DOWN: inward = { 0, 1 };  break;
+                    default:                        inward = { 1, 0 };  break;
+                    }
+
+                    centre = VECTOR2I( x1, y1 ) + inward * ( aTextInside + nameExtent.x + reach );
+                }
+                else if( !vertical )
+                {
+                    const int side = ( aPinOrient == PIN_ORIENTATION::PIN_LEFT ) ? 1 : -1;
+
+                    centre = { mid.x + side * ( nameExtent.x / 2 + reach ), y1 - pinTextOffset - nameExtent.y / 2 };
                 }
                 else
                 {
-                    // Lines spaced vertically, braces vertical (left & right)
-                    int totalHeight = ( (int) lines.size() - 1 ) * lineSpacing;
-                    VECTOR2I braceStart( anchorX, startY - 2 * extraHeight );
-                    VECTOR2I braceEnd( anchorX, startY + totalHeight + extraHeight );
-                    int braceSpacing = maxLineWidth / 2 + braceWidth;
+                    const int side = ( aPinOrient == PIN_ORIENTATION::PIN_UP ) ? 1 : -1;
 
-                    VECTOR2I leftTop = braceStart;   leftTop.x  -= braceSpacing;
-                    VECTOR2I leftBot = braceEnd;     leftBot.x  -= braceSpacing;
-                    VECTOR2I rightTop = braceStart;  rightTop.x += braceSpacing;
-                    VECTOR2I rightBot = braceEnd;    rightBot.x += braceSpacing;
-
-                    plotBrace( leftTop, leftBot, true,  false );
-                    plotBrace( rightTop, rightBot, false, false );
+                    centre = { x1 - pinTextOffset - nameExtent.y / 2, mid.y + side * ( nameExtent.x / 2 + reach ) };
                 }
+
+                // The name's own colour, as the on-screen icon takes it
+                aPlotter->SetColor( nameColor );
+
+                BuildStackedPinIconBars( iconSize, vertical,
+                        [&]( const BOX2I& aBar )
+                        {
+                            aPlotter->Rect( aBar.GetPosition() + centre, aBar.GetEnd() + centre,
+                                            FILL_T::FILLED_SHAPE, 0 );
+                        } );
             };
+
+    auto plotMultiLineWithBraces =
+            [&]( int anchorX, int anchorY, EDA_ANGLE angle, GR_TEXT_V_ALIGN_T vAlign, bool aAllowFlip )
+    {
+        if( summary )
+        {
+            plotSummary( anchorX, anchorY, angle, vAlign );
+            return;
+        }
+
+        // A zeroed number size leaves nothing to draw; plotting the text anyway marks the sheet with a
+        // degenerate glyph
+        if( number.IsEmpty() || GetNumberTextSize() <= 0 )
+            return;
+
+        // If not multi-line formatted, just plot single line centered.
+        if( !number.StartsWith( "[" ) || !number.EndsWith( "]" ) || !number.Contains( "\n" ) )
+        {
+            plotSimpleText( anchorX, anchorY, angle, GR_TEXT_H_ALIGN_CENTER, vAlign, number, GetNumberTextSize(),
+                            numPenWidth, numColor );
+            return;
+        }
+
+        wxString      content = number.Mid( 1, number.Length() - 2 );
+        wxArrayString lines;
+        wxStringSplit( content, lines, '\n' );
+
+        if( lines.size() <= 1 )
+        {
+            plotSimpleText( anchorX, anchorY, angle, GR_TEXT_H_ALIGN_CENTER, vAlign, content, GetNumberTextSize(),
+                            numPenWidth, numColor );
+            return;
+        }
+
+        const int              textSize = GetNumberTextSize();
+        const int              lineSpacing = KiROUND( textSize * 1.3 );
+        const int              numLines = (int) lines.size();
+        const bool             verticalText = ( angle == ANGLE_VERTICAL );
+        const KIFONT::METRICS& metrics = GetFontMetrics();
+
+        if( aAllowFlip && flipStacked )
+        {
+            // Reflect the anchor about the pin line
+            if( verticalText )
+                anchorX = 2 * aPinPos.x - anchorX;
+            else
+                anchorY = 2 * aPinPos.y - anchorY;
+
+            if( vAlign == GR_TEXT_V_ALIGN_BOTTOM )
+                vAlign = GR_TEXT_V_ALIGN_TOP;
+            else if( vAlign == GR_TEXT_V_ALIGN_TOP )
+                vAlign = GR_TEXT_V_ALIGN_BOTTOM;
+        }
+
+        // Centre each line and align the stacked block's edge to the anchor, matching the
+        // on-screen painter (PIN_LAYOUT_CACHE) so stacked numbers plot where they're drawn.
+        int firstLineCentre;
+
+        switch( vAlign )
+        {
+        case GR_TEXT_V_ALIGN_BOTTOM: firstLineCentre = -( 2 * numLines - 1 ) * lineSpacing / 2; break;
+        case GR_TEXT_V_ALIGN_TOP: firstLineCentre = lineSpacing / 2; break;
+        default: // GR_TEXT_V_ALIGN_CENTER
+            firstLineCentre = -( numLines - 1 ) * lineSpacing / 2;
+            break;
+        }
+
+        firstLineCentre += verticalText ? anchorX : anchorY;
+
+        // Plot each line centred; track the widest for brace spacing.
+        int maxLineWidth = 0;
+
+        for( int i = 0; i < numLines; ++i )
+        {
+            wxString l = lines[i];
+            l.Trim( true ).Trim( false );
+
+            VECTOR2I ext = font->StringBoundaryLimits( l, VECTOR2D( textSize, textSize ),
+                                                       GetPenSizeForNormal( textSize ), false, false, metrics );
+            maxLineWidth = std::max( maxLineWidth, ext.x );
+
+            int stack = firstLineCentre + i * lineSpacing;
+            int lx = verticalText ? stack : anchorX;
+            int ly = verticalText ? anchorY : stack;
+            plotSimpleText( lx, ly, angle, GR_TEXT_H_ALIGN_CENTER, GR_TEXT_V_ALIGN_CENTER, l, textSize, numPenWidth,
+                            numColor );
+        }
+
+        // Now draw braces emulating SCH_PAINTER brace geometry
+        auto plotBrace = [&]( const VECTOR2I& top, const VECTOR2I& bottom, bool leftOrTop, bool isVerticalText )
+        {
+            // Build 4 small segments approximating curly brace
+            VECTOR2I mid = ( top + bottom ) / 2;
+            int      braceWidth = textSize / 3; // same scale as painter
+            VECTOR2I p1 = top;
+            VECTOR2I p5 = bottom;
+            VECTOR2I p2 = top;
+            VECTOR2I p3 = mid;
+            VECTOR2I p4 = bottom;
+            int      offset = leftOrTop ? -braceWidth : braceWidth;
+
+            if( isVerticalText )
+            {
+                // Text vertical => brace extends in Y (horizontal brace lines across X axis set)
+                // For vertical orientation we offset Y for p2/p3/p4
+                p2.y += offset / 2;
+                p3.y += offset;
+                p4.y += offset / 2;
+            }
+            else
+            {
+                // Horizontal text => brace extends in X
+                p2.x += offset / 2;
+                p3.x += offset;
+                p4.x += offset / 2;
+            }
+
+            aPlotter->MoveTo( p1 );
+            aPlotter->FinishTo( p2 );
+            aPlotter->MoveTo( p2 );
+            aPlotter->FinishTo( p3 );
+            aPlotter->MoveTo( p3 );
+            aPlotter->FinishTo( p4 );
+            aPlotter->MoveTo( p4 );
+            aPlotter->FinishTo( p5 );
+        };
+
+        aPlotter->SetCurrentLineWidth( numPenWidth );
+
+        const int braceWidth = textSize / 3;
+        const int extraHeight = textSize / 3; // extend beyond text block
+        const int braceSpacing = maxLineWidth / 2 + braceWidth;
+        const int blockSpan = ( numLines - 1 ) * lineSpacing;
+
+        if( verticalText )
+        {
+            VECTOR2I braceStart( firstLineCentre - 2 * extraHeight, anchorY );
+            VECTOR2I braceEnd( firstLineCentre + blockSpan, anchorY );
+
+            VECTOR2I topStart = braceStart;
+            topStart.y -= braceSpacing;
+            VECTOR2I topEnd = braceEnd;
+            topEnd.y -= braceSpacing;
+            VECTOR2I bottomStart = braceStart;
+            bottomStart.y += braceSpacing;
+            VECTOR2I bottomEnd = braceEnd;
+            bottomEnd.y += braceSpacing;
+
+            plotBrace( topStart, topEnd, true, true ); // leftOrTop=true
+            plotBrace( bottomStart, bottomEnd, false, true );
+        }
+        else
+        {
+            VECTOR2I braceStart( anchorX, firstLineCentre - 2 * extraHeight );
+            VECTOR2I braceEnd( anchorX, firstLineCentre + blockSpan );
+
+            VECTOR2I leftTop = braceStart;
+            leftTop.x -= braceSpacing;
+            VECTOR2I leftBot = braceEnd;
+            leftBot.x -= braceSpacing;
+            VECTOR2I rightTop = braceStart;
+            rightTop.x += braceSpacing;
+            VECTOR2I rightBot = braceEnd;
+            rightBot.x += braceSpacing;
+
+            plotBrace( leftTop, leftBot, true, false );
+            plotBrace( rightTop, rightBot, false, false );
+        }
+    };
+
+    if( aDrawPinName && ShowsStackIconOnName() )
+        plotNameStackIcon();
 
     // Logic largely mirrors original single-line placement but calls multi-line path for numbers
     if( aTextInside )
@@ -1238,8 +1733,8 @@ void SCH_PIN::PlotPinTexts( PLOTTER *aPlotter, const VECTOR2I &aPinPos, PIN_ORIE
                 plotSimpleText( ( x1 + aPinPos.x ) / 2, y1 - name_offset, ANGLE_HORIZONTAL,
                                 GR_TEXT_H_ALIGN_CENTER, GR_TEXT_V_ALIGN_BOTTOM, name,
                                 GetNameTextSize(), namePenWidth, nameColor );
-                plotMultiLineWithBraces( ( x1 + aPinPos.x ) / 2, y1 + num_offset, ANGLE_HORIZONTAL,
-                                         GR_TEXT_V_ALIGN_TOP, true );
+                plotMultiLineWithBraces( ( x1 + aPinPos.x ) / 2, y1 + num_offset, ANGLE_HORIZONTAL, GR_TEXT_V_ALIGN_TOP,
+                                         false );
             }
             else if( aDrawPinName )
             {
@@ -1260,8 +1755,8 @@ void SCH_PIN::PlotPinTexts( PLOTTER *aPlotter, const VECTOR2I &aPinPos, PIN_ORIE
                 plotSimpleText( x1 - name_offset, ( y1 + aPinPos.y ) / 2, ANGLE_VERTICAL,
                                 GR_TEXT_H_ALIGN_CENTER, GR_TEXT_V_ALIGN_BOTTOM, name,
                                 GetNameTextSize(), namePenWidth, nameColor );
-                plotMultiLineWithBraces( x1 + num_offset, ( y1 + aPinPos.y ) / 2, ANGLE_VERTICAL,
-                                         GR_TEXT_V_ALIGN_TOP, true );
+                plotMultiLineWithBraces( x1 + num_offset, ( y1 + aPinPos.y ) / 2, ANGLE_VERTICAL, GR_TEXT_V_ALIGN_TOP,
+                                         false );
             }
             else if( aDrawPinName )
             {
@@ -1311,6 +1806,23 @@ PIN_ORIENTATION SCH_PIN::PinDrawOrient( const TRANSFORM& aTransform ) const
     }
 
     return orient;
+}
+
+
+bool SCH_PIN::StackedTextSideFlipped( const TRANSFORM& aTransform ) const
+{
+    // Side the number block is drawn on (above horizontal pins, left of vertical pins)
+    auto ruleSide = []( PIN_ORIENTATION aOrient ) -> VECTOR2I
+    {
+        if( aOrient == PIN_ORIENTATION::PIN_UP || aOrient == PIN_ORIENTATION::PIN_DOWN )
+            return VECTOR2I( -1, 0 );
+
+        return VECTOR2I( 0, -1 );
+    };
+
+    VECTOR2I mapped = aTransform.TransformCoordinate( ruleSide( GetOrientation() ) );
+
+    return mapped == -ruleSide( PinDrawOrient( aTransform ) );
 }
 
 
@@ -1466,6 +1978,31 @@ void SCH_PIN::GetMsgPanelInfo( EDA_DRAW_FRAME* aFrame, std::vector<MSG_PANEL_ITE
 
     aList.emplace_back( _( "Name" ), UnescapeString( GetShownName() ) );
     aList.emplace_back( _( "Number" ), GetShownNumber() );
+
+    bool      stackValid = false;
+    const int stackCount = GetStackedPinCount( &stackValid );
+
+    if( stackValid && stackCount > 1 )
+    {
+        // A range can name more pads than a status bar could ever show, so list a prefix of the
+        // authored items and let the count carry the rest
+        static const size_t MAX_LISTED = 32;
+
+        const wxString&             shown = GetShownNumber();
+        const std::vector<wxString> items =
+                SplitStackedPinDisplayItems( shown.Mid( 1, shown.Length() - 2 ) );
+
+        wxString listed;
+
+        for( size_t ii = 0; ii < items.size() && ii < MAX_LISTED; ++ii )
+            listed << ( ii > 0 ? wxS( ", " ) : wxS( "" ) ) << items[ii];
+
+        if( items.size() > MAX_LISTED )
+            listed << wxS( ", ..." );
+
+        aList.emplace_back( wxString::Format( _( "Stacked pins (%d)" ), stackCount ), listed );
+    }
+
     aList.emplace_back( _( "Type" ), ElectricalPinTypeGetText( GetType() ) );
     aList.emplace_back( _( "Style" ), PinShapeGetText( GetShape() ) );
 
@@ -1526,7 +2063,7 @@ wxString SCH_PIN::GetDefaultNetName( const SCH_SHEET_PATH& aPath, bool aForceNoC
 
         if( parent && ( parent->IsGlobalPower() || parent->IsLocalPower() ) )
         {
-            return EscapeString( symbol->GetValue( true, &aPath, false ), CTX_NETNAME );
+            return EscapeString( symbol->GetValue( &aPath, FOR_NETNAME ), CTX_NETNAME );
         }
         else
         {
@@ -1546,78 +2083,40 @@ wxString SCH_PIN::GetDefaultNetName( const SCH_SHEET_PATH& aPath, bool aForceNoC
             return it->second.first;
     }
 
-    wxString name = "Net-(";
-    bool unconnected = false;
+    SCH_CONNECTIVITY::PIN_NAME_FACT fact;
+    fact.name = m_libPin ? m_libPin->GetShownName() : wxString( "??" );
+    fact.shownNumber = m_libPin ? m_libPin->GetShownNumber() : wxString( "??" );
+    fact.number = m_libPin ? m_libPin->GetNumber() : wxString( "??" );
+    fact.padNumber = m_libPin ? m_libPin->GetSmallestStackedPadNumber() : fact.shownNumber;
+    fact.noConnect = GetType() == ELECTRICAL_PINTYPE::PT_NC;
 
-    if( aForceNoConnect || GetType() == ELECTRICAL_PINTYPE::PT_NC )
+    if( !aForceNoConnect && !fact.noConnect )
     {
-        unconnected = true;
-        name = ( "unconnected-(" );
-    }
-
-    bool annotated = true;
-
-    std::vector<const SCH_PIN*> pins = symbol->GetPins( &aPath );
-    bool has_multiple = false;
-
-    for( const SCH_PIN* pin : pins )
-    {
-        if( pin->GetShownName() == GetShownName()
-                && pin->GetShownNumber() != GetShownNumber()
-                && unconnected == ( pin->GetType() == ELECTRICAL_PINTYPE::PT_NC ) )
+        for( const SCH_PIN* pin : symbol->GetPins( &aPath ) )
         {
-            has_multiple = true;
-            break;
+            if( pin->GetShownName() == GetShownName()
+                    && pin->GetShownNumber() != GetShownNumber()
+                    && pin->GetType() != ELECTRICAL_PINTYPE::PT_NC )
+            {
+                fact.hasDuplicateName = true;
+                break;
+            }
         }
     }
 
-    wxString libPinShownName   = m_libPin ? m_libPin->GetShownName()   : wxString( "??" );
-    wxString libPinShownNumber = m_libPin ? m_libPin->GetShownNumber() : wxString( "??" );
-    wxString effectivePadNumber = m_libPin ? m_libPin->GetEffectivePadNumber() : libPinShownNumber;
-
-    if( effectivePadNumber != libPinShownNumber )
+    if( fact.padNumber != fact.shownNumber )
     {
         wxLogTrace( traceStackedPins,
-                    wxString::Format( "GetDefaultNetName: stacked pin shown='%s' -> using smallest logical='%s'",
-                                      libPinShownNumber, effectivePadNumber ) );
+                    wxString::Format( "GetDefaultNetName: stacked pin shown='%s' -> using first authored pad='%s'",
+                                      fact.shownNumber, fact.padNumber ) );
     }
 
-    // Use timestamp for unannotated symbols
-    if( symbol->GetRef( &aPath, false ).Last() == '?' )
-    {
-        name << GetParentSymbol()->m_Uuid.AsString();
+    const SCH_CONNECTIVITY::PIN_NAME_REFERENCE reference{
+        symbol->GetRef( &aPath, false ), symbol->GetRef( &aPath, true ), symbol->m_Uuid.AsString()
+    };
+    const wxString name = SCH_CONNECTIVITY::RenderPinNetName( fact, reference, aForceNoConnect );
 
-        wxString libPinNumber = m_libPin ? m_libPin->GetNumber() : wxString( "??" );
-        // Apply same smallest-logical substitution for unannotated symbols
-        if( effectivePadNumber != libPinShownNumber && !effectivePadNumber.IsEmpty() )
-            libPinNumber = effectivePadNumber;
-
-        name << "-Pad" << libPinNumber << ")";
-        annotated = false;
-    }
-    else if( !libPinShownName.IsEmpty() && ( libPinShownName != libPinShownNumber ) )
-    {
-        // Pin names might not be unique between different units so we must have the
-        // unit token in the reference designator
-        name << symbol->GetRef( &aPath, true );
-        name << "-" << EscapeString( libPinShownName, CTX_NETNAME );
-
-        if( unconnected || has_multiple )
-        {
-            // Use effective (possibly de-stacked) pad number in net name
-            name << "-Pad" << EscapeString( effectivePadNumber, CTX_NETNAME );
-        }
-
-        name << ")";
-    }
-    else
-    {
-        // Pin numbers are unique, so we skip the unit token
-        name << symbol->GetRef( &aPath, false );
-        name << "-Pad" << EscapeString( effectivePadNumber, CTX_NETNAME ) << ")";
-    }
-
-    if( annotated )
+    if( !reference.reference.IsEmpty() && reference.reference.Last() != '?' )
         m_net_name_map[ aPath ] = std::make_pair( name, aForceNoConnect );
 
     return name;
@@ -1707,6 +2206,14 @@ bool SCH_PIN::HasConnectivityChanges( const SCH_ITEM* aItem,
             return true;
     }
 
+    // Similarly, changing to/from PT_NC affects whether or not the pin participates
+    // in the connectivity graph.
+    if( GetType() == ELECTRICAL_PINTYPE::PT_NC || pin->GetType() == ELECTRICAL_PINTYPE::PT_NC )
+    {
+        if( GetType() != pin->GetType() )
+            return true;
+    }
+
     return false;
 }
 
@@ -1763,7 +2270,7 @@ wxString SCH_PIN::GetItemDescription( UNITS_PROVIDER* aUnitsProvider, bool aFull
         const SCH_SYMBOL* symbol = static_cast<const SCH_SYMBOL*>( GetParentSymbol() );
 
         return wxString::Format( "Symbol %s %s",
-                                 UnescapeString( symbol->GetField( FIELD_T::REFERENCE )->GetText() ),
+                                 UnescapeString( symbol->GetCurrentSheetRef() ),
                                  itemDesc );
     }
 
@@ -1816,83 +2323,91 @@ wxString SCH_PIN::getItemDescription( ALT* aAlt ) const
 }
 
 
-int SCH_PIN::compare( const SCH_ITEM& aOther, int aCompareFlags ) const
+namespace
 {
-    // Ignore the UUID here
-    // And the position, which we'll do after the number.
-    int retv = SCH_ITEM::compare( aOther, aCompareFlags | SCH_ITEM::COMPARE_FLAGS::EQUALITY
-                                                  | SCH_ITEM::COMPARE_FLAGS::SKIP_TST_POS );
+struct PIN_COMPARISON_VIEW
+{
+    int unit;
+    int bodyStyle;
+    bool isPrivate;
+    VECTOR2I position;
+    const wxString& number;
+    std::optional<int> length;
+    PIN_ORIENTATION orientation;
+    GRAPHIC_PINSHAPE shape;
+    ELECTRICAL_PINTYPE type;
+    std::optional<bool> hidden;
+    std::optional<int> numberTextSize;
+    std::optional<int> nameTextSize;
+    PIN_NUMBER_DISPLAY numberDisplay;
+    bool stackIconOnName;
+    const std::map<wxString, PIN_ALTERNATE>& alternates;
 
-    if( retv )
-        return retv;
-
-    const SCH_PIN* tmp = static_cast<const SCH_PIN*>( &aOther );
-
-    wxCHECK( tmp, -1 );
-
-    if( m_number != tmp->m_number )
+    int Compare( const PIN_COMPARISON_VIEW& aOther, int aCompareFlags ) const
     {
-        // StrNumCmp: sort the same as the pads in the footprint file
-        return StrNumCmp( m_number, tmp->m_number );
-    }
-
-    if( m_position.x != tmp->m_position.x )
-        return m_position.x - tmp->m_position.x;
-
-    if( m_position.y != tmp->m_position.y )
-        return m_position.y - tmp->m_position.y;
-
-    if( dynamic_cast<const SCH_SYMBOL*>( GetParentSymbol() ) )
-    {
-        if( ( m_libPin == nullptr ) || ( tmp->m_libPin == nullptr ) )
-            return -1;
-
-        retv = m_libPin->compare( *tmp->m_libPin );
-
-        if( retv )
-            return retv;
-
-        retv = m_alt.Cmp( tmp->m_alt );
-
-        if( retv )
-            return retv;
-    }
-
-    if( dynamic_cast<const LIB_SYMBOL*>( GetParentSymbol() ) )
-    {
-        if( m_length != tmp->m_length )
-            return m_length.value_or( 0 ) - tmp->m_length.value_or( 0 );
-
-        if( m_orientation != tmp->m_orientation )
-            return static_cast<int>( m_orientation ) - static_cast<int>( tmp->m_orientation );
-
-        if( m_shape != tmp->m_shape )
-            return static_cast<int>( m_shape ) - static_cast<int>( tmp->m_shape );
-
-        if( m_type != tmp->m_type )
-            return static_cast<int>( m_type ) - static_cast<int>( tmp->m_type );
-
-        if( m_hidden != tmp->m_hidden )
-            return m_hidden.value_or( false ) - tmp->m_hidden.value_or( false );
-
-        if( m_numTextSize != tmp->m_numTextSize )
-            return m_numTextSize.value_or( 0 ) - tmp->m_numTextSize.value_or( 0 );
-
-        if( m_nameTextSize != tmp->m_nameTextSize )
-            return m_nameTextSize.value_or( 0 ) - tmp->m_nameTextSize.value_or( 0 );
-
-        if( m_alternates.size() != tmp->m_alternates.size() )
-            return static_cast<int>( m_alternates.size() - tmp->m_alternates.size() );
-
-        auto lhsItem = m_alternates.begin();
-        auto rhsItem = tmp->m_alternates.begin();
-
-        while( lhsItem != m_alternates.end() )
+        if( aCompareFlags & SCH_ITEM::COMPARE_FLAGS::UNIT )
         {
-            const ALT& lhsAlt = lhsItem->second;
-            const ALT& rhsAlt = rhsItem->second;
+            if( unit != aOther.unit )
+                return unit - aOther.unit;
 
-            retv = lhsAlt.m_Name.Cmp( rhsAlt.m_Name );
+            if( bodyStyle != aOther.bodyStyle )
+                return bodyStyle - aOther.bodyStyle;
+        }
+
+        if( isPrivate != aOther.isPrivate )
+            return isPrivate ? 1 : -1;
+
+        if( number != aOther.number )
+            return StrNumCmp( number, aOther.number );
+
+        if( position.x != aOther.position.x )
+            return position.x - aOther.position.x;
+
+        if( position.y != aOther.position.y )
+            return position.y - aOther.position.y;
+
+        if( length != aOther.length )
+            return length.value_or( 0 ) - aOther.length.value_or( 0 );
+
+        if( orientation != aOther.orientation )
+            return static_cast<int>( orientation ) - static_cast<int>( aOther.orientation );
+
+        if( shape != aOther.shape )
+            return static_cast<int>( shape ) - static_cast<int>( aOther.shape );
+
+        if( type != aOther.type )
+            return static_cast<int>( type ) - static_cast<int>( aOther.type );
+
+        if( ( aCompareFlags & SCH_ITEM::COMPARE_FLAGS::PIN_VISIBILITIES ) && hidden != aOther.hidden )
+            return hidden.value_or( false ) - aOther.hidden.value_or( false );
+
+        if( numberTextSize != aOther.numberTextSize )
+            return numberTextSize.value_or( 0 ) - aOther.numberTextSize.value_or( 0 );
+
+        if( nameTextSize != aOther.nameTextSize )
+            return nameTextSize.value_or( 0 ) - aOther.nameTextSize.value_or( 0 );
+
+        if( numberDisplay != aOther.numberDisplay )
+            return static_cast<int>( numberDisplay ) - static_cast<int>( aOther.numberDisplay );
+
+        if( stackIconOnName != aOther.stackIconOnName )
+            return static_cast<int>( stackIconOnName ) - static_cast<int>( aOther.stackIconOnName );
+
+        if( !( aCompareFlags & SCH_ITEM::COMPARE_FLAGS::PIN_ALT_DEFS ) )
+            return 0;
+
+        if( alternates.size() != aOther.alternates.size() )
+            return static_cast<int>( alternates.size() - aOther.alternates.size() );
+
+        auto lhsItem = alternates.begin();
+        auto rhsItem = aOther.alternates.begin();
+
+        while( lhsItem != alternates.end() )
+        {
+            const PIN_ALTERNATE& lhsAlt = lhsItem->second;
+            const PIN_ALTERNATE& rhsAlt = rhsItem->second;
+
+            int retv = lhsAlt.m_Name.Cmp( rhsAlt.m_Name );
 
             if( retv )
                 return retv;
@@ -1906,9 +2421,197 @@ int SCH_PIN::compare( const SCH_ITEM& aOther, int aCompareFlags ) const
             ++lhsItem;
             ++rhsItem;
         }
+
+        return 0;
+    }
+};
+
+PIN_COMPARISON_VIEW pinComparisonView( const PIN_COMPARISON_DATA& aData )
+{
+    return { aData.unit, aData.bodyStyle, aData.isPrivate, aData.position, aData.number,
+             aData.length, aData.orientation, aData.shape, aData.type, aData.hidden,
+             aData.numberTextSize, aData.nameTextSize, aData.numberDisplay, aData.stackIconOnName, aData.alternates };
+}
+}
+
+int PIN_COMPARISON_DATA::Compare( const PIN_COMPARISON_DATA& aOther, int aCompareFlags ) const
+{
+    return pinComparisonView( *this ).Compare( pinComparisonView( aOther ), aCompareFlags );
+}
+
+PIN_COMPARISON_DATA SCH_PIN::ComparisonData() const
+{
+    wxCHECK( dynamic_cast<const LIB_SYMBOL*>( GetParentSymbol() ), {} );
+    return { GetUnit(), GetBodyStyle(), IsPrivate(), m_position, m_number, m_name, m_length,
+             m_orientation, m_shape, m_type, m_hidden, m_numTextSize, m_nameTextSize, m_numberDisplay,
+             m_stackIconOnName, m_alternates };
+}
+
+
+int SCH_PIN::compare( const SCH_ITEM& aOther, int aCompareFlags ) const
+{
+    // Ignore the UUID here
+    // And the position, which we'll do after the number.
+    int retv = SCH_ITEM::compare( aOther, aCompareFlags & ~( COMPARE_FLAGS::UUID | COMPARE_FLAGS::POSITION ) );
+
+    if( retv )
+        return retv;
+
+    const SCH_PIN* tmp = static_cast<const SCH_PIN*>( &aOther );
+
+    wxCHECK( tmp, -1 );
+
+    if( dynamic_cast<const LIB_SYMBOL*>( GetParentSymbol() ) )
+    {
+        const PIN_COMPARISON_VIEW lhs{ GetUnit(), GetBodyStyle(), IsPrivate(), m_position, m_number,
+                                       m_length, m_orientation, m_shape, m_type, m_hidden, m_numTextSize,
+                                       m_nameTextSize, m_numberDisplay, m_stackIconOnName, m_alternates };
+        const PIN_COMPARISON_VIEW rhs{ tmp->GetUnit(), tmp->GetBodyStyle(), tmp->IsPrivate(), tmp->m_position,
+                                       tmp->m_number, tmp->m_length, tmp->m_orientation, tmp->m_shape, tmp->m_type,
+                                       tmp->m_hidden, tmp->m_numTextSize, tmp->m_nameTextSize,
+                                       tmp->m_numberDisplay, tmp->m_stackIconOnName, tmp->m_alternates };
+        return lhs.Compare( rhs, aCompareFlags );
+    }
+
+    if( m_number != tmp->m_number )
+    {
+        // Sort based on natural sort (same as pads in the footprint file), but don't consider
+        // naturally-equivalent values to be equal.  Run them through a second, non-natural compare.
+
+        // StrNumCmp: sort the same as the pads in the footprint file
+        retv = StrNumCmp( m_number, tmp->m_number, CMP_T::CASE_SENSITIVE );
+
+        if( retv != 0 )
+            return retv;
+
+        // Don't make the mistake of conflating naturally-equivalent with equal.  Run them through
+        // a second, non-natural compare.
+        retv = m_number.Cmp( tmp->m_number );
+
+        if( retv != 0 )
+            return retv;
+    }
+
+    if( m_name != tmp->m_name )
+    {
+        // Sort based on natural sort (same as pads in the footprint file), but don't consider
+        // naturally-equivalent values to be equal.  Run them through a second, non-natural compare.
+
+        retv = StrNumCmp( m_name, tmp->m_name, CMP_T::CASE_SENSITIVE );
+
+        if( retv != 0 )
+            return retv;
+
+        // Don't make the mistake of conflating naturally-equivalent with equal.  Run them through
+        // a second, non-natural compare.
+        retv = m_name.Cmp( tmp->m_name );
+
+        if( retv != 0 )
+            return retv;
+    }
+
+    if( m_position.x != tmp->m_position.x )
+        return m_position.x - tmp->m_position.x;
+
+    if( m_position.y != tmp->m_position.y )
+        return m_position.y - tmp->m_position.y;
+
+    if( dynamic_cast<const SCH_SYMBOL*>( GetParentSymbol() ) )
+    {
+        if( m_libPin && !tmp->m_libPin )
+            return 1;
+        else if( !m_libPin && tmp->m_libPin )
+            return -1;
+        else if( m_libPin )
+            retv = m_libPin->compare( *tmp->m_libPin, aCompareFlags );
+
+        if( retv )
+            return retv;
+
+        retv = m_alt.Cmp( tmp->m_alt );
+
+        if( retv )
+            return retv;
     }
 
     return 0;
+}
+
+
+bool SCH_PIN::operator==( const SCH_ITEM& aOther ) const
+{
+    if( Type() != aOther.Type() )
+        return false;
+
+    return *this == static_cast<const SCH_PIN&>( aOther );
+}
+
+
+bool SCH_PIN::operator==( const SCH_PIN& aPin ) const
+{
+    // Compare local positions below.  SCH_ITEM's position compare uses global coordinates
+    if( SCH_ITEM::compare( aPin, -1 & ~( COMPARE_FLAGS::UUID | COMPARE_FLAGS::POSITION ) ) != 0 )
+        return false;
+
+    if( m_libPin && aPin.m_libPin )
+    {
+        // Both have a libPin; pins are children of a SCH_SYMBOL.
+        if( !m_libPin->operator==( *aPin.m_libPin ) )
+            return false;
+
+        if( m_alt != aPin.m_alt )
+            return false;
+    }
+    else if( m_libPin != aPin.m_libPin )
+    {
+        // One has a libPin but the other doesn't.
+        return false;
+    }
+    else
+    {
+        // Both libPins are nullptr; pins are children of a LIB_SYMBOL.  Alternates are valid here.
+        if( m_alternates != aPin.m_alternates )
+            return false;
+    }
+
+    if( GetName() != aPin.GetName() )
+        return false;
+
+    if( GetNumber() != aPin.GetNumber() )
+        return false;
+
+    // Don't use GetPosition(); it will return the global coordinates rather than the local ones
+    if( m_position != aPin.m_position )
+        return false;
+
+    if( GetLength() != aPin.GetLength() )
+        return false;
+
+    if( GetOrientation() != aPin.GetOrientation() )
+        return false;
+
+    if( GetShape() != aPin.GetShape() )
+        return false;
+
+    if( GetType() != aPin.GetType() )       // Electrical type
+        return false;
+
+    if( IsVisible() != aPin.IsVisible() )
+        return false;
+
+    if( GetNumberTextSize() != aPin.GetNumberTextSize() )
+        return false;
+
+    if( GetNameTextSize() != aPin.GetNameTextSize() )
+        return false;
+
+    if( GetNumberDisplay() != aPin.GetNumberDisplay() )
+        return false;
+
+    if( GetStackIconOnName() != aPin.GetStackIconOnName() )
+        return false;
+
+    return true;
 }
 
 
@@ -1922,16 +2625,12 @@ double SCH_PIN::Similarity( const SCH_ITEM& aOther ) const
 
     const SCH_PIN* other = static_cast<const SCH_PIN*>( &aOther );
 
-    if( m_libPin )
-    {
-        if( m_number != other->m_number )
-            return 0.0;
-
-        if( m_position != other->m_position )
-            return 0.0;
-
+    if( m_libPin && !other->m_libPin )
+        return 0.0;
+    else if( !m_libPin && other->m_libPin )
+        return 0.0;
+    else if( m_libPin )
         return m_libPin->Similarity( *other->m_libPin );
-    }
 
     double similarity = SimilarityBase( aOther );
 
@@ -2055,6 +2754,17 @@ static struct SCH_PIN_DESC
                            .Map( PIN_ORIENTATION::PIN_DOWN,  _HKI( "Down" ) );
         }
 
+        auto& numberDisplayEnum = ENUM_MAP<PIN_NUMBER_DISPLAY>::Instance();
+
+        if( numberDisplayEnum.Choices().GetCount() == 0 )
+        {
+            numberDisplayEnum.Map( PIN_NUMBER_DISPLAY::ALL,             _HKI( "All numbers" ) )
+                             .Map( PIN_NUMBER_DISPLAY::FIRST,           _HKI( "First number only" ) )
+                             .Map( PIN_NUMBER_DISPLAY::FIRST_AND_ICON,  _HKI( "First number and icon" ) )
+                             .Map( PIN_NUMBER_DISPLAY::FIRST_AND_COUNT, _HKI( "First number and count" ) )
+                             .Map( PIN_NUMBER_DISPLAY::ICON_ONLY,       _HKI( "Icon only" ) );
+        }
+
         auto isSymbolEditor =
                 []( INSPECTABLE* aItem ) -> bool
                 {
@@ -2119,6 +2829,13 @@ static struct SCH_PIN_DESC
                     &SCH_PIN::SetVisible, &SCH_PIN::IsVisible ) )
                 .SetAvailableFunc( isSymbolEditor );
 
+        propMgr.AddProperty( new PROPERTY_ENUM<SCH_PIN, PIN_NUMBER_DISPLAY>( _HKI( "Pin-stack Notation" ),
+                    &SCH_PIN::SetNumberDisplay, &SCH_PIN::GetNumberDisplay ) )
+                .SetWriteableFunc( isSymbolEditor );
+
+        propMgr.AddProperty( new PROPERTY<SCH_PIN, bool>( _HKI( "Pin-stack Icon on Name" ),
+                    &SCH_PIN::SetStackIconOnName, &SCH_PIN::GetStackIconOnName ) )
+                .SetWriteableFunc( isSymbolEditor );
     }
 } _SCH_PIN_DESC;
 
@@ -2126,3 +2843,4 @@ static struct SCH_PIN_DESC
 ENUM_TO_WXANY( PIN_ORIENTATION )
 ENUM_TO_WXANY( GRAPHIC_PINSHAPE )
 ENUM_TO_WXANY( ELECTRICAL_PINTYPE )
+ENUM_TO_WXANY( PIN_NUMBER_DISPLAY )

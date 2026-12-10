@@ -14,14 +14,13 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <dialogs/eda_view_switcher.h>
+#include <kiplatform/ui.h>
+
+#include <wx/utils.h>
 
 
 #ifdef __WXGTK__
@@ -43,6 +42,10 @@ EDA_VIEW_SWITCHER::EDA_VIEW_SWITCHER( wxWindow* aParent, const wxArrayString& aI
 {
     m_listBox->InsertItems( aItems, 0 );
     m_listBox->SetSelection( std::min( 0, (int) m_listBox->GetCount() - 1 ) );
+
+    // Without key state polling the tab press that opened the switcher is never seen, so count it now.
+    if( !KIPLATFORM::UI::SupportsKeyState() )
+        advanceSelection();
 
     int width = 0;
     int height = 0;
@@ -71,17 +74,44 @@ bool EDA_VIEW_SWITCHER::Show( bool aShow )
     if( !aShow )
         m_receivingEvents = false;
 
+#ifdef __WXGTK__
+    // On Wayland, window positions cannot be changed after mapping. DIALOG_SHIM::Show() calls
+    // Raise() -> gtk_window_present() before wxDialog::Show(), prematurely mapping the window so
+    // the compositor places it at its default position instead of centered on the parent. Centre
+    // before mapping and bypass DIALOG_SHIM::Show() since this transient popup needs no geometry
+    // save/restore.
+    if( aShow && wxGetEnv( wxT( "WAYLAND_DISPLAY" ), nullptr ) )
+    {
+        clampToWorkArea();
+        Centre();
+        m_receivingEvents = true;
+        return wxDialog::Show( true );
+    }
+#endif
+
     bool ret = DIALOG_SHIM::Show( aShow );
 
     if( aShow )
     {
-        m_receivingEvents = true;
-
-        // Force the dialog to always be centered over the window
         Centre();
+        m_receivingEvents = true;
     }
 
     return ret;
+}
+
+
+void EDA_VIEW_SWITCHER::advanceSelection()
+{
+    int count = (int) m_listBox->GetCount();
+
+    if( count == 0 )
+        return;
+
+    bool backward = wxGetKeyState( WXK_SHIFT ) && m_ctrlKey != WXK_SHIFT;
+    int  idx = m_listBox->GetSelection() + ( backward ? -1 : 1 );
+
+    m_listBox->SetSelection( ( idx + count ) % count );
 }
 
 
@@ -94,6 +124,9 @@ bool EDA_VIEW_SWITCHER::Show( bool aShow )
 //
 // So we have to keep a state machine of the tab key.
 //
+// wxGetKeyState() cannot query non-modifier keys on Wayland, but char hook events do arrive there
+// with the control key held, so tab and escape come from those events instead.
+//
 bool EDA_VIEW_SWITCHER::TryBefore( wxEvent& aEvent )
 {
     if( !m_receivingEvents )
@@ -101,28 +134,36 @@ bool EDA_VIEW_SWITCHER::TryBefore( wxEvent& aEvent )
         return DIALOG_SHIM::TryBefore( aEvent );
     }
 
+    if( !KIPLATFORM::UI::SupportsKeyState() )
+    {
+        if( aEvent.GetEventType() == wxEVT_CHAR_HOOK )
+        {
+            int keyCode = static_cast<wxKeyEvent&>( aEvent ).GetKeyCode();
+
+            if( keyCode == WXK_TAB )
+            {
+                advanceSelection();
+                return true;
+            }
+
+            if( keyCode == WXK_ESCAPE )
+            {
+                wxPostEvent( this, wxCommandEvent( wxEVT_COMMAND_BUTTON_CLICKED, wxID_CANCEL ) );
+                return true;
+            }
+        }
+
+        if( !wxGetKeyState( m_ctrlKey ) )
+            wxPostEvent( this, wxCommandEvent( wxEVT_COMMAND_BUTTON_CLICKED, wxID_OK ) );
+
+        return DIALOG_SHIM::TryBefore( aEvent );
+    }
+
     // Check for tab key leading edge
     if( !m_tabState && wxGetKeyState( WXK_TAB ) )
     {
         m_tabState = true;
-
-        int idx = m_listBox->GetSelection();
-
-        if( wxGetKeyState( WXK_SHIFT ) && m_ctrlKey != WXK_SHIFT )
-        {
-            if( --idx < 0 )
-                m_listBox->SetSelection( (int) m_listBox->GetCount() - 1 );
-            else
-                m_listBox->SetSelection( idx );
-        }
-        else
-        {
-            if( ++idx >= (int) m_listBox->GetCount() )
-                m_listBox->SetSelection( 0 );
-            else
-                m_listBox->SetSelection( idx );
-        }
-
+        advanceSelection();
         return true;
     }
 

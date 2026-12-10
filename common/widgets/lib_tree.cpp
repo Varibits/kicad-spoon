@@ -15,15 +15,12 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <widgets/lib_tree.h>
 #include <widgets/bitmap_button.h>
+#include <widgets/wx_debounced_action.h>
 #include <core/kicad_algo.h>
 #include <algorithm>
 #include <macros.h>
@@ -39,6 +36,7 @@
 #include <wx/sizer.h>
 #include <wx/srchctrl.h>
 #include <wx/statline.h>
+#include <wx/tooltip.h>
 #include <wx/popupwin.h>
 
 #include <eda_doc.h>                    // for GetAssociatedDocument()
@@ -63,13 +61,22 @@ LIB_TREE::LIB_TREE( wxWindow* aParent, const wxString& aRecentSearchesKey,
         m_recentSearchesKey( aRecentSearchesKey ),
         m_filtersSizer( nullptr ),
         m_skipNextRightClick( false ),
+        m_queryDebounce(
+                [this]()
+                {
+                    onQueryDebounce();
+                },
+                WX_DEBOUNCED_ACTION::TEXT_INPUT_DEBOUNCE_MS ),
+        m_hoverDebounce(
+                [this]()
+                {
+                    onHoverPreview();
+                },
+                WX_DEBOUNCED_ACTION::HOVER_PREVIEW_DEBOUNCE_MS ),
         m_previewWindow( nullptr ),
         m_previewDisabled( false )
 {
     wxBoxSizer* sizer = new wxBoxSizer( wxVERTICAL );
-
-    m_hoverTimer.SetOwner( this );
-    Bind( wxEVT_TIMER, &LIB_TREE::onHoverTimer, this, m_hoverTimer.GetId() );
 
     // Search text control
     if( aFlags & SEARCH )
@@ -79,8 +86,6 @@ LIB_TREE::LIB_TREE( wxWindow* aParent, const wxString& aRecentSearchesKey,
         m_query_ctrl = new wxSearchCtrl( this, wxID_ANY );
 
         m_query_ctrl->ShowCancelButton( true );
-
-        m_debounceTimer = new wxTimer( this );
 
         search_sizer->Add( m_query_ctrl, 1, wxALIGN_CENTER_VERTICAL|wxRIGHT, 4 );
 
@@ -158,8 +163,6 @@ LIB_TREE::LIB_TREE( wxWindow* aParent, const wxString& aRecentSearchesKey,
                         m_query_ctrl->SetValue( g_recentSearches[ m_recentSearchesKey ][idx] );
                 },
                 1, RECENT_SEARCHES_MAX );
-
-        Bind( wxEVT_TIMER, &LIB_TREE::onDebounceTimer, this, m_debounceTimer->GetId() );
     }
 
     if( aFlags & FILTERS )
@@ -249,8 +252,6 @@ LIB_TREE::LIB_TREE( wxWindow* aParent, const wxString& aRecentSearchesKey,
 
 LIB_TREE::~LIB_TREE()
 {
-    Unbind( wxEVT_TIMER, &LIB_TREE::onHoverTimer, this, m_hoverTimer.GetId() );
-
     m_tree_ctrl->Unbind( wxEVT_DATAVIEW_ITEM_ACTIVATED, &LIB_TREE::onTreeActivate, this );
     m_tree_ctrl->Unbind( wxEVT_DATAVIEW_SELECTION_CHANGED, &LIB_TREE::onTreeSelect, this );
     m_tree_ctrl->Unbind( wxEVT_DATAVIEW_ITEM_CONTEXT_MENU, &LIB_TREE::onItemContextMenu, this );
@@ -270,23 +271,18 @@ LIB_TREE::~LIB_TREE()
         m_query_ctrl->Unbind( wxEVT_MOTION, &LIB_TREE::onQueryMouseMoved, this );
     }
 
-    // Stop the timer during destruction early to avoid potential race conditions (that do happen)]
-    if( m_debounceTimer )
-    {
-        m_debounceTimer->Stop();
-        Unbind( wxEVT_TIMER, &LIB_TREE::onDebounceTimer, this, m_debounceTimer->GetId() );
-    }
-
     if( m_details_ctrl )
         m_details_ctrl->Unbind( wxEVT_HTML_LINK_CLICKED, &LIB_TREE::onDetailsLink, this );
 
-    m_hoverTimer.Stop();
+    // Drop pending debounces before the tree starts tearing down.
+    m_queryDebounce.Cancel();
+    m_hoverDebounce.Cancel();
 }
 
 
 void LIB_TREE::ShutdownPreviews()
 {
-    m_hoverTimer.Stop();
+    m_hoverDebounce.Cancel();
     m_previewDisabled = true;
 
     if( m_previewWindow )
@@ -374,7 +370,13 @@ int LIB_TREE::GetSelectedTreeNodes( std::vector<LIB_TREE_NODE*>& aSelection ) co
 
 void LIB_TREE::SelectLibId( const LIB_ID& aLibId )
 {
-    selectIfValid( m_adapter->FindItem( aLibId ) );
+    wxDataViewItem item = m_adapter->FindItem( aLibId );
+
+    // Expand the parent library so the row is visible and can be selected/scrolled to.
+    if( isShown( item ) )
+        m_tree_ctrl->ExpandAncestors( item );
+
+    selectIfValid( item );
 }
 
 
@@ -395,6 +397,25 @@ void LIB_TREE::Unselect()
 void LIB_TREE::ExpandLibId( const LIB_ID& aLibId )
 {
     expandIfValid( m_adapter->FindItem( aLibId ) );
+}
+
+
+std::vector<LIB_ID> LIB_TREE::GetExpandedLibraries() const
+{
+    std::vector<LIB_ID> expanded;
+    wxDataViewItemArray items;
+    m_adapter->GetChildren( wxDataViewItem( nullptr ), items );
+
+    for( const wxDataViewItem& item : items )
+    {
+        if( m_tree_ctrl->IsExpanded( item ) )
+        {
+            if( LIB_TREE_NODE* node = m_adapter->GetTreeNodeFor( item ) )
+                expanded.push_back( node->m_LibId );
+        }
+    }
+
+    return expanded;
 }
 
 
@@ -459,19 +480,105 @@ void LIB_TREE::Regenerate( bool aKeepState )
     if( aKeepState )
         current = getState();
 
-    wxString filter = m_query_ctrl->GetValue();
+    wxString filter = m_query_ctrl ? m_query_ctrl->GetValue() : wxString();
     m_adapter->UpdateSearchString( filter, aKeepState );
     postPreselectEvent();
 
     // Restore the state
     if( aKeepState )
         setState( current );
+
+    expandResultsGroups();
+
+    if( m_queryChanged && filter != m_reportedQuery )
+    {
+        m_reportedQuery = filter;
+        m_queryChanged( filter );
+    }
+}
+
+
+void LIB_TREE::RefillGroup( LIB_TREE_NODE_LIBRARY& aGroup, const std::function<void( LIB_TREE_NODE_LIBRARY& )>& aFill )
+{
+    STATE          current = getState();
+    LIB_TREE_NODE* selected = GetCurrentTreeNode();
+    LIB_TREE_NODE* selectedGroup = selected;
+
+    while( selectedGroup && selectedGroup->m_Type != LIB_TREE_NODE::TYPE::LIBRARY )
+        selectedGroup = selectedGroup->m_Parent;
+
+    {
+        // The selection only blinks, and Cocoa reports every native change, so a pending choice must not see it
+        wxEventBlocker blocker( m_tree_ctrl, wxEVT_DATAVIEW_SELECTION_CHANGED );
+
+        m_adapter->RefillGroup( aGroup, aFill );
+        setState( current );
+
+        // getState cannot name a row in another outside-search group, though the row survives the refill
+        if( selectedGroup && selectedGroup != &aGroup && selectedGroup->m_IsExternalResultsGroup )
+            m_tree_ctrl->Select( wxDataViewItem( selected ) );
+    }
+
+    // The selected row itself was replaced, which the blocker hid
+    if( selectedGroup == &aGroup )
+        postPreselectEvent();
+
+    expandResultsGroups();
+}
+
+
+void LIB_TREE::expandResultsGroups()
+{
+    wxDataViewItemArray libraries;
+    m_adapter->GetChildren( wxDataViewItem( nullptr ), libraries );
+
+    for( const wxDataViewItem& item : libraries )
+    {
+        LIB_TREE_NODE* group = m_adapter->GetTreeNodeFor( item );
+
+        // GTK ignores expanding a row that had no children before a reset, but follows a path to a leaf
+        if( group && group->m_IsExternalResultsGroup && !group->m_Children.empty() )
+            m_tree_ctrl->ExpandAncestors( wxDataViewItem( group->m_Children.front().get() ) );
+    }
 }
 
 
 void LIB_TREE::RefreshLibTree()
 {
     m_adapter->RefreshTree();
+}
+
+
+void LIB_TREE::RefreshFiltered()
+{
+    if( !m_query_ctrl || m_query_ctrl->IsEmpty() )
+    {
+        RefreshLibTree();
+        return;
+    }
+
+    std::vector<LIB_ID> selection;
+    GetSelectedLibIds( selection );
+
+    Regenerate( true );
+
+    // Regenerate keeps one row at most and selects the best match when nothing was selected
+    wxDataViewItemArray items;
+
+    for( const LIB_ID& libId : selection )
+    {
+        if( wxDataViewItem item = m_adapter->FindItem( libId ); isShown( item ) )
+            items.push_back( item );
+    }
+
+    m_tree_ctrl->SetSelections( items );
+}
+
+
+bool LIB_TREE::isShown( const wxDataViewItem& aTreeId ) const
+{
+    // A row the filter hides has no native row to select
+    return aTreeId.IsOk() && m_adapter->GetTreeNodeFor( aTreeId )->m_Score > 0;
 }
 
 
@@ -505,7 +612,7 @@ void LIB_TREE::toggleExpand( const wxDataViewItem& aTreeId )
 
 void LIB_TREE::selectIfValid( const wxDataViewItem& aTreeId )
 {
-    if( aTreeId.IsOk() )
+    if( isShown( aTreeId ) )
     {
         EnsureVisibleIfEnabled( m_tree_ctrl, aTreeId );
         m_tree_ctrl->UnselectAll();
@@ -524,7 +631,7 @@ void LIB_TREE::centerIfValid( const wxDataViewItem& aTreeId )
      * It does try to keep the given item a bit off the top or bottom of the window.
      */
 
-    if( aTreeId.IsOk() )
+    if( isShown( aTreeId ) )
     {
         LIB_TREE_NODE* node = m_adapter->GetTreeNodeFor( aTreeId );
         LIB_TREE_NODE* parent = node->m_Parent;
@@ -565,7 +672,7 @@ void LIB_TREE::centerIfValid( const wxDataViewItem& aTreeId )
 
 void LIB_TREE::expandIfValid( const wxDataViewItem& aTreeId )
 {
-    if( aTreeId.IsOk() && !m_tree_ctrl->IsExpanded( aTreeId ) )
+    if( isShown( aTreeId ) && !m_tree_ctrl->IsExpanded( aTreeId ) )
         m_tree_ctrl->Expand( aTreeId );
 }
 
@@ -596,7 +703,14 @@ LIB_TREE::STATE LIB_TREE::getState() const
             state.expanded.push_back( item );
     }
 
-    state.selection = GetSelectedLibId();
+    LIB_TREE_NODE* group = GetCurrentTreeNode();
+
+    while( group && group->m_Type != LIB_TREE_NODE::TYPE::LIBRARY )
+        group = group->m_Parent;
+
+    // A row of an outside search shares its LIB_ID with the library copy, which is all setState can find
+    if( !group || !group->m_IsExternalResultsGroup )
+        state.selection = GetSelectedLibId();
 
     state.scrollpos = {
         m_tree_ctrl->HasScrollbar( wxHORIZONTAL ) ? m_tree_ctrl->GetScrollPos( wxHORIZONTAL ) : 0,
@@ -622,14 +736,13 @@ void LIB_TREE::setState( const STATE& aState )
     // command is issued, otherwise it selects a random item (Windows)
     m_tree_ctrl->Thaw();
 
-    if( !aState.selection.GetLibItemName().empty() || !aState.selection.GetLibNickname().empty() )
-        SelectLibId( aState.selection );
+    SelectLibId( aState.selection );
 }
 
 
 void LIB_TREE::onQueryText( wxCommandEvent& aEvent )
 {
-    m_debounceTimer->StartOnce( 200 );
+    m_queryDebounce.Restart();
 
     // Required to avoid interaction with SetHint()
     // See documentation for wxTextEntry::SetHint
@@ -637,7 +750,7 @@ void LIB_TREE::onQueryText( wxCommandEvent& aEvent )
 }
 
 
-void LIB_TREE::onDebounceTimer( wxTimerEvent& aEvent )
+void LIB_TREE::onQueryDebounce()
 {
     m_inTimerEvent = true;
     Regenerate( false );
@@ -764,7 +877,6 @@ void LIB_TREE::onQueryMouseMoved( wxMouseEvent& aEvent )
 
 
 #define PREVIEW_SIZE wxSize( 240, 200 )
-#define HOVER_TIMER_MILLIS 400
 
 
 void LIB_TREE::showPreview( wxDataViewItem aItem )
@@ -817,18 +929,38 @@ void LIB_TREE::onIdle( wxIdleEvent& aEvent )
     if( m_tree_ctrl->IsShownOnScreen() )
         mouseOverWindow |= m_tree_ctrl->GetScreenRect().Contains( screenPos );
 
-    if( m_previewDisabled || topLevelFocus != topLevelParent || !mouseOverWindow )
-    {
-        m_hoverTimer.Stop();
-        hidePreview();
-        return;
-    }
+    m_adapter->FitOfferedColumn();
 
     wxPoint           clientPos = m_tree_ctrl->ScreenToClient( screenPos );
     wxDataViewItem    item;
     wxDataViewColumn* col = nullptr;
 
-    m_tree_ctrl->HitTest( clientPos, item, col );
+    if( mouseOverWindow )
+        m_tree_ctrl->HitTest( clientPos, item, col );
+
+    // A state clipped by a narrow pane is still readable in full, measured only once the mouse moves
+    // WX_DATAVIEWCTRL ignores text tooltips, hence the wxToolTip
+    if( clientPos != m_tipPos )
+    {
+        m_tipPos = clientPos;
+
+        wxString clipped = m_adapter->ClippedLifecycle( item, col );
+
+        if( clipped != m_tree_ctrl->GetToolTipText() )
+        {
+            if( clipped.IsEmpty() )
+                m_tree_ctrl->UnsetToolTip();
+            else
+                m_tree_ctrl->SetToolTip( new wxToolTip( clipped ) );
+        }
+    }
+
+    if( m_previewDisabled || topLevelFocus != topLevelParent || !mouseOverWindow )
+    {
+        m_hoverDebounce.Cancel();
+        hidePreview();
+        return;
+    }
 
     if( m_previewItem.IsOk() )
     {
@@ -850,12 +982,12 @@ void LIB_TREE::onIdle( wxIdleEvent& aEvent )
         m_hoverPos = clientPos;
         m_hoverItem = item;
         m_hoverItemRect = m_tree_ctrl->GetItemRect( m_hoverItem );
-        m_hoverTimer.StartOnce( HOVER_TIMER_MILLIS );
+        m_hoverDebounce.Restart();
     }
 }
 
 
-void LIB_TREE::onHoverTimer( wxTimerEvent& aEvent )
+void LIB_TREE::onHoverPreview()
 {
     hidePreview();
 
@@ -875,13 +1007,46 @@ void LIB_TREE::onHoverTimer( wxTimerEvent& aEvent )
     {
         m_hoverItem = item;
         m_hoverItemRect = m_tree_ctrl->GetItemRect( m_hoverItem );
-        m_hoverTimer.StartOnce( HOVER_TIMER_MILLIS );
+        m_hoverDebounce.Restart();
     }
 }
 
 
 void LIB_TREE::onTreeCharHook( wxKeyEvent& aKeyStroke )
 {
+    // Bare Left/Right in the tree control collapse/expand the focused node. Consume them
+    // here so they do not fall through to the global cursorLeft/cursorRight canvas actions.
+    // Note that this handler is also bound to the m_query_ctrl, which does *not* want this
+    // behaviour, so we need to check the source of the event.
+    if( aKeyStroke.GetModifiers() == wxMOD_NONE
+        && ( aKeyStroke.GetKeyCode() == WXK_LEFT || aKeyStroke.GetKeyCode() == WXK_RIGHT )
+        && aKeyStroke.GetEventObject() == m_tree_ctrl )
+    {
+        wxDataViewItem sel = m_tree_ctrl->GetSelection();
+
+        if( !sel.IsOk() )
+            sel = m_adapter->GetCurrentDataViewItem();
+
+        if( sel.IsOk() )
+        {
+            if( aKeyStroke.GetKeyCode() == WXK_RIGHT )
+                m_tree_ctrl->Expand( sel );
+            else
+                m_tree_ctrl->Collapse( sel );
+        }
+
+        return;
+    }
+
+    // Let the native control extend the selection on Shift+Up/Down
+    if( aKeyStroke.GetEventObject() == m_tree_ctrl && m_tree_ctrl->HasFlag( wxDV_MULTIPLE )
+        && aKeyStroke.GetModifiers() == wxMOD_SHIFT
+        && ( aKeyStroke.GetKeyCode() == WXK_UP || aKeyStroke.GetKeyCode() == WXK_DOWN ) )
+    {
+        aKeyStroke.Skip();
+        return;
+    }
+
     onQueryCharHook( aKeyStroke );
 
     if( aKeyStroke.GetSkipped() )
@@ -990,24 +1155,24 @@ void LIB_TREE::onItemContextMenu( wxDataViewEvent& aEvent )
 
     m_previewDisabled = true;
 
+    // Select the item under the cursor before showing the context menu. On some platforms
+    // (notably macOS), right-clicking does not automatically change the selection.
+    wxDataViewItem item = aEvent.GetItem();
+
+    if( item.IsOk() )
+    {
+        m_tree_ctrl->SetFocus();
+
+        if( !m_tree_ctrl->IsSelected( item ) )
+        {
+            m_tree_ctrl->UnselectAll();
+            m_tree_ctrl->Select( item );
+            wxSafeYield();
+        }
+    }
+
     if( TOOL_INTERACTIVE* tool = m_adapter->GetContextMenuTool() )
     {
-        if( !GetCurrentTreeNode() )
-        {
-            wxPoint pos = m_tree_ctrl->ScreenToClient( wxGetMousePosition() );
-
-            wxDataViewItem    item;
-            wxDataViewColumn* col;
-            m_tree_ctrl->HitTest( pos, item, col );
-
-            if( item.IsOk() )
-            {
-                m_tree_ctrl->SetFocus();
-                m_tree_ctrl->Select( item );
-                wxSafeYield();
-            }
-        }
-
         tool->Activate();
         tool->GetManager()->VetoContextMenuMouseWarp();
         tool->GetToolMenu().ShowContextMenu();
@@ -1019,7 +1184,7 @@ void LIB_TREE::onItemContextMenu( wxDataViewEvent& aEvent )
     {
         LIB_TREE_NODE* current = GetCurrentTreeNode();
 
-        if( current && current->m_Type == LIB_TREE_NODE::TYPE::LIBRARY )
+        if( current && current->m_Type == LIB_TREE_NODE::TYPE::LIBRARY && m_adapter->CanPinLibraries() )
         {
             ACTION_MENU menu( true, nullptr );
 

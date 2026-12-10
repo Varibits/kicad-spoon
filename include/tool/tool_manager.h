@@ -18,11 +18,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef TOOL_MANAGER_H
@@ -191,6 +187,7 @@ public:
      *
      * @param aAction is the action to be invoked.
      * @param aCommit is the commit object the tool handling the action should add the new edits to
+     * @param aParam
      * @return True if the action was handled immediately
      */
     template<typename T>
@@ -251,7 +248,7 @@ public:
     /**
      * Run the specified action after the current action (coroutine) ends.
      *
-     * @nite The type of the optional parameter must match exactly with the type the consuming
+     * @note The type of the optional parameter must match exactly with the type the consuming
      *       action is expecting, otherwise an assert will occur when reading the parameter.
      *
      * @param aAction is the action to be invoked.
@@ -321,7 +318,7 @@ public:
      */
     TOOL_BASE* FindTool( const std::string& aName ) const;
 
-    /*
+    /**
      * Return the tool of given type or nullptr if there is no such tool registered.
      */
     template<typename T>
@@ -335,7 +332,7 @@ public:
         return nullptr;
     }
 
-    /*
+    /**
      * Return all registered tools.
      */
     std::vector<TOOL_BASE*> Tools() { return m_toolOrder; }
@@ -372,6 +369,33 @@ public:
      * @return true if the event is a managed hotkey
      */
     bool ProcessEvent( const TOOL_EVENT& aEvent );
+
+    /**
+     * Drops every event, action and posted event for its lifetime.  Held while the model is
+     * replaced, because tools keep pointers into the old model until they are reset.
+     */
+    class DISPATCH_BLOCKER
+    {
+    public:
+        explicit DISPATCH_BLOCKER( TOOL_MANAGER* aManager ) :
+                m_manager( aManager )
+        {
+            if( m_manager )
+                m_manager->m_dispatchBlockers++;
+        }
+
+        ~DISPATCH_BLOCKER()
+        {
+            if( m_manager )
+                m_manager->m_dispatchBlockers--;
+        }
+
+        DISPATCH_BLOCKER( const DISPATCH_BLOCKER& ) = delete;
+        DISPATCH_BLOCKER& operator=( const DISPATCH_BLOCKER& ) = delete;
+
+    private:
+        TOOL_MANAGER* m_manager;
+    };
 
     /**
      * Put an event to the event queue to be processed at the end of event processing cycle.
@@ -617,14 +641,14 @@ private:
     bool isActive( TOOL_BASE* aTool ) const;
 
     /**
-     * Save the #VIEW_CONTROLS settings to the tool state object.
+     * Save the #KIGFX::VIEW_CONTROLS settings to the tool state object.
      *
-     * If #VIEW_CONTROLS settings are affected by #TOOL_MANAGER, the original settings are saved.
+     * If #KIGFX::VIEW_CONTROLS settings are affected by #TOOL_MANAGER, the original settings are saved.
      */
     void saveViewControls( TOOL_STATE* aState );
 
     /**
-     * Apply #VIEW_CONTROLS settings stored in a #TOOL_STATE object.
+     * Apply #KIGFX::VIEW_CONTROLS settings stored in a #TOOL_STATE object.
      */
     void applyViewControls( const TOOL_STATE* aState );
 
@@ -634,6 +658,9 @@ private:
      * @return true if a hotkey was handled.
      */
     bool processEvent( const TOOL_EVENT& aEvent );
+
+    /// Return true, after tracing it, if \a aEvent must be dropped because a DISPATCH_BLOCKER lives.
+    bool dropWhileBlocked( const TOOL_EVENT& aEvent ) const;
 
     /**
      * Save the previous active state and sets a new one.
@@ -697,6 +724,9 @@ private:
 
     /// True if the tool manager is shutting down (don't process additional events)
     bool m_shuttingDown;
+
+    /// Number of live DISPATCH_BLOCKERs; nothing is dispatched or queued while non-zero
+    int m_dispatchBlockers;
 };
 
 #endif // TOOL_MANAGER_H

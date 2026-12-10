@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "command_pcb_export_pdf.h"
@@ -143,10 +143,15 @@ int CLI::PCB_EXPORT_PDF_COMMAND::doPerform( KIWAY& aKiway )
     pdfJob->m_filename = m_argInput;
     pdfJob->SetConfiguredOutputPath( m_argOutput );
     pdfJob->m_drawingSheet = m_argDrawingSheet;
-    pdfJob->SetVarOverrides( m_argDefineVars );
 
     if( !m_argVariantNames.empty() )
         pdfJob->m_variant = m_argVariantNames.front();
+
+    std::map<wxString, wxString> varOverrides = pdfJob->GetVarOverrides();
+
+    varOverrides[wxString( "VARIANT" )] = pdfJob->m_variant;
+
+    pdfJob->SetVarOverrides( varOverrides );
 
     if( !wxFile::Exists( pdfJob->m_filename ) )
     {

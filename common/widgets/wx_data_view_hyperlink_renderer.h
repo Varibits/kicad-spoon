@@ -14,8 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef WX_DATA_VIEW_HYPERLINK_RENDERER_H
@@ -43,8 +42,8 @@ public:
     bool   Render( wxRect aCell, wxDC* aDC, int aState ) override;
 
     /// Hit-test aPoint against the link runs of aValue laid out in aCell.
-    bool HitTestRunsForCell( const wxString& aValue, const wxRect& aCell, const wxPoint& aPoint,
-                             wxString* aHref ) const;
+    bool HitTestRunsForCell( const wxString& aValue, const wxDataViewItemAttr& aCellAttr, const wxRect& aCellRect,
+                             const wxPoint& aPoint, wxString* aHref ) const;
 
     struct RUN
     {
@@ -65,7 +64,6 @@ public:
 private:
     wxString         m_value;
     std::vector<RUN> m_runs;
-    wxFont           m_renderFont;
 };
 
 #endif // WX_DATA_VIEW_HYPERLINK_RENDERER_H

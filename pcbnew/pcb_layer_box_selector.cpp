@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "pcb_layer_box_selector.h"
@@ -41,6 +37,7 @@ PCB_LAYER_BOX_SELECTOR::PCB_LAYER_BOX_SELECTOR( wxWindow* parent, wxWindowID id,
         LAYER_BOX_SELECTOR( parent, id, pos, size, n, choices ),
         m_boardFrame( nullptr ),
         m_showNotEnabledBrdlayers( false ),
+        m_allowIndeterminateState( false ),
         m_layerPresentation( std::make_unique<PCB_LAYER_PRESENTATION>( nullptr ) ) // The parent isn't always the frame
 {
 }
@@ -62,8 +59,8 @@ void PCB_LAYER_BOX_SELECTOR::Resync()
 
     const int size = 14;
 
-    LSET show = ( LSET::AllCuMask() | LSET::AllNonCuMask() ) & ~m_layerMaskDisable;
-    LSET activated = getEnabledLayers() & ~m_layerMaskDisable;
+    LSET     show = LSET::AllLayersMask() & ~m_layerMaskDisable;
+    LSET     activated = getEnabledLayers() & ~m_layerMaskDisable;
     wxString layerstatus;
 
     for( PCB_LAYER_ID layerid : show.UIOrder() )
@@ -114,7 +111,9 @@ void PCB_LAYER_BOX_SELECTOR::Resync()
     SetMinSize( wxSize( -1, -1 ) );
     wxSize bestSize = GetBestSize();
 
+#ifdef __WX_MAC__  // Mac widget GetBestSize() already includes icon width
     bestSize.x = GetBestSize().x + size + 10;
+#endif
     SetMinSize( bestSize );
 
     SetSelection( wxNOT_FOUND );

@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef _ALTIUM_PROPS_UTILS_H
@@ -28,13 +24,32 @@
 #include <stdint.h>
 #include <map>
 
+#include <gal/color4d.h>
 #include <wx/string.h>
 
 
 class ALTIUM_PROPS_UTILS
 {
 public:
-    static int32_t ConvertToKicadUnit( const double aValue );
+    /**
+     * Convert a value in Altium's internal unit (0.1 uinch) to KiCad IU, clamped to the
+     * representable range.
+     *
+     * @param aValue
+     * @param aOutOfRange when given, is set true if @p aValue did not fit and the result is a
+     *                    clamp rather than a conversion.  A clamped coordinate names the edge
+     *                    of the int range, not a place on the board, so callers that position
+     *                    geometry must reject it instead of using it.
+     */
+    static int32_t ConvertToKicadUnit( const double aValue, bool* aOutOfRange = nullptr );
+
+    /**
+     * Convert a colour as Altium stores it, the Delphi way round with red in the low byte.
+     *
+     * @param aColor packed colour.
+     * @param aOpacity alpha of the result, which Altium keeps apart from the colour.
+     */
+    static KIGFX::COLOR4D ConvertColor( int aColor, double aOpacity = 1.0 );
 
     static int ReadInt( const std::map<wxString, wxString>& aProps, const wxString& aKey,
                         int aDefault );
@@ -45,8 +60,15 @@ public:
     static bool ReadBool( const std::map<wxString, wxString>& aProps, const wxString& aKey,
                           bool aDefault );
 
+    /**
+     * @param aProps
+     * @param aKey
+     * @param aDefault
+     * @param aOutOfRange is forwarded to ConvertToKicadUnit(); it stays false for a missing or
+     *                    unparseable property, which yields zero rather than a clamp.
+     */
     static int32_t ReadKicadUnit( const std::map<wxString, wxString>& aProps, const wxString& aKey,
-                                  const wxString& aDefault );
+                                  const wxString& aDefault, bool* aOutOfRange = nullptr );
 
     static wxString ReadString( const std::map<wxString, wxString>& aProps, const wxString& aKey,
                                 const wxString& aDefault );

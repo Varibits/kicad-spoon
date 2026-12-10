@@ -15,8 +15,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef KICAD_PROJECT_FILE_H
@@ -24,9 +24,13 @@
 
 #include <common.h> // needed for wxstring hash template
 #include <kiid.h>
+#include <mdw/client/mdw_client_types.h>
 #include <project/board_project_settings.h>
 #include <settings/json_settings.h>
 #include <settings/nested_settings.h>
+#include <template_fieldnames.h>
+
+#include <optional>
 
 class BOARD_DESIGN_SETTINGS;
 class ERC_SETTINGS;
@@ -35,7 +39,6 @@ class COMPONENT_CLASS_SETTINGS;
 class TUNING_PROFILES;
 class LAYER_PAIR_SETTINGS;
 class SCHEMATIC_SETTINGS;
-class TEMPLATES;
 
 /**
  * For files like sheets and boards, a pair of that object KIID and display name
@@ -80,6 +83,7 @@ enum LAST_PATH_TYPE : unsigned int
     LAST_PATH_VRML,
     LAST_PATH_SPECCTRADSN,
     LAST_PATH_PLOT,
+    LAST_PATH_STEP,
 
     LAST_PATH_SIZE
 };
@@ -105,13 +109,26 @@ public:
 
     bool LoadFromFile( const wxString& aDirectory = "" ) override;
 
+    bool Store() override;
+
     bool SaveToFile( const wxString& aDirectory = "", bool aForce = false ) override;
+
+    /**
+     * Serialize to the bytes SaveToFile would write, without touching the file.
+     * @return the document, or an empty string on error
+     */
+    std::string SerializeToString();
 
     bool SaveAs( const wxString& aDirectory, const wxString& aFile );
 
     void SetProject( PROJECT* aProject )
     {
         m_project = aProject;
+    }
+
+    const PROJECT* GetOwningProject() const override
+    {
+        return m_project;
     }
 
     std::vector<FILE_INFO_PAIR>& GetSheets()
@@ -133,6 +150,12 @@ public:
     {
         return m_topLevelSheets;
     }
+
+    /// True when the last read of the file replaced a top-level sheet list held from before it
+    bool TopLevelSheetsChangedOnLoad() const { return m_topLevelSheetsChanged; }
+
+    /// Settle a changed list once the schematic has been loaded from it
+    void AcknowledgeTopLevelSheetChange() { m_topLevelSheetsChanged = false; }
 
     std::shared_ptr<NET_SETTINGS>& NetSettings()
     {
@@ -175,6 +198,9 @@ public:
 
     std::map<wxString, wxString> m_TextVars;
 
+    /// Project and global field name templates shared by project editors.
+    TEMPLATES m_TemplateFieldNames;
+
     /**
      * Eeschema params
      */
@@ -193,6 +219,9 @@ public:
     /// Bus alias definitions for the schematic project
     std::map<wxString, std::vector<wxString>> m_BusAliases;
 
+    /// An explicit alias table was loaded or set, including a deliberately empty table.
+    bool m_BusAliasesDefined = false;
+
     /**
      * CvPcb params
      */
@@ -207,6 +236,29 @@ public:
     /// Drawing sheet file
     wxString m_BoardDrawingSheetFile;
 
+    /// The Managed Design Workspace binding, if this project is bound. These are
+    /// parsed and round-tripped even when the framework is disabled, so the
+    /// (workspace ...) section is never dropped from .kicad_pro.
+    wxString m_WorkspaceBackend;
+    wxString m_WorkspaceId;
+    wxString m_WorkspaceBinding;
+
+    MDW_PROJECT_BINDING WorkspaceBinding() const
+    {
+        return { m_WorkspaceBackend, m_WorkspaceId, m_WorkspaceBinding };
+    }
+
+    void SetWorkspaceBinding( const MDW_PROJECT_BINDING& aBinding )
+    {
+        m_WorkspaceBackend = aBinding.backend_id;
+        m_WorkspaceId = aBinding.workspace_id;
+        m_WorkspaceBinding = aBinding.binding;
+    }
+
+    /// The library sources the project's libraries come from. Locators never carry credentials, and an
+    /// entry without a backend or locator, or naming one already listed, is dropped on load.
+    std::vector<MDW_LIBRARY_REQUIREMENT> m_WorkspaceLibrarySources;
+
     /// Recent queries for Find by Properties dialog
     std::vector<wxString> m_FindByPropertiesQueries;
 
@@ -216,9 +268,9 @@ public:
     /**
      * Board design settings for this project's board.  This will be initialized by PcbNew after
      * loading a board so that BOARD_DESIGN_SETTINGS doesn't need to live in common for now.
-     * Owned by the BOARD; may be null if a board isn't loaded: be careful
+     * May be null if a board isn't loaded: be careful.
      */
-    BOARD_DESIGN_SETTINGS* m_BoardSettings;
+    std::shared_ptr<BOARD_DESIGN_SETTINGS> m_BoardSettings;
 
     /**
      * Net settings for this project (owned here)
@@ -248,6 +300,8 @@ public:
 
     struct IP2581_BOM             m_IP2581Bom;      /// IPC-2581 BOM settings
 
+    IDF_EXPORT_SETTINGS           m_IdfExportSettings;
+
 private:
     /**
      * Schema version 2: Bump for KiCad 9 layer numbering changes.
@@ -260,6 +314,9 @@ private:
      * Schema version 3: move layer presets to use named render layers.
      */
     bool migrateSchema2To3();
+
+    /// Schema version 4 distinguishes explicit empty alias tables from older default writes.
+    bool migrateSchema3To4();
 
     /// An list of schematic sheets in this project
     std::vector<FILE_INFO_PAIR> m_sheets;
@@ -274,6 +331,7 @@ private:
     PROJECT* m_project;
 
     bool m_wasMigrated;
+    bool m_topLevelSheetsChanged;
 };
 
 // Specializations to allow directly reading/writing FILE_INFO_PAIRs from JSON

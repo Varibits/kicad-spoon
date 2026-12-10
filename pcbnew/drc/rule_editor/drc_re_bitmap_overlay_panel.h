@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef DRC_RE_BITMAP_OVERLAY_PANEL_H
@@ -26,6 +22,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <wx/bitmap.h>
@@ -84,10 +81,22 @@ public:
      * Show an error indicator on the specified field.
      *
      * @param aFieldId The string identifier of the field to highlight.
+     * @param aMessage The reason the field is invalid, shown as the icon's tooltip.
      */
-    void ShowFieldError( const wxString& aFieldId );
+    void ShowFieldError( const wxString& aFieldId, const wxString& aMessage );
 
 protected:
+    /**
+     * Position a control on the bitmap overlay.
+     *
+     * @param aId String identifier for this field (used for error display and lookup).
+     * @param aPosition Position specification in 1x bitmap coordinates.
+     * @param aControl The control to use
+     * @return Pointer to the created field wrapper.
+     */
+    template <typename T>
+    DRC_RE_OVERLAY_FIELD* AddControl( const wxString& aId, const DRC_RE_FIELD_POSITION& aPosition, T* aControl );
+
     /**
      * Create and position a field control on the bitmap overlay.
      *
@@ -119,6 +128,7 @@ protected:
 
     /**
      * Create and position a checkbox control on the bitmap overlay.
+     * Checkbox label is set to label text specified in aPosition
      *
      * @param aId String identifier for this checkbox.
      * @param aPosition Position specification in 1x bitmap coordinates.
@@ -137,6 +147,12 @@ protected:
     void PositionFields();
 
     /**
+     * Asks for a panel taller than its illustration.  The height is kept in DIP so it follows
+     * the display the panel is shown on.
+     */
+    void SetMinimumHeightDIP( int aHeight ) { m_minHeightDIP = aHeight; }
+
+    /**
      * Apply transparent styling to a field control.
      *
      * @param aControl The control to style.
@@ -147,6 +163,10 @@ private:
     void OnPaint( wxPaintEvent& aEvent );
     void OnDPIChanged( wxDPIChangedEvent& aEvent );
     void OnThemeChange( wxSysColourChangedEvent& aEvent );
+
+    wxColour pageBackground() const;
+
+    std::optional<int> roomBeforeNextField( const DRC_RE_OVERLAY_FIELD* aField ) const;
     void OnFieldFocus( wxFocusEvent& aEvent );
     void OnFieldBlur( wxFocusEvent& aEvent );
 
@@ -157,48 +177,71 @@ private:
      */
     void PositionLabel( DRC_RE_OVERLAY_FIELD* aField );
 
+    /**
+     * Position a prefix label to the left of its field control.
+     *
+     * @param aField The overlay field containing the prefix label to position.
+     */
+    void PositionPrefixLabel( DRC_RE_OVERLAY_FIELD* aField );
+
 protected:
     wxBitmap                                        m_bitmap;       ///< Current background bitmap
     BITMAPS                                         m_bitmapId;     ///< BITMAPS enum value
-    wxSize                                          m_baseBitmapSize; ///< Bitmap size at 1x scale
+    wxSize                                          m_logicalBitmapSize; ///< Bitmap size in logical pixels
+    int                                             m_minHeightDIP = 0;  ///< Height a subclass asks for, in DIP
+
     std::vector<std::unique_ptr<DRC_RE_OVERLAY_FIELD>> m_fields;    ///< All overlay fields
     std::map<wxString, DRC_RE_OVERLAY_FIELD*>       m_fieldIdMap;   ///< Field ID to field lookup
 };
 
 
 template <typename T>
-DRC_RE_OVERLAY_FIELD* DRC_RE_BITMAP_OVERLAY_PANEL::AddField( const wxString& aId,
-                                                             const DRC_RE_FIELD_POSITION& aPosition,
-                                                             long aStyle )
+DRC_RE_OVERLAY_FIELD* DRC_RE_BITMAP_OVERLAY_PANEL::AddControl( const wxString&              aId,
+                                                               const DRC_RE_FIELD_POSITION& aPosition, T* aControl )
 {
-    // Create the control
-    T* control = new T( this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, aStyle );
-
     // Create the overlay field wrapper
-    auto field = std::make_unique<DRC_RE_OVERLAY_FIELD>( this, aId, control, aPosition );
+    auto                  field = std::make_unique<DRC_RE_OVERLAY_FIELD>( this, aId, aControl, aPosition );
     DRC_RE_OVERLAY_FIELD* fieldPtr = field.get();
 
     // Set up styling
-    SetupFieldStyling( control );
+    SetupFieldStyling( aControl );
 
-    // Position the field
-    wxPoint pos( aPosition.xStart, aPosition.yTop );
-    int width = aPosition.xEnd - aPosition.xStart + DRC_RE_OVERLAY_WE;
-    wxSize size( width, control->GetBestSize().GetHeight() );
-    control->SetPosition( pos );
-    control->SetSize( size );
+    if( !aPosition.tooltipText.IsEmpty() )
+        aControl->SetToolTip( aPosition.tooltipText );
 
-    // Create label if specified
-    fieldPtr->CreateLabel();
+    // Position the field (yCenter is vertical mid-point of the control)
+    int     height = aControl->GetBestSize().GetHeight();
+    int     width = aPosition.xEnd - aPosition.xStart;
+    wxPoint pos( aPosition.xStart, aPosition.yCenter - ( height + 1 ) / 2 );
+    wxSize  size( width, height );
+    aControl->SetPosition( pos );
+    aControl->SetSize( size );
+
+    // Create labels if specified
+    fieldPtr->CreateLabels();
 
     if( fieldPtr->HasLabel() )
         PositionLabel( fieldPtr );
+
+    if( fieldPtr->HasPrefixLabel() )
+        PositionPrefixLabel( fieldPtr );
 
     // Store in collections
     m_fieldIdMap[aId] = fieldPtr;
     m_fields.push_back( std::move( field ) );
 
     return fieldPtr;
+}
+
+
+template <typename T>
+DRC_RE_OVERLAY_FIELD* DRC_RE_BITMAP_OVERLAY_PANEL::AddField( const wxString&              aId,
+                                                             const DRC_RE_FIELD_POSITION& aPosition, long aStyle )
+{
+    // Create the control
+    T* control = new T( this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, aStyle );
+
+    return AddControl( aId, aPosition, control );
 }
 
 

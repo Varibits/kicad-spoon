@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
@@ -40,7 +36,9 @@ PANEL_SETUP_TUNING_PROFILE_INFO::PANEL_SETUP_TUNING_PROFILE_INFO( wxWindow*     
         PANEL_SETUP_TUNING_PROFILE_INFO_BASE( aParentWindow, wxID_ANY, wxPoint( -1000, -1000 ) ),
         m_parentPanel( parentPanel ),
         m_viaPropagationUnits( parentPanel->m_frame, m_viaPropagationSpeedLabel, m_viaPropagationSpeed,
-                               m_viaPropSpeedUnits )
+                               m_viaPropSpeedUnits ),
+        m_netchainBridgePropagationUnits( parentPanel->m_frame, m_netChainBridgePropagationSpeedLabel,
+                                          m_netChainBridgePropagationSpeed, m_netChainBridgePropSpeedUnits )
 {
     Freeze();
     initPanel();
@@ -51,9 +49,15 @@ PANEL_SETUP_TUNING_PROFILE_INFO::PANEL_SETUP_TUNING_PROFILE_INFO( wxWindow*     
 void PANEL_SETUP_TUNING_PROFILE_INFO::initPanel()
 {
     if( EDA_UNIT_UTILS::IsImperialUnit( m_parentPanel->m_unitsProvider->GetUserUnits() ) )
+    {
         m_viaPropagationUnits.SetUnits( EDA_UNITS::PS_PER_INCH );
+        m_netchainBridgePropagationUnits.SetUnits( EDA_UNITS::PS_PER_INCH );
+    }
     else
+    {
         m_viaPropagationUnits.SetUnits( EDA_UNITS::PS_PER_CM );
+        m_netchainBridgePropagationUnits.SetUnits( EDA_UNITS::PS_PER_CM );
+    }
 
     m_viaPropagationUnits.SetDataType( EDA_DATA_TYPE::LENGTH_DELAY );
 
@@ -66,6 +70,7 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::initPanel()
     m_frequencyUnits->SetMinSize( wxSize( x, -1 ) );
 
     m_viaPropagationUnits.SetValue( 0 );
+    m_netchainBridgePropagationUnits.SetValue( 0 );
 
     m_addTrackPropogationLayer->SetBitmap( KiBitmapBundle( BITMAPS::small_plus ) );
     m_deleteTrackPropogationLayer->SetBitmap( KiBitmapBundle( BITMAPS::small_trash ) );
@@ -162,12 +167,14 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::LoadProfile( const TUNING_PROFILE& aProfil
     BOARD* board = m_parentPanel->m_board;
 
     m_name->SetValue( aProfile.m_ProfileName );
+    m_lastSyncedName = aProfile.m_ProfileName;
     m_type->SetSelection( static_cast<int>( aProfile.m_Type ) );
     onChangeProfileType( aProfile.m_Type );
     m_targetImpedance->SetValue( wxString::FromDouble( aProfile.m_TargetImpedance ) );
     m_enableDelayTuning->SetValue( aProfile.m_EnableTimeDomainTuning );
     m_modelSolderMask->SetValue( aProfile.m_ModelSolderMask );
     m_viaPropagationUnits.SetValue( aProfile.m_ViaPropagationDelay );
+    m_netchainBridgePropagationUnits.SetValue( aProfile.m_NetChainBridgePropagationDelay );
 
     double frequency = aProfile.m_Frequency;
 
@@ -242,6 +249,7 @@ TUNING_PROFILE PANEL_SETUP_TUNING_PROFILE_INFO::GetProfile() const
     profile.m_EnableTimeDomainTuning = m_enableDelayTuning->GetValue();
     profile.m_ModelSolderMask = m_modelSolderMask->GetValue();
     profile.m_ViaPropagationDelay = m_viaPropagationUnits.GetIntValue();
+    profile.m_NetChainBridgePropagationDelay = m_netchainBridgePropagationUnits.GetIntValue();
 
     double targetImpedance = 0.0;
 
@@ -724,6 +732,10 @@ PANEL_SETUP_TUNING_PROFILE_INFO::DIELECTRIC_INFO PANEL_SETUP_TUNING_PROFILE_INFO
         }
     }
 
+    // No matching dielectric layers or zero total thickness leaves nothing to average
+    if( totalHeight <= 0.0 )
+        return { 0.0, 0.0, 0.0 };
+
     e_r = e_r / totalHeight;
     lossTangent = lossTangent / totalHeight;
     totalHeight /= 1000.0; // Convert from mm to m
@@ -908,6 +920,21 @@ bool PANEL_SETUP_TUNING_PROFILE_INFO::ValidateProfile( const size_t aPageIndex )
         const wxString msg = _( "Tuning profile must have a name" );
         PAGED_DIALOG::GetDialog( m_parentPanel )->SetError( msg, this, m_name );
         return false;
+    }
+
+    for( size_t i = 0; i < m_parentPanel->m_tuningProfiles->GetPageCount(); ++i )
+    {
+        const auto* otherProfile =
+                static_cast<PANEL_SETUP_TUNING_PROFILE_INFO*>( m_parentPanel->m_tuningProfiles->GetPage( i ) );
+
+        if( otherProfile != this && otherProfile->GetProfileName() == m_name->GetValue() )
+        {
+            m_parentPanel->m_tuningProfiles->SetSelection( aPageIndex );
+
+            const wxString msg = _( "Tuning profile name already in use" );
+            PAGED_DIALOG::GetDialog( m_parentPanel )->SetError( msg, this, m_name );
+            return false;
+        }
     }
 
     std::set<wxString> layerNames;

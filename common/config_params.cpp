@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
@@ -33,7 +29,7 @@
 void wxConfigLoadParams( wxConfigBase* aCfg, const std::vector<std::unique_ptr<PARAM_CFG>>& aList,
                          const wxString& aGroup )
 {
-    wxASSERT( aCfg );
+    wxCHECK2( aCfg, return );
 
     for( const auto& param : aList )
     {
@@ -52,7 +48,7 @@ void wxConfigLoadParams( wxConfigBase* aCfg, const std::vector<std::unique_ptr<P
 
 void wxConfigLoadSetups( wxConfigBase* aCfg, const std::vector<std::unique_ptr<PARAM_CFG>>& aList )
 {
-    wxASSERT( aCfg );
+    wxCHECK2( aCfg, return );
 
     for( const auto& param : aList )
     {
@@ -67,7 +63,7 @@ void wxConfigLoadSetups( wxConfigBase* aCfg, const std::vector<std::unique_ptr<P
 void wxConfigSaveParams( wxConfigBase* aCfg, const std::vector<std::unique_ptr<PARAM_CFG>>& aList,
                          const wxString& aGroup )
 {
-    wxASSERT( aCfg );
+    wxCHECK2( aCfg, return );
 
     for( const auto& param : aList )
     {
@@ -94,7 +90,7 @@ void wxConfigSaveParams( wxConfigBase* aCfg, const std::vector<std::unique_ptr<P
 
 void wxConfigSaveSetups( wxConfigBase* aCfg, const std::vector<std::unique_ptr<PARAM_CFG>>& aList )
 {
-    wxASSERT( aCfg );
+    wxCHECK2( aCfg, return );
 
     for( const auto& param : aList )
     {

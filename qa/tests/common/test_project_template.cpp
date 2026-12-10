@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -26,14 +22,18 @@
  * Tests for PROJECT_TEMPLATE class.
  */
 
+#include <qa_utils/file_utils.h>
 #include <qa_utils/wx_utils/unit_test_utils.h>
 #include <project_template.h>
+#include <settings/settings_manager.h>
 
 #include <wx/dir.h>
 #include <wx/filename.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -43,6 +43,7 @@ class PROJECT_TEMPLATE_TEST_FIXTURE
 public:
     PROJECT_TEMPLATE_TEST_FIXTURE()
     {
+        m_originalDir = fs::current_path();
         m_tempDir = fs::temp_directory_path() / "kicad_template_test";
         fs::remove_all( m_tempDir );
         fs::create_directories( m_tempDir );
@@ -50,6 +51,7 @@ public:
 
     ~PROJECT_TEMPLATE_TEST_FIXTURE()
     {
+        fs::current_path( m_originalDir );
         fs::remove_all( m_tempDir );
     }
 
@@ -82,6 +84,7 @@ public:
         }
     }
 
+    fs::path m_originalDir;
     fs::path m_tempDir;
 };
 
@@ -101,11 +104,11 @@ BOOST_AUTO_TEST_CASE( DirectoriesRenamedCorrectly )
     fs::path destPath = m_tempDir / "myproject";
     fs::create_directories( destPath );
 
-    PROJECT_TEMPLATE tmpl( wxString::FromUTF8( templatePath.string() ) );
+    PROJECT_TEMPLATE tmpl( FromFsPath( templatePath ) );
 
     // GetDestinationFiles expects a wxFileName with the project file path
     wxFileName newProjectPath;
-    newProjectPath.SetPath( wxString::FromUTF8( destPath.string() ) );
+    newProjectPath.SetPath( FromFsPath( destPath ) );
     newProjectPath.SetName( wxS( "myproject" ) );
     newProjectPath.SetExt( wxS( "kicad_pro" ) );
 
@@ -151,11 +154,11 @@ BOOST_AUTO_TEST_CASE( CreateProjectRenamesDirectories )
     fs::path destPath = m_tempDir / "newproject";
     fs::create_directories( destPath );
 
-    PROJECT_TEMPLATE tmpl( wxString::FromUTF8( templatePath.string() ) );
+    PROJECT_TEMPLATE tmpl( FromFsPath( templatePath ) );
 
     // CreateProject expects a wxFileName with the project file path (including extension)
     wxFileName newProjectPath;
-    newProjectPath.SetPath( wxString::FromUTF8( destPath.string() ) );
+    newProjectPath.SetPath( FromFsPath( destPath ) );
     newProjectPath.SetName( wxS( "newproject" ) );
     newProjectPath.SetExt( wxS( "kicad_pro" ) );
 
@@ -183,11 +186,11 @@ BOOST_AUTO_TEST_CASE( ExactMatchDirectoryRenamed )
     fs::path destPath = m_tempDir / "finalproject";
     fs::create_directories( destPath );
 
-    PROJECT_TEMPLATE tmpl( wxString::FromUTF8( templatePath.string() ) );
+    PROJECT_TEMPLATE tmpl( FromFsPath( templatePath ) );
 
     // GetDestinationFiles expects a wxFileName with the project file path
     wxFileName newProjectPath;
-    newProjectPath.SetPath( wxString::FromUTF8( destPath.string() ) );
+    newProjectPath.SetPath( FromFsPath( destPath ) );
     newProjectPath.SetName( wxS( "finalproject" ) );
     newProjectPath.SetExt( wxS( "kicad_pro" ) );
 
@@ -230,7 +233,7 @@ BOOST_AUTO_TEST_CASE( TemplateWithoutMetaDirSetsErrorTitle )
     f << "{}";
     f.close();
 
-    PROJECT_TEMPLATE tmpl( wxString::FromUTF8( noMetaPath.string() ) );
+    PROJECT_TEMPLATE tmpl( FromFsPath( noMetaPath ) );
 
     wxString* title = tmpl.GetTitle();
     BOOST_REQUIRE( title != nullptr );
@@ -253,12 +256,189 @@ BOOST_AUTO_TEST_CASE( TemplateWithMetaDirButNoInfoHtml )
     f << "{}";
     f.close();
 
-    PROJECT_TEMPLATE tmpl( wxString::FromUTF8( tmplPath.string() ) );
+    PROJECT_TEMPLATE tmpl( FromFsPath( tmplPath ) );
 
     wxString* title = tmpl.GetTitle();
     BOOST_REQUIRE( title != nullptr );
     BOOST_CHECK_MESSAGE( !title->IsEmpty(),
                          "Template with meta dir but no info.html should have an error title" );
+}
+
+
+// Regression test for https://gitlab.com/kicad/code/kicad/-/issues/24343
+// EnsureDefaultProjectTemplate must seed the built-in "default" template under the given base
+// directory and yield a directory that PROJECT_TEMPLATE can load as a valid template.
+BOOST_AUTO_TEST_CASE( EnsureDefaultTemplateSeedsBaseDir )
+{
+    wxString   baseDir = FromFsPath( m_tempDir / "default_seed" );
+    wxFileName seeded = EnsureDefaultProjectTemplate( baseDir );
+
+    BOOST_REQUIRE_MESSAGE( seeded.IsOk(), "Seeding the default template should succeed" );
+
+    // The default template must live directly under the requested base directory, not somewhere
+    // derived from an environment variable.
+    fs::path expected = m_tempDir / "default_seed" / "default";
+    BOOST_CHECK( fs::exists( expected ) );
+    BOOST_CHECK( fs::exists( expected / "meta" / "info.html" ) );
+    BOOST_CHECK( fs::exists( expected / "default.kicad_pro" ) );
+
+    // PROJECT_TEMPLATE must recognize the seeded directory as a valid template (meta dir and
+    // info.html present, so no error is reported).
+    PROJECT_TEMPLATE tmpl( seeded.GetPath() );
+
+    BOOST_CHECK_MESSAGE( tmpl.GetError().IsEmpty(),
+                         "Seeded default template should load without error: " + tmpl.GetError() );
+
+    wxString* title = tmpl.GetTitle();
+
+    BOOST_REQUIRE( title != nullptr );
+    BOOST_CHECK( !title->IsEmpty() );
+}
+
+
+BOOST_AUTO_TEST_CASE( ProjectCreatedFromDefaultTemplateLoads )
+{
+    wxString   baseDir = FromFsPath( m_tempDir / "default_load" );
+    wxFileName seeded = EnsureDefaultProjectTemplate( baseDir );
+
+    BOOST_REQUIRE( seeded.IsOk() );
+
+    fs::path destPath = m_tempDir / "fromdefault";
+    fs::create_directories( destPath );
+
+    PROJECT_TEMPLATE tmpl( seeded.GetPath() );
+
+    wxFileName newProjectPath;
+    newProjectPath.SetPath( FromFsPath( destPath ) );
+    newProjectPath.SetName( wxS( "fromdefault" ) );
+    newProjectPath.SetExt( wxS( "kicad_pro" ) );
+
+    wxString errorMsg;
+
+    BOOST_REQUIRE_MESSAGE( tmpl.CreateProject( newProjectPath, &errorMsg ),
+                           "CreateProject should succeed: " + errorMsg.ToStdString() );
+
+    SETTINGS_MANAGER mgr;
+
+    BOOST_CHECK_MESSAGE( mgr.LoadProject( newProjectPath.GetFullPath() ),
+                         "A project made from the default template must load" );
+}
+
+
+// An empty base directory must not create anything and must report failure.
+BOOST_AUTO_TEST_CASE( EnsureDefaultTemplateRejectsEmptyBaseDir )
+{
+    wxFileName seeded = EnsureDefaultProjectTemplate( wxEmptyString );
+
+    BOOST_CHECK( !seeded.IsOk() );
+}
+
+
+// Calling EnsureDefaultProjectTemplate twice must be idempotent and not clobber existing content.
+BOOST_AUTO_TEST_CASE( EnsureDefaultTemplateIsIdempotent )
+{
+    wxString baseDir = FromFsPath( m_tempDir / "default_idempotent" );
+
+    wxFileName first = EnsureDefaultProjectTemplate( baseDir );
+    BOOST_REQUIRE( first.IsOk() );
+
+    // Overwrite the project file with custom content to verify it survives a second call.
+    fs::path proFile = m_tempDir / "default_idempotent" / "default" / "default.kicad_pro";
+    {
+        std::ofstream f( proFile.string() );
+        f << "{\"custom\":true}";
+    }
+
+    wxFileName second = EnsureDefaultProjectTemplate( baseDir );
+    BOOST_REQUIRE( second.IsOk() );
+    BOOST_CHECK_EQUAL( first.GetPath(), second.GetPath() );
+
+    std::ifstream     in( proFile.string() );
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+
+    BOOST_CHECK_EQUAL( buffer.str(), std::string( "{\"custom\":true}" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( ReadOnlyTemplateProducesWritableProject )
+{
+    CreateTemplateStructure( "rotemplate", { "rotemplate-lib" },
+                             { "rotemplate.kicad_pro", "rotemplate.kicad_sch", "rotemplate-lib/component.kicad_sym" } );
+
+    fs::path templatePath = m_tempDir / "rotemplate";
+    fs::path destPath = m_tempDir / "rwproject";
+    fs::create_directories( destPath );
+
+    const std::vector<fs::path> templateFiles = { templatePath / "rotemplate.kicad_pro",
+                                                  templatePath / "rotemplate.kicad_sch",
+                                                  templatePath / "rotemplate-lib" / "component.kicad_sym" };
+
+    for( const fs::path& file : templateFiles )
+    {
+        fs::permissions( file, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                         fs::perm_options::remove );
+    }
+
+    PROJECT_TEMPLATE tmpl( FromFsPath( templatePath ) );
+
+    wxFileName newProjectPath;
+    newProjectPath.SetPath( FromFsPath( destPath ) );
+    newProjectPath.SetName( wxS( "rwproject" ) );
+    newProjectPath.SetExt( wxS( "kicad_pro" ) );
+
+    wxString errorMsg;
+    bool     created = tmpl.CreateProject( newProjectPath, &errorMsg );
+
+    // Restore write permission before asserting, so that a failed assertion still leaves the
+    // fixture able to remove the temporary directory.
+    for( const fs::path& file : templateFiles )
+        fs::permissions( file, fs::perms::owner_write, fs::perm_options::add );
+
+    BOOST_REQUIRE_MESSAGE( created, "CreateProject failed: " + errorMsg.ToStdString() );
+
+    const std::vector<fs::path> projectFiles = { destPath / "rwproject.kicad_pro", destPath / "rwproject.kicad_sch",
+                                                 destPath / "rwproject-lib" / "component.kicad_sym" };
+
+    for( const fs::path& file : projectFiles )
+    {
+        wxFileName fn( FromFsPath( file ) );
+
+        BOOST_REQUIRE_MESSAGE( fn.FileExists(), file.string() + " was not created" );
+        BOOST_CHECK_MESSAGE( fn.IsFileWritable(), file.string() + " is read only" );
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE( PinnedTemplatesSortFirst )
+{
+    struct ENTRY
+    {
+        wxString title;
+        bool     pinned;
+    };
+
+    std::vector<ENTRY> entries = { { wxS( "STM32F407" ), false },
+                                   { wxS( "Default" ), false },
+                                   { wxS( "Motor_Driver" ), true },
+                                   { wxS( "Arduino_Mega" ), false },
+                                   { wxS( "amplifier" ), true } };
+
+    std::sort( entries.begin(), entries.end(),
+               []( const ENTRY& a, const ENTRY& b )
+               {
+                   return TemplateListLess( a.title, a.pinned, b.title, b.pinned );
+               } );
+
+    std::vector<wxString> titles;
+
+    for( const ENTRY& entry : entries )
+        titles.push_back( entry.title );
+
+    const std::vector<wxString> expected = { wxS( "amplifier" ), wxS( "Motor_Driver" ), wxS( "Default" ),
+                                             wxS( "Arduino_Mega" ), wxS( "STM32F407" ) };
+
+    BOOST_CHECK( titles == expected );
 }
 
 

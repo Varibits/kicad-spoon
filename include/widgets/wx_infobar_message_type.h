@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef WX_INFOBAR_MESSAGE_TYPE_H
@@ -29,7 +29,8 @@ enum class INFOBAR_MESSAGE_TYPE
     GENERIC,          ///< GENERIC Are messages that do not have special handling
     OUTDATED_SAVE,    ///< OUTDATED_SAVE Messages that should be cleared on save
     DRC_RULES_ERROR,
-    DRC_VIOLATION
+    DRC_VIOLATION,
+    TEAM_LIBRARIES    ///< What the project's team libraries still need before they resolve
 };
 
 #endif // WX_INFOBAR_MESSAGE_TYPE_H

@@ -13,13 +13,14 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
 
 #include <memory>
+#include <vector>
 #include <widgets/paged_dialog.h>
 
 class SCH_EDIT_FRAME;
@@ -44,6 +45,8 @@ protected:
     void onPageChanged( wxBookCtrlEvent& aEvent ) override;
     void onAuxiliaryAction( wxCommandEvent& aEvent ) override;
 
+    void AppendSearchTerms( size_t aPage, std::vector<wxString>& aTerms ) const override;
+
 protected:
     SCH_EDIT_FRAME*           m_frame;
 
@@ -57,6 +60,7 @@ protected:
     size_t                    m_busesPage;
     size_t                    m_netChainsPage;
     size_t                    m_textVarsPage;
+    size_t                    m_symbolParityPage;
     size_t                    m_severitiesPage;
     size_t                    m_netclassesPage;
     size_t                    m_embeddedFilesPage;

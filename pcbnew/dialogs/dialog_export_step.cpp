@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "dialog_export_step.h"
@@ -27,22 +23,21 @@
 
 #include <wx/log.h>
 #include <wx/stdpaths.h>
-#include <wx/process.h>
+#include <wx/filefn.h>
 #include <wx/string.h>
-#include <wx/filedlg.h>
 #include <kiplatform/ui.h>
-
 #include <pgm_base.h>
 #include <settings/common_settings.h>
 #include <board.h>
 #include <confirm.h>
 #include <kidialog.h>
-#include <widgets/std_bitmap_button.h>
+#include <widgets/wx_filepickerctrl.h>
 #include <footprint.h>
 #include <kiface_base.h>
 #include <locale_io.h>
 #include <math/vector3.h>
 #include <pcb_edit_frame.h>
+#include <pcb_io/pcb_io_mgr.h>
 #include <tools/board_editor_control.h>
 #include <project/project_file.h> // LAST_PATH_TYPE
 #include <reporter.h>
@@ -50,10 +45,10 @@
 #include <trace_helpers.h>
 #include <widgets/text_ctrl_eval.h>
 #include <wildcards_and_files_ext.h>
-#include <filename_resolver.h>
 #include <core/map_helpers.h>
 #include <settings/settings_manager.h>
 #include <jobs/job_export_pcb_3d.h>
+#include <paths.h>
 
 
 // Maps m_choiceFormat selection to extension (and kicad-cli command)
@@ -111,16 +106,51 @@ DIALOG_EXPORT_STEP::DIALOG_EXPORT_STEP( PCB_EDIT_FRAME* aEditFrame, wxWindow* aP
 {
     if( !m_job )
     {
-        m_browseButton->SetBitmap( KiBitmapBundle( BITMAPS::small_folder ) );
         SetupStandardButtons( { { wxID_OK,     _( "Export" ) },
                                 { wxID_CANCEL, _( "Close" )  } } );
+
+        m_outputFilePicker->SetupPathHandlers(
+                [&]( const wxString& aRawPath )
+                {
+                    std::function<bool( wxString* )> textResolver =
+                            [&]( wxString* token ) -> bool
+                            {
+                                return m_editFrame->GetBoard()->ResolveTextVar( token, 0 );
+                            };
+
+                    return ExpandPathVariables( aRawPath, &Prj(), &textResolver );
+                },
+                Prj().GetProjectPath() );
+
+        wxString filter = _( "STEP files" )
+                          + AddFileExtListToFilter( { FILEEXT::StepFileExtension, FILEEXT::StepFileAbrvExtension } )
+                          + "|" + _( "Binary glTF files" )
+                          + AddFileExtListToFilter( { FILEEXT::GltfBinaryFileExtension } )
+                          + "|" + _( "XAO files" )
+                          + AddFileExtListToFilter( { FILEEXT::XaoFileExtension} )
+                          + "|" + _( "BREP (OCCT) files" )
+                          + AddFileExtListToFilter( { FILEEXT::BrepFileExtension } )
+                          + "|" + _( "PLY files" )
+                          + AddFileExtListToFilter( { FILEEXT::PlyFileExtension} )
+                          + "|" + _( "STL files" )
+                          + AddFileExtListToFilter( { FILEEXT::StlFileExtension} )
+                          + "|" + _( "Universal 3D files" )
+                          + AddFileExtListToFilter( { FILEEXT::U3DFileExtension} )
+                          + "|" + _( "PDF files" )
+                          + AddFileExtListToFilter( { FILEEXT::PdfFileExtension} );
+
+        m_outputFilePicker->SetWildcard( filter );
     }
     else
     {
         SetTitle( m_job->GetSettingsDialogTitle() );
 
-        m_browseButton->Hide();
+        m_outputFilePicker->HideBrowseButton();
         SetupStandardButtons();
+
+        // Every control here belongs to the job, so the global control-state cache must not
+        // supply values for one job that were left behind by another
+        OptOut( this );
     }
 
     // DIALOG_SHIM needs a unique hash_key because classname will be the same for both job and
@@ -181,12 +211,16 @@ bool DIALOG_EXPORT_STEP::TransferDataToWindow()
 {
     if( !m_job )
     {
-        if( m_outputFileName->GetValue().IsEmpty() )
+        wxString lastPath = m_editFrame->GetLastPath( LAST_PATH_STEP );
+
+        if( lastPath.IsEmpty() )
         {
             wxFileName brdFile( m_editFrame->GetBoard()->GetFileName() );
             brdFile.SetExt( wxT( "step" ) );
-            m_outputFileName->SetValue( brdFile.GetFullPath() );
+            lastPath = brdFile.GetFullPath();
         }
+
+        m_outputFilePicker->SetPath( lastPath );
 
         wxString currentVariant = m_editFrame->GetBoard()->GetCurrentVariant();
 
@@ -197,11 +231,6 @@ bool DIALOG_EXPORT_STEP::TransferDataToWindow()
             if( idx != wxNOT_FOUND )
                 m_choiceVariant->SetSelection( idx );
         }
-
-        wxFileName fn = m_outputFileName->GetValue();
-
-        if( auto formatChoice = get_opt( c_formatExtToChoice, fn.GetExt().Lower() ) )
-           m_choiceFormat->SetSelection( *formatChoice );
     }
     else
     {
@@ -216,8 +245,8 @@ bool DIALOG_EXPORT_STEP::TransferDataToWindow()
         else if( m_job->m_3dparams.m_UsePcbCenterOrigin )
             m_rbBoardCenterOrigin->SetValue( true );
 
-        m_originX.SetValue( pcbIUScale.mmToIU( m_job->m_3dparams.m_Origin.x ) );
-        m_originY.SetValue( pcbIUScale.mmToIU( m_job->m_3dparams.m_Origin.y ) );
+        m_originX.SetValue( KiROUND( m_job->m_3dparams.m_Origin.x ) );
+        m_originY.SetValue( KiROUND( m_job->m_3dparams.m_Origin.y ) );
 
         m_txtNetFilter->SetValue( m_job->m_3dparams.m_NetFilter );
         m_cbOptimizeStep->SetValue( m_job->m_3dparams.m_OptimizeStep );
@@ -244,8 +273,14 @@ bool DIALOG_EXPORT_STEP::TransferDataToWindow()
         else
             m_choiceTolerance->SetSelection( 1 );
 
+        // The job stores the resolved filter only, so an empty one means every component
+        if( m_job->m_3dparams.m_ComponentFilter.IsEmpty() )
+            m_rbAllComponents->SetValue( true );
+        else
+            m_rbFilteredComponents->SetValue( true );
+
         m_txtComponentFilter->SetValue( m_job->m_3dparams.m_ComponentFilter );
-        m_outputFileName->SetValue( m_job->GetConfiguredOutputPath() );
+        m_outputFilePicker->SetPath( m_job->GetConfiguredOutputPath() );
 
         if( !m_job->m_variant.IsEmpty() )
         {
@@ -286,6 +321,29 @@ wxString DIALOG_EXPORT_STEP::getSelectedVariant() const
 }
 
 
+wxString DIALOG_EXPORT_STEP::getComponentFilter() const
+{
+    if( m_rbOnlySelected->GetValue() )
+    {
+        wxArrayString components;
+        SELECTION&    selection = m_editFrame->GetCurrentSelection();
+
+        for( EDA_ITEM* item : selection )
+        {
+            if( item->Type() == PCB_FOOTPRINT_T )
+                components.push_back( static_cast<FOOTPRINT*>( item )->GetReference() );
+        }
+
+        return wxJoin( components, ',' );
+    }
+
+    if( m_rbFilteredComponents->GetValue() )
+        return m_txtComponentFilter->GetValue();
+
+    return wxEmptyString;
+}
+
+
 int BOARD_EDITOR_CONTROL::ExportSTEP( const TOOL_EVENT& aEvent )
 {
     BOARD*     board = m_frame->GetBoard();
@@ -310,42 +368,9 @@ void DIALOG_EXPORT_STEP::onUpdateYPos( wxUpdateUIEvent& aEvent )
 }
 
 
-void DIALOG_EXPORT_STEP::onBrowseClicked( wxCommandEvent& aEvent )
+void DIALOG_EXPORT_STEP::onFilenameChanged( wxFileDirPickerEvent& event )
 {
-    // clang-format off
-    wxString filter = _( "STEP files" )
-                      + AddFileExtListToFilter( { FILEEXT::StepFileExtension, FILEEXT::StepFileAbrvExtension } ) + "|"
-                      + _( "Binary glTF files" )
-                      + AddFileExtListToFilter( { FILEEXT::GltfBinaryFileExtension } ) + "|"
-                      + _( "XAO files" )
-                      + AddFileExtListToFilter( { FILEEXT::XaoFileExtension} ) + "|"
-                      + _( "BREP (OCCT) files" )
-                      + AddFileExtListToFilter( { FILEEXT::BrepFileExtension } )  + "|"
-                      + _( "PLY files" )
-                      + AddFileExtListToFilter( { FILEEXT::PlyFileExtension} ) + "|"
-                      + _( "STL files" )
-                      + AddFileExtListToFilter( { FILEEXT::StlFileExtension} ) + "|"
-                      + _( "Universal 3D files" )
-                      + AddFileExtListToFilter( { FILEEXT::U3DFileExtension} )+ "|"
-                      + _( "PDF files" )
-                      + AddFileExtListToFilter( { FILEEXT::PdfFileExtension} );
-    // clang-format on
-
-    // Build the absolute path of current output directory to preselect it in the file browser.
-    wxString   path = ExpandEnvVarSubstitutions( m_outputFileName->GetValue(), &Prj() );
-    wxFileName fn( Prj().AbsolutePath( path ) );
-
-    wxFileDialog dlg( this, _( "3D Model Output File" ), fn.GetPath(), fn.GetFullName(), filter, wxFD_SAVE );
-
-    KIPLATFORM::UI::AllowNetworkFileSystems( &dlg );
-
-    if( dlg.ShowModal() == wxID_CANCEL )
-        return;
-
-    path = dlg.GetPath();
-    m_outputFileName->SetValue( path );
-
-    fn = wxFileName( path );
+    wxFileName fn( m_outputFilePicker->GetResolvedPath() );
 
     if( auto formatChoice = get_opt( c_formatExtToChoice, fn.GetExt().Lower() ) )
         m_choiceFormat->SetSelection( *formatChoice );
@@ -372,7 +397,7 @@ void DIALOG_EXPORT_STEP::OnFmtChoiceOptionChanged()
         }
     }
 
-    wxString        path = m_outputFileName->GetValue();
+    wxString        path = m_outputFilePicker->GetPath();
 
     int sepIdx = std::max( path.Find( '/', true ), path.Find( '\\', true ) );
     int dotIdx = path.Find( '.', true );
@@ -382,7 +407,7 @@ void DIALOG_EXPORT_STEP::OnFmtChoiceOptionChanged()
     else
         path = path.Mid( 0, dotIdx ) << '.' << newExt;
 
-    m_outputFileName->SetValue( path );
+    m_outputFilePicker->SetPath( path );
 }
 
 
@@ -403,9 +428,88 @@ void DIALOG_EXPORT_STEP::OnComponentModeChange( wxCommandEvent& event )
 }
 
 
+wxString DIALOG_EXPORT_STEP::StageBoardForExport( const wxString& aBoardPath, bool aContentModified, BOARD* aBoard,
+                                                  wxString& aInputPath, std::vector<wxString>& aTempFiles,
+                                                  wxString& aErrorDetail )
+{
+    aErrorDetail = wxEmptyString;
+
+    if( aBoardPath.IsEmpty() )
+        return _( "Please save the board before exporting STEP." );
+
+    // A clean board exports its on-disk file directly, as long as it still exists.
+    if( !aContentModified )
+    {
+        if( !wxFileExists( aBoardPath ) )
+        {
+            return _( "Board file not found on disk.\n"
+                      "Save the board before exporting STEP." );
+        }
+
+        aInputPath = aBoardPath;
+        return wxEmptyString;
+    }
+
+    wxFileName boardFn( aBoardPath );
+
+    if( !boardFn.DirExists() )
+    {
+        return _( "The board directory no longer exists.\n"
+                  "Save the board to a valid location before exporting STEP." );
+    }
+
+    // Reserve a unique stem in the board directory so concurrent exports and stale leftovers from a
+    // crashed run cannot clobber each other.
+    wxString stemPrefix = boardFn.GetName() + wxS( "-unsaved-export-" );
+    wxString reserved = wxFileName::CreateTempFileName( boardFn.GetPathWithSep() + stemPrefix );
+
+    if( reserved.IsEmpty() )
+        return _( "Failed to reserve a temporary filename for STEP export." );
+
+    wxFileName stemFn( reserved );
+    wxFileName tempBoardFn( boardFn.GetPath(), stemFn.GetName(), FILEEXT::KiCadPcbFileExtension );
+    wxFileName tempProjectFn( boardFn.GetPath(), stemFn.GetName(), FILEEXT::ProjectFileExtension );
+
+    // Schedule the placeholder for cleanup. If this initial delete fails the later sweep will
+    // retry; we keep it registered in aTempFiles regardless so it never leaks.
+    aTempFiles.push_back( reserved );
+    wxRemoveFile( reserved );
+
+    try
+    {
+        IO_RELEASER<PCB_IO> pi( PCB_IO_MGR::FindPlugin( PCB_IO_MGR::KICAD_SEXP ) );
+        pi->SaveBoard( tempBoardFn.GetFullPath(), *aBoard, nullptr );
+    }
+    catch( const IO_ERROR& ioe )
+    {
+        aErrorDetail = ioe.What();
+        return _( "Failed to save the current board state for export." );
+    }
+
+    aTempFiles.push_back( tempBoardFn.GetFullPath() );
+
+    wxFileName srcProjectFn = boardFn;
+    srcProjectFn.SetExt( FILEEXT::ProjectFileExtension );
+
+    if( srcProjectFn.FileExists() )
+    {
+        if( !wxCopyFile( srcProjectFn.GetFullPath(), tempProjectFn.GetFullPath(), true ) )
+        {
+            wxRemoveFile( tempBoardFn.GetFullPath() );
+            return _( "Failed to stage the project file for STEP export." );
+        }
+
+        aTempFiles.push_back( tempProjectFn.GetFullPath() );
+    }
+
+    aInputPath = tempBoardFn.GetFullPath();
+    return wxEmptyString;
+}
+
+
 void DIALOG_EXPORT_STEP::onExportButton( wxCommandEvent& aEvent )
 {
-    wxString path = m_outputFileName->GetValue();
+    wxString path = m_outputFilePicker->GetPath();
     double   tolerance;   // default value in mm
 
     switch( m_choiceTolerance->GetSelection() )
@@ -425,9 +529,7 @@ void DIALOG_EXPORT_STEP::onExportButton( wxCommandEvent& aEvent )
                     return m_editFrame->GetBoard()->ResolveTextVar( token, 0 );
                 };
 
-        path = ExpandTextVars( path, &textResolver );
-        path = ExpandEnvVarSubstitutions( path, &Prj() );
-        path = Prj().AbsolutePath( path );
+        path = ResolveProjectPath( path, &Prj(), &textResolver );
 
         if( path.IsEmpty() )
         {
@@ -464,6 +566,8 @@ void DIALOG_EXPORT_STEP::onExportButton( wxCommandEvent& aEvent )
                 return;
         }
 
+        m_editFrame->SetLastPath( LAST_PATH_STEP, fn.GetFullPath() );
+
         wxFileName appK2S( wxStandardPaths::Get().GetExecutablePath() );
     #ifdef __WXMAC__
         // On macOS, we have standalone applications inside the main bundle, so we handle that here:
@@ -476,7 +580,7 @@ void DIALOG_EXPORT_STEP::onExportButton( wxCommandEvent& aEvent )
             appK2S.AppendDir( wxT( "MacOS" ) );
         }
     #else
-        if( wxGetEnv( wxT( "KICAD_RUN_FROM_BUILD_DIR" ), nullptr ) )
+        if( PATHS::RunningFromBuildDir() )
         {
             appK2S.RemoveLastDir();
             appK2S.AppendDir( "kicad" );
@@ -560,25 +664,10 @@ void DIALOG_EXPORT_STEP::onExportButton( wxCommandEvent& aEvent )
                                              dblquote, m_txtNetFilter->GetValue(), dblquote ) );
         }
 
-        if( m_rbOnlySelected->GetValue() )
-        {
-            wxArrayString components;
-            SELECTION& selection = m_editFrame->GetCurrentSelection();
-
-            std::for_each( selection.begin(), selection.end(),
-                           [&components]( EDA_ITEM* item )
-                           {
-                               if( item->Type() == PCB_FOOTPRINT_T )
-                                   components.push_back( static_cast<FOOTPRINT*>( item )->GetReference() );
-                           } );
-
-            cmdK2S.Append( wxString::Format( wxT( " --component-filter %c%s%c" ),
-                                             dblquote, wxJoin( components, ',' ), dblquote ) );
-        }
-        else if( m_rbFilteredComponents->GetValue() )
+        if( !m_rbAllComponents->GetValue() )
         {
             cmdK2S.Append( wxString::Format( wxT( " --component-filter %c%s%c" ),
-                                             dblquote, m_txtComponentFilter->GetValue(), dblquote ) );
+                                             dblquote, getComponentFilter(), dblquote ) );
         }
 
         if( m_rbDrillAndPlotOrigin->GetValue() )
@@ -623,13 +712,28 @@ void DIALOG_EXPORT_STEP::onExportButton( wxCommandEvent& aEvent )
         cmdK2S.Append( wxString::Format( wxT( " -f -o %c%s%c" ),
                                          dblquote, fn.GetFullPath(), dblquote ) );
 
+        // kicad-cli runs in a separate process and reads the board from disk, so an unsaved board
+        // must be staged to a temp file first.  Cleanup is delegated to the process-log dialog so
+        // we can wait for the child to actually exit.
+        wxString              inputPath;
+        std::vector<wxString> tempFiles;
+        wxString              errorDetail;
+        wxString error = StageBoardForExport( m_boardPath, m_editFrame->IsContentModified(), m_editFrame->GetBoard(),
+                                              inputPath, tempFiles, errorDetail );
+
+        if( !error.IsEmpty() )
+        {
+            DisplayErrorMessage( this, error, errorDetail );
+            return;
+        }
 
         // Input file path.
-        cmdK2S.Append( wxString::Format( wxT( " %c%s%c" ), dblquote, m_boardPath, dblquote ) );
+        cmdK2S.Append( wxString::Format( wxT( " %c%s%c" ), dblquote, inputPath, dblquote ) );
 
         wxLogTrace( traceKiCad2Step, wxT( "export step command: %s" ), cmdK2S );
 
         DIALOG_EXPORT_STEP_LOG* log = new DIALOG_EXPORT_STEP_LOG( this, cmdK2S );
+        log->SetTempFilesToCleanup( std::move( tempFiles ) );
         log->ShowModal();
     }
     else
@@ -637,7 +741,7 @@ void DIALOG_EXPORT_STEP::onExportButton( wxCommandEvent& aEvent )
         m_job->SetConfiguredOutputPath( path );
         m_job->m_variant = getSelectedVariant();
         m_job->m_3dparams.m_NetFilter = m_txtNetFilter->GetValue();
-        m_job->m_3dparams.m_ComponentFilter = m_txtComponentFilter->GetValue();
+        m_job->m_3dparams.m_ComponentFilter = getComponentFilter();
         m_job->m_3dparams.m_ExportBoardBody = m_cbExportBody->GetValue();
         m_job->m_3dparams.m_ExportComponents = m_cbExportComponents->GetValue();
         m_job->m_3dparams.m_ExportTracksVias = m_cbExportTracks->GetValue();
@@ -685,6 +789,10 @@ void DIALOG_EXPORT_STEP::onExportButton( wxCommandEvent& aEvent )
         m_job->m_3dparams.m_UseDefinedOrigin = false;
         m_job->m_3dparams.m_UsePcbCenterOrigin = false;
 
+        // VRML export reads m_Origin only when this is set, and otherwise takes the live board
+        // center, which is what the board center mode wants
+        m_job->m_hasUserOrigin = m_rbUserDefinedOrigin->GetValue();
+
         if( m_rbDrillAndPlotOrigin->GetValue() )
         {
             m_job->m_3dparams.m_UseDrillOrigin = true;
@@ -695,21 +803,15 @@ void DIALOG_EXPORT_STEP::onExportButton( wxCommandEvent& aEvent )
         }
         else if( m_rbUserDefinedOrigin->GetValue() )
         {
-            double xOrg = pcbIUScale.IUTomm( m_originX.GetIntValue() );
-            double yOrg = pcbIUScale.IUTomm( m_originY.GetIntValue() );
-
             m_job->m_3dparams.m_UseDefinedOrigin = true;
-            m_job->m_3dparams.m_Origin = VECTOR2D( xOrg, yOrg );
+            m_job->m_3dparams.m_Origin = VECTOR2D( m_originX.GetIntValue(), m_originY.GetIntValue() );
         }
         else if( m_rbBoardCenterOrigin->GetValue() )
         {
-            BOX2I     bbox = m_editFrame->GetBoard()->ComputeBoundingBox( true, true );
-            double    xOrg = pcbIUScale.IUTomm( bbox.GetCenter().x );
-            double    yOrg = pcbIUScale.IUTomm( bbox.GetCenter().y );
-            LOCALE_IO dummy;
+            BOX2I bbox = m_editFrame->GetBoard()->ComputeBoundingBox( true, true );
 
             m_job->m_3dparams.m_UsePcbCenterOrigin = true;
-            m_job->m_3dparams.m_Origin = VECTOR2D( xOrg, yOrg );
+            m_job->m_3dparams.m_Origin = VECTOR2D( bbox.GetCenter() );
         }
 
         EndModal( wxID_OK );

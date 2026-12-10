@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef DRC_RE_ABSOLUTE_LENGTH_TWO_CONSTRAINT_DATA_H_
@@ -38,9 +34,9 @@ public:
     {
     }
 
-    explicit DRC_RE_ABSOLUTE_LENGTH_TWO_CONSTRAINT_DATA( int aId, int aParentId, double aOptLength, double aTolerance,
+    explicit DRC_RE_ABSOLUTE_LENGTH_TWO_CONSTRAINT_DATA( int aId, double aOptLength, double aTolerance,
                                                          const wxString& aRuleName ) :
-            DRC_RE_BASE_CONSTRAINT_DATA( aId, aParentId, aRuleName ),
+            DRC_RE_BASE_CONSTRAINT_DATA( aId, aRuleName ),
             m_optLength( aOptLength ),
             m_tolerance( aTolerance )
     {
@@ -52,19 +48,25 @@ public:
 
     std::vector<DRC_RE_FIELD_POSITION> GetFieldPositions() const override
     {
-        // Format: { xStart, xEnd, yTop, tabOrder }
+        wxString unit = m_isTimeDomain ? wxS( "ps" ) : wxS( "mm" );
+
+        // Format: { xStart, xEnd, yCenter }
         // Two fields side-by-side, opt_length and tolerance
         return {
-            { 80 + DRC_RE_OVERLAY_XO, 120 + DRC_RE_OVERLAY_XO, 115 + DRC_RE_OVERLAY_YO, 1, wxS( "mm" ),
-              LABEL_POSITION::RIGHT }, // opt_length
-            { 160 + DRC_RE_OVERLAY_XO, 200 + DRC_RE_OVERLAY_XO, 115 + DRC_RE_OVERLAY_YO, 2, wxS( "mm" ),
-              LABEL_POSITION::RIGHT }, // tolerance
+            { 80, 135, 127, unit, LABEL_POSITION::RIGHT, _( "Optimum routed length" ) }, // opt_length
+            { 185, 240, 127, unit, LABEL_POSITION::RIGHT, _( "Allowed deviation above or below the optimum length" ),
+              wxS( "\u00B1" ) }, // tolerance (±)
         };
     }
 
     double GetOptimumLength() const { return m_optLength; }
 
     void SetOptimumLength( double aLength ) { m_optLength = aLength; }
+
+    // When set, the values are picoseconds instead of millimeters.
+    bool IsTimeDomain() const { return m_isTimeDomain; }
+
+    void SetTimeDomain( bool aTimeDomain ) { m_isTimeDomain = aTimeDomain; }
 
     double GetTolerance() const { return m_tolerance; }
 
@@ -87,8 +89,8 @@ public:
 
         if( result.isValid )
         {
-            if( GetMinimumLength() <= 0 )
-                result.AddError( _( "Tolerance is too large: resulting minimum length is not positive" ) );
+            if( GetMinimumLength() < 0 )
+                result.AddError( _( "Tolerance is too large: resulting minimum length is negative" ) );
         }
 
         return result;
@@ -96,9 +98,9 @@ public:
 
     std::vector<wxString> GetConstraintClauses( const RULE_GENERATION_CONTEXT& aContext ) const override
     {
-        auto formatDistance = []( double aValue )
+        auto formatDistance = [this]( double aValue )
         {
-            return formatDouble( aValue ) + wxS( "mm" );
+            return formatDouble( aValue ) + ( m_isTimeDomain ? wxS( "ps" ) : wxS( "mm" ) );
         };
 
         wxString code = GetConstraintCode();
@@ -127,11 +129,13 @@ public:
 
         m_optLength = source.m_optLength;
         m_tolerance = source.m_tolerance;
+        m_isTimeDomain = source.m_isTimeDomain;
     }
 
 private:
     double m_optLength{ 0 };
     double m_tolerance{ 0 };
+    bool   m_isTimeDomain{ false };
 };
 
 class DRC_RE_MATCHED_LENGTH_DIFF_PAIR_CONSTRAINT_DATA : public DRC_RE_ABSOLUTE_LENGTH_TWO_CONSTRAINT_DATA
@@ -144,12 +148,13 @@ public:
     std::vector<DRC_RE_FIELD_POSITION> GetFieldPositions() const override
     {
         return {
-            { 80 + DRC_RE_OVERLAY_XO, 120 + DRC_RE_OVERLAY_XO, 130 + DRC_RE_OVERLAY_YO, 1, wxS( "mm" ),
-              LABEL_POSITION::RIGHT }, // opt_length
-            { 160 + DRC_RE_OVERLAY_XO, 200 + DRC_RE_OVERLAY_XO, 130 + DRC_RE_OVERLAY_YO, 2, wxS( "mm" ),
-              LABEL_POSITION::RIGHT }, // tolerance
-            { 25 + DRC_RE_OVERLAY_XO, 65 + DRC_RE_OVERLAY_XO, 0 + DRC_RE_OVERLAY_YO, 3, wxS( "mm" ),
-              LABEL_POSITION::RIGHT }, // max_skew
+            { 80, 135, 142, wxS( "mm" ), LABEL_POSITION::RIGHT, _( "Optimum routed length" ) }, // opt_length
+            { 185, 240, 142, wxS( "mm" ), LABEL_POSITION::RIGHT,
+              _( "Allowed deviation above or below the optimum length" ), wxS( "\u00B1" ) }, // tolerance (±)
+            { 17, 72, 15, wxS( "mm" ), LABEL_POSITION::RIGHT,
+              _( "Maximum length difference between matched tracks" ) }, // max_skew
+            { 113, 313, 15, _( "Within diff pairs" ), LABEL_POSITION::RIGHT,
+              _( "Limit skew between the two tracks of each differential pair" ) }, // checkbox (within_diff_pairs)
         };
     }
 

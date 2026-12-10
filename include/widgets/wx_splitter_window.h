@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef KICAD_WX_SPLITTER_WINDOW_H
@@ -34,7 +30,8 @@ public:
                         long style = wxSP_3D, const wxString& name = wxT( "splitter" ) ) :
         wxSplitterWindow( parent, id, pos, size, style, name ),
         m_minFirstPane( -1 ),
-        m_minSecondPane( -1 )
+        m_minSecondPane( -1 ),
+        m_firstPaneFloor( -1 )
     {
         this->Connect( wxEVT_SIZE, wxSizeEventHandler( WX_SPLITTER_WINDOW::OnSize ) );
     }
@@ -53,9 +50,16 @@ public:
         m_minSecondPane = aSecond;
     }
 
+    /**
+     * Keep the first pane at least aSize DIPs wide while the window shrinks, for as long as the second pane's minimum
+     * leaves room, instead of letting the sash gravity take it narrower. Dragging the sash moves the floor along.
+     */
+    void SetFirstPaneResizeFloor( int aSize ) { m_firstPaneFloor = aSize; }
+
 private:
     int m_minFirstPane;
     int m_minSecondPane;
+    int m_firstPaneFloor; ///< In DIPs, so it keeps its logical size when the window moves to another DPI
 };
 
 #endif //KICAD_WX_SPLITTER_WINDOW_H

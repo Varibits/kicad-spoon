@@ -15,14 +15,15 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include <eda_item.h>
+#pragma once
+
+#include <bitmaps.h>
+#include <board.h>
+#include <pcb_generator.h>
+#include <pcb_track.h>
 #include <geometry/geometry_utils.h>
 #include <pcb_base_edit_frame.h>
 #include <router/pns_meander.h>
@@ -114,7 +115,7 @@ public:
     PCB_TUNING_PATTERN( BOARD_ITEM* aParent = nullptr, PCB_LAYER_ID aLayer = F_Cu,
                         LENGTH_TUNING_MODE aMode = LENGTH_TUNING_MODE::SINGLE );
 
-    wxString GetGeneratorType() const override { return wxS( "tuning_pattern" ); }
+    wxString GetGeneratorType() const override { return GENERATOR_TYPE; }
 
     wxString GetItemDescription( UNITS_PROVIDER* aUnitsProvider, bool aFull ) const override
     {
@@ -209,11 +210,16 @@ public:
 
     void Mirror( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection ) override
     {
+        Mirror( MIRROR_AXIS( aCentre, aFlipDirection ) );
+    }
+
+    void Mirror( const SEG& aAxis ) override
+    {
         if( !this->HasFlag( IN_EDIT ) )
         {
-            PCB_GENERATOR::Mirror( aCentre, aFlipDirection );
+            PCB_GENERATOR::Mirror( aAxis );
 
-            baseMirror( aCentre, aFlipDirection );
+            baseMirror( aAxis );
         }
     }
 
@@ -238,7 +244,15 @@ public:
 
     const BOX2I GetBoundingBox() const override
     {
-        return getOutline().BBox();
+        BOX2I bbox = getOutline().BBox();
+
+        // The outline is synthesized from the baseline and the meander settings, so it can both be
+        // empty and under-cover the copper.  PCB_GROUP inflates unconditionally, so skip it when
+        // there are no members rather than absorb a half-millimetre box at the origin.
+        if( !m_items.empty() )
+            bbox.Merge( PCB_GROUP::GetBoundingBox() );
+
+        return bbox;
     }
 
     std::vector<int> ViewGetLayers() const override
@@ -248,7 +262,18 @@ public:
 
     bool HitTest( const VECTOR2I& aPosition, int aAccuracy = 0 ) const override
     {
-        return getOutline().Collide( aPosition, aAccuracy );
+        if( getOutline().Collide( aPosition, aAccuracy ) )
+            return true;
+
+        // Members of a generator are never selectable on their own, so the pattern has to answer
+        // for any copper the outline misses
+        for( BOARD_ITEM* item : GetBoardItems() )
+        {
+            if( item->HitTest( aPosition, aAccuracy ) )
+                return true;
+        }
+
+        return false;
     }
 
     bool HitTest( const BOX2I& aRect, bool aContained, int aAccuracy ) const override
@@ -322,6 +347,12 @@ public:
 
     void ViewDraw( int aLayer, KIGFX::VIEW* aView ) const override final;
 
+    /**
+     * Indicates that the tuning pattern can be selected as a connected entity:
+     * when the selection crosses one, it is included as part of the connected selection.
+     */
+    bool IsSelectableAsConnected() const override { return true; }
+
     const VECTOR2I& GetEnd() const { return m_end; }
     void            SetEnd( const VECTOR2I& aValue ) { m_end = aValue; }
 
@@ -334,8 +365,8 @@ public:
     int GetWidth() const
     {
         for( BOARD_ITEM* item : GetBoardItems() )
-            if( PCB_TRACK* track = dynamic_cast<PCB_TRACK*>( item ) )
-                return track->GetWidth();
+            if( item->IsType( { PCB_TRACE_T, PCB_ARC_T } ) )
+                return static_cast<PCB_TRACK*>( item )->GetWidth();
 
         return m_trackWidth;
     }
@@ -343,10 +374,6 @@ public:
     void SetWidth( int aValue )
     {
         m_trackWidth = aValue;
-
-        for( BOARD_ITEM* item : GetBoardItems() )
-            if( PCB_TRACK* track = dynamic_cast<PCB_TRACK*>( item ) )
-                track->SetWidth( aValue );
     }
 
     int GetNetCode() const
@@ -406,6 +433,20 @@ public:
     }
 
     LENGTH_TUNING_MODE GetTuningMode() const { return m_tuningMode; }
+    void               SetTuningMode( LENGTH_TUNING_MODE aMode ) { m_tuningMode = aMode; }
+
+    // The un-meandered route the pattern was placed over; the outline is derived from it.
+    const std::optional<SHAPE_LINE_CHAIN>& GetBaseLine() const { return m_baseLine; }
+    void SetBaseLine( const SHAPE_LINE_CHAIN& aBaseLine ) { m_baseLine = aBaseLine; }
+
+    const std::optional<SHAPE_LINE_CHAIN>& GetBaseLineCoupled() const { return m_baseLineCoupled; }
+    void SetBaseLineCoupled( const SHAPE_LINE_CHAIN& aBaseLine ) { m_baseLineCoupled = aBaseLine; }
+
+    int  GetDiffPairGap() const { return m_diffPairGap; }
+    void SetDiffPairGap( int aValue ) { m_diffPairGap = aValue; }
+
+    const wxString& GetLastNetName() const { return m_lastNetName; }
+    void            SetLastNetName( const wxString& aNetName ) { m_lastNetName = aNetName; }
 
     PNS::ROUTER_MODE GetPNSMode()
     {
@@ -419,6 +460,34 @@ public:
     }
 
     PNS::MEANDER_SETTINGS& GetSettings() { return m_settings; }
+    const PNS::MEANDER_SETTINGS& GetSettings() const { return m_settings; }
+
+    const wxString& GetTuningInfo() const { return m_tuningInfo; }
+
+    /// True when CreateNew() took the targets from a DRC length, chain length or skew rule.
+    bool HasRuleTarget() const { return m_hasRuleTarget; }
+
+    /// True when any member track leaves the baseline between its end caps, or there is no baseline.
+    bool HasMeanders() const;
+
+    /**
+     * Adopt the tuning tool's working settings.  A rule-derived target is kept unless the tool settings
+     * override custom rules.  Otherwise the tool's manual target applies.
+     */
+    void ApplyToolSettings( const PNS::MEANDER_SETTINGS& aToolSettings );
+
+    /// The per-mode tool defaults stored on the board.
+    static PNS::MEANDER_SETTINGS& DefaultSettings( BOARD_DESIGN_SETTINGS& aBds, LENGTH_TUNING_MODE aMode );
+
+    /**
+     * Remember the tool's settings as the per-mode default for the next activation.
+     *
+     * The override flag is never stored, so a rule always wins on a fresh activation.
+     *
+     * @param aIncludeTargets stores the manual targets too.  False when the targets came from a rule.
+     */
+    static void StoreDefaults( BOARD_DESIGN_SETTINGS& aBds, LENGTH_TUNING_MODE aMode,
+                               const PNS::MEANDER_SETTINGS& aSettings, bool aIncludeTargets );
 
     int  GetMinAmplitude() const { return m_settings.m_minAmplitude; }
     void SetMinAmplitude( int aValue )
@@ -517,6 +586,14 @@ public:
     const STRING_ANY_MAP GetProperties() const override;
     void SetProperties( const STRING_ANY_MAP& aProps ) override;
 
+    void Serialize( google::protobuf::Any& aContainer ) const override;
+    bool Deserialize( const google::protobuf::Any& aContainer ) override;
+
+    void rebuildTuningInfo();
+
+    // @return the user-facing status string for a tuning result ("too long", "tuned", ...)
+    static wxString StatusMessage( PNS::MEANDER_PLACER_BASE::TUNING_STATUS aStatus );
+
     void ShowPropertiesDialog( PCB_BASE_EDIT_FRAME* aEditFrame ) override;
 
     std::vector<EDA_ITEM*> GetPreviewItems( GENERATOR_TOOL* aTool, PCB_BASE_EDIT_FRAME* aFrame,
@@ -532,7 +609,7 @@ protected:
         std::swap( *this, *static_cast<PCB_TUNING_PATTERN*>( aImage ) );
     }
 
-    bool recoverBaseline( PNS::ROUTER* aRouter );
+    bool recoverBaseline( PNS::ROUTER* aRouter, int aPNSLayer );
 
     bool baselineValid();
 
@@ -551,17 +628,22 @@ protected:
 
     void baseMirror( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
     {
-        PCB_GENERATOR::baseMirror( aCentre, aFlipDirection );
+        baseMirror( MIRROR_AXIS( aCentre, aFlipDirection ) );
+    }
+
+    void baseMirror( const SEG& aAxis )
+    {
+        PCB_GENERATOR::baseMirror( aAxis );
 
         if( m_baseLine )
         {
-            m_baseLine->Mirror( aCentre, aFlipDirection );
+            m_baseLine->Mirror( aAxis );
             m_origin = m_baseLine->CPoint( 0 );
             m_end = m_baseLine->CLastPoint();
         }
 
         if( m_baseLineCoupled )
-            m_baseLineCoupled->Mirror( aCentre, aFlipDirection );
+            m_baseLineCoupled->Mirror( aAxis );
 
         if( m_settings.m_initialSide == PNS::MEANDER_SIDE_RIGHT )
             m_settings.m_initialSide = PNS::MEANDER_SIDE_LEFT;
@@ -578,6 +660,7 @@ protected:
     std::optional<SHAPE_LINE_CHAIN> m_baseLineCoupled;
 
     int                   m_trackWidth;
+    int                   m_assembledLineWidth;
     int                   m_diffPairGap;
 
     LENGTH_TUNING_MODE    m_tuningMode;
@@ -589,6 +672,8 @@ protected:
     PNS::MEANDER_PLACER_BASE::TUNING_STATUS m_tuningStatus;
 
     bool                  m_updateSideFromEnd;
+
+    bool                  m_hasRuleTarget = false;
 
     // Bridging cache (pad-to-pad gaps across 2-net series components in a chain)
 public:

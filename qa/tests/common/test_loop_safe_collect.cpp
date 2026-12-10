@@ -14,10 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 // Regression test for https://gitlab.com/kicad/code/kicad/-/issues/24467.
@@ -29,6 +26,7 @@
 #include <fstream>
 #include <system_error>
 
+#include <qa_utils/file_utils.h>
 #include <qa_utils/wx_utils/unit_test_utils.h>
 #include <boost/test/unit_test.hpp>
 
@@ -38,6 +36,9 @@
 #include <wx/filename.h>
 #include <wx/utils.h>
 
+#if defined (__MINGW32__)
+    #include <fileapi.h>
+#endif
 
 namespace
 {
@@ -74,7 +75,7 @@ struct ScratchRoot
 
 bool contains( const wxArrayString& aFiles, const std::filesystem::path& aPath )
 {
-    const wxString want = wxString::FromUTF8( aPath.string() );
+    const wxString want = FromFsPath( aPath );
 
     for( const wxString& f : aFiles )
     {
@@ -122,7 +123,7 @@ BOOST_AUTO_TEST_CASE( RecursiveSymlinkTerminates )
         return;
 
     wxArrayString files;
-    CollectFilesLoopSafe( wxString::FromUTF8( scratch.path.string() ), files );
+    CollectFilesLoopSafe( FromFsPath( scratch.path ), files );
 
     BOOST_CHECK( contains( files, stepFile ) );
 }
@@ -149,7 +150,7 @@ BOOST_AUTO_TEST_CASE( SingleSymlinkResolves )
         return;
 
     wxArrayString files;
-    CollectFilesLoopSafe( wxString::FromUTF8( linkedDir.string() ), files );
+    CollectFilesLoopSafe( FromFsPath( linkedDir ), files );
 
     BOOST_CHECK_EQUAL( files.GetCount(), 1u );
     BOOST_CHECK( contains( files, linkedDir / "R_0603.step" ) );
@@ -180,7 +181,7 @@ BOOST_AUTO_TEST_CASE( AncestorSymlinkDoesNotEscape )
         return;
 
     wxArrayString files;
-    CollectFilesLoopSafe( wxString::FromUTF8( root.string() ), files );
+    CollectFilesLoopSafe( FromFsPath( root ), files );
 
     BOOST_CHECK( !contains( files, root / "up" / "outside" / "Outside.step" ) );
     BOOST_CHECK( !contains( files, outsideFile ) );
@@ -199,7 +200,7 @@ BOOST_AUTO_TEST_CASE( FileSpecFiltersResults )
     std::ofstream( scratch.path / "R_0603.wrl" ) << "#VRML\n";
 
     wxArrayString files;
-    CollectFilesLoopSafe( wxString::FromUTF8( scratch.path.string() ), files, wxS( "*.step" ) );
+    CollectFilesLoopSafe( FromFsPath( scratch.path ), files, wxS( "*.step" ) );
 
     BOOST_CHECK_EQUAL( files.GetCount(), 1u );
     BOOST_CHECK( contains( files, scratch.path / "R_0603.step" ) );
@@ -223,7 +224,7 @@ BOOST_AUTO_TEST_CASE( SubdirCollectionTerminates )
         return;
 
     wxArrayString dirs;
-    CollectSubdirsLoopSafe( wxString::FromUTF8( scratch.path.string() ), dirs );
+    CollectSubdirsLoopSafe( FromFsPath( scratch.path ), dirs );
 
     BOOST_CHECK( contains( dirs, subDir ) );
 }
@@ -238,22 +239,28 @@ BOOST_AUTO_TEST_CASE( HiddenFlagControlsDotfiles )
     namespace fs = std::filesystem;
 
     const ScratchRoot scratch( "hidden" );
+    const fs::path    normalFile = scratch.path / "R_0603.step";
+    const fs::path    hiddenFile = scratch.path / ".hidden.step";
 
-    std::ofstream( scratch.path / "R_0603.step" ) << "ISO-10303-21;\n";
-    std::ofstream( scratch.path / ".hidden.step" ) << "ISO-10303-21;\n";
+    std::ofstream( normalFile ) << "ISO-10303-21;\n";
+    std::ofstream( hiddenFile ) << "ISO-10303-21;\n";
+
+#ifdef _WIN32
+    SetFileAttributesW( hiddenFile.c_str(), FILE_ATTRIBUTE_HIDDEN );
+#endif
 
     wxArrayString withHidden;
-    CollectFilesLoopSafe( wxString::FromUTF8( scratch.path.string() ), withHidden );
+    CollectFilesLoopSafe( FromFsPath( scratch.path ), withHidden );
 
-    BOOST_CHECK( contains( withHidden, scratch.path / "R_0603.step" ) );
-    BOOST_CHECK( contains( withHidden, scratch.path / ".hidden.step" ) );
+    BOOST_CHECK( contains( withHidden, normalFile ) );
+    BOOST_CHECK( contains( withHidden, hiddenFile ) );
 
     wxArrayString noHidden;
-    CollectFilesLoopSafe( wxString::FromUTF8( scratch.path.string() ), noHidden, wxEmptyString,
+    CollectFilesLoopSafe( FromFsPath( scratch.path ), noHidden, wxEmptyString,
                           wxDIR_FILES | wxDIR_DIRS );
 
-    BOOST_CHECK( contains( noHidden, scratch.path / "R_0603.step" ) );
-    BOOST_CHECK( !contains( noHidden, scratch.path / ".hidden.step" ) );
+    BOOST_CHECK( contains( noHidden, normalFile ) );
+    BOOST_CHECK( !contains( noHidden, hiddenFile ) );
 }
 
 
@@ -282,7 +289,7 @@ BOOST_AUTO_TEST_CASE( ChildSymlinkToExternalDirIsFollowed )
         return;
 
     wxArrayString files;
-    CollectFilesLoopSafe( wxString::FromUTF8( root.string() ), files );
+    CollectFilesLoopSafe( FromFsPath( root ), files );
 
     BOOST_CHECK( contains( files, root / "alias" / "C_0402.step" ) );
 }

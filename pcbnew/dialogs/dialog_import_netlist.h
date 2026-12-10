@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #pragma once
@@ -36,23 +32,21 @@ public:
     DIALOG_IMPORT_NETLIST( PCB_EDIT_FRAME* aParent, wxString& aNetlistFullFilename );
     ~DIALOG_IMPORT_NETLIST();
 
-private:
-    void onFilenameChanged( bool aLoadNetlist );
+    bool TransferDataToWindow() override;
 
-    void loadNetlist( bool aDryRun );
-
+protected:
     // Virtual event handlers:
-    void onBrowseNetlistFiles( wxCommandEvent& event ) override;
     void onImportNetlist( wxCommandEvent& event ) override;
     void onUpdatePCB( wxCommandEvent& event ) override;
-    void OnFilenameKillFocus( wxFocusEvent& event ) override;
     void OnMatchChanged( wxCommandEvent& event ) override;
     void OnOptionChanged( wxCommandEvent& event ) override;
 
 private:
+    void loadNetlist( bool aDryRun );
+
+private:
     PCB_EDIT_FRAME* m_parent;
     wxString&       m_netlistPath;
-    bool            m_initialized;
     bool            m_runDragCommand;
 };
 

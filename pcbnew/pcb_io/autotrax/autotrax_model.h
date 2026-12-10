@@ -19,16 +19,13 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef AUTOTRAX_MODEL_H_
 #define AUTOTRAX_MODEL_H_
 
+#include <optional>
 #include <vector>
 
 #include <wx/string.h>
@@ -126,7 +123,8 @@ struct TEXT
     double      x = 0;
     double      y = 0;
     double      height = 0;
-    int         direction = 0; ///< 0..3, multiplied by 90 degrees
+    int         direction = 0; ///< 0..3, multiplied by 90 degrees counterclockwise
+    bool        mirrored = false;
     double      width = 0;
     int         layer = 0;
     wxString    text;
@@ -141,6 +139,11 @@ struct COMPONENT
     wxString    value;
     double      x = 0;
     double      y = 0;
+
+    std::optional<TEXT> refdesText; ///< designator placement, text unused
+    std::optional<TEXT> valueText;  ///< comment placement, text unused
+    bool                refdesVisible = true;
+    bool                valueVisible = true;
 
     std::vector<TRACK> tracks;
     std::vector<ARC>   arcs;

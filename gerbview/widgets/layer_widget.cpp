@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 
@@ -277,7 +273,7 @@ int LAYER_WIDGET::findLayerRow( int aLayer ) const
     {
         // column 0 in the layer scroll window has a wxStaticBitmap, get its ID.
         wxWindow* w = getLayerComp( row, 0 );
-        wxASSERT( w );
+        wxCHECK2( w, continue );
 
         if( aLayer == getDecodedId( w->GetId() ) )
             return row;
@@ -306,7 +302,7 @@ int LAYER_WIDGET::findRenderRow( int aId ) const
     {
         // column 0 in the layer scroll window has a wxStaticBitmap, get its ID.
         wxWindow* w = getRenderComp( row, 0 );
-        wxASSERT( w );
+        wxCHECK2( w, continue );
 
         if( aId == getDecodedId( w->GetId() ) )
             return row;
@@ -714,7 +710,7 @@ void LAYER_WIDGET::setLayerCheckbox( int aLayer, bool isVisible )
     if( row >= 0 )
     {
         wxCheckBox* cb = (wxCheckBox*) getLayerComp( row, COLUMN_COLOR_LYR_CB );
-        wxASSERT( cb );
+        wxCHECK2( cb, return );
         cb->SetValue( isVisible );      // does not fire an event
     }
 }
@@ -727,7 +723,7 @@ bool LAYER_WIDGET::IsLayerVisible( int aLayer )
     if( row >= 0 )
     {
         wxCheckBox* cb = (wxCheckBox*) getLayerComp( row, COLUMN_COLOR_LYR_CB );
-        wxASSERT( cb );
+        wxCHECK( cb, false );
         return cb->GetValue();
     }
 
@@ -743,7 +739,7 @@ void LAYER_WIDGET::SetLayerColor( int aLayer, const COLOR4D& aColor )
     {
         int col = 1;    // bitmap button is column 1
         auto swatch = static_cast<COLOR_SWATCH*>( getLayerComp( row, col ) );
-        wxASSERT( swatch );
+        wxCHECK2( swatch, return );
 
         swatch->SetSwatchColor( aColor, false );
     }
@@ -758,7 +754,7 @@ COLOR4D LAYER_WIDGET::GetLayerColor( int aLayer ) const
     {
         const int col = 1;    // bitmap button is column 1
         auto swatch = static_cast<COLOR_SWATCH*>( getLayerComp( row, col ) );
-        wxASSERT( swatch );
+        wxCHECK( swatch, {} );
 
         return swatch->GetSwatchColor();
     }
@@ -769,18 +765,15 @@ COLOR4D LAYER_WIDGET::GetLayerColor( int aLayer ) const
 
 COLOR4D LAYER_WIDGET::GetRenderColor( int aRow ) const
 {
-    int row = aRow;
-
-    if( row >= 0 )
+    if( aRow >= 0 )
     {
         const int col = 0;    // bitmap button (swatch) is column 0
-        auto swatch = static_cast<COLOR_SWATCH*>( getRenderComp( row, col ) );
-        wxASSERT( swatch );
 
-        return swatch->GetSwatchColor();
+        if( COLOR_SWATCH* swatch = dynamic_cast<COLOR_SWATCH*>( getRenderComp( aRow, col ) ) )
+            return swatch->GetSwatchColor();
     }
 
-    return COLOR4D::UNSPECIFIED;   // it's caller fault, gave me a bad layer
+    return COLOR4D::UNSPECIFIED;
 }
 
 
@@ -792,7 +785,7 @@ void LAYER_WIDGET::SetRenderState( int aId, bool isSet )
     {
         int col = 1;    // checkbox is column 1
         wxCheckBox* cb = (wxCheckBox*) getRenderComp( row, col );
-        wxASSERT( cb );
+        wxCHECK2( cb, return );
         cb->SetValue( isSet );  // does not fire an event
     }
 }
@@ -806,7 +799,7 @@ bool LAYER_WIDGET::GetRenderState( int aId )
     {
         int col = 1;    // checkbox is column 1
         wxCheckBox* cb = (wxCheckBox*) getRenderComp( row, col );
-        wxASSERT( cb );
+        wxCHECK( cb, false );
         return cb->GetValue();
     }
 

@@ -17,11 +17,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * https://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <wx/debug.h>
@@ -36,6 +32,7 @@
 #include <widgets/wx_infobar.h>
 #include <kiway.h>
 #include <confirm.h>
+#include <gestfich.h>
 #include <bitmaps.h>
 #include <wildcards_and_files_ext.h>
 #include <widgets/tuner_slider.h>
@@ -55,7 +52,7 @@
 #include <sim/simulator_frame_ui.h>
 #include <sim/sim_plot_tab.h>
 #include <sim/spice_simulator.h>
-#include <sim/simulator_reporter.h>
+#include <reporter.h>
 #include <eeschema_settings.h>
 #include <advanced_config.h>
 #include <sim/toolbars_simulator_frame.h>
@@ -68,25 +65,63 @@
 static WX_STRING_REPORTER s_reporter;
 
 
-class SIM_THREAD_REPORTER : public SIMULATOR_REPORTER
+/// A #REPORTER that keeps each line's severity so the console can be filtered.
+class SIM_SEVERITY_STRING_REPORTER : public REPORTER
 {
 public:
-    SIM_THREAD_REPORTER( SIMULATOR_FRAME* aParent ) :
-        m_parent( aParent )
-    {
-    }
-
     REPORTER& Report( const wxString& aText, SEVERITY aSeverity = RPT_SEVERITY_UNDEFINED ) override
     {
-        wxCommandEvent* event = new wxCommandEvent( EVT_SIM_REPORT );
-        event->SetString( aText );
-        wxQueueEvent( m_parent, event );
+        REPORTER::Report( aText, aSeverity );
+
+        // Each reported message is its own line.
+        m_entries.push_back( { aSeverity, aText + wxS( "\n" ) } );
         return *this;
     }
 
-    bool HasMessage() const override
+    void Clear() override
     {
-        return false;       // Technically "indeterminate" rather than false.
+        REPORTER::Clear();
+        m_entries.clear();
+    }
+
+    std::vector<SIM_CONSOLE_ENTRY> TakePendingEntries()
+    {
+        std::vector<SIM_CONSOLE_ENTRY> entries = std::move( m_entries );
+        m_entries.clear();
+        return entries;
+    }
+
+private:
+    std::vector<SIM_CONSOLE_ENTRY> m_entries;
+};
+
+
+class SIM_CONSOLE_REPORTER : public SYNC_REPORTER
+{
+public:
+    SIM_CONSOLE_REPORTER() :
+            SYNC_REPORTER( m_strRep )
+    {
+    }
+
+    std::vector<SIM_CONSOLE_ENTRY> TakePendingEntries()
+    {
+        std::lock_guard lock( m_mutex );
+
+        return m_strRep.TakePendingEntries();
+    }
+
+private:
+    SIM_SEVERITY_STRING_REPORTER m_strRep;
+};
+
+
+class SIM_FRAME_STATE_LISTENER : public SIM_STATE_LISTENER
+{
+public:
+    SIM_FRAME_STATE_LISTENER( SIMULATOR_FRAME* aParent ) :
+        m_parent( aParent )
+    {
     }
 
     void OnSimStateChange( SIMULATOR* aObject, SIM_STATE aNewState ) override
@@ -120,6 +155,8 @@ SIMULATOR_FRAME::SIMULATOR_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
         m_schematicFrame( nullptr ),
         m_toolBar( nullptr ),
         m_ui( nullptr ),
+        m_consoleReporter( nullptr ),
+        m_stateListener( nullptr ),
         m_simFinished( false ),
         m_workbookModified( false )
 {
@@ -138,7 +175,8 @@ SIMULATOR_FRAME::SIMULATOR_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     mainSizer->Add( m_infoBar, 0, wxEXPAND, 0 );
 
     m_tbTopMain = new ACTION_TOOLBAR( this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                                      wxAUI_TB_DEFAULT_STYLE|wxAUI_TB_HORZ_LAYOUT|wxAUI_TB_PLAIN_BACKGROUND );
+                                      wxAUI_TB_DEFAULT_STYLE | wxAUI_TB_HORZ_LAYOUT | wxAUI_TB_PLAIN_BACKGROUND
+                                              | wxAUI_TB_OVERFLOW );
     m_tbTopMain->Realize();
     mainSizer->Add( m_tbTopMain, 0, wxEXPAND, 5 );
 
@@ -159,10 +197,13 @@ SIMULATOR_FRAME::SIMULATOR_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
 
     m_simulator->Init();
 
-    m_reporter = new SIM_THREAD_REPORTER( this );
-    m_simulator->SetReporter( m_reporter );
+    m_consoleReporter = new SIM_CONSOLE_REPORTER();
+    m_stateListener = new SIM_FRAME_STATE_LISTENER( this );
+    m_simulator->SetReporter( m_consoleReporter );
+    m_simulator->SetSimStateListener( m_stateListener );
 
-    m_circuitModel = std::make_shared<SPICE_CIRCUIT_MODEL>( &m_schematicFrame->Schematic() );
+    m_circuitModel = std::make_shared<SPICE_CIRCUIT_MODEL>( &m_schematicFrame->Schematic(),
+                                                            &m_schematicFrame->Kiway() );
 
     setupTools();
     setupUIConditions();
@@ -179,7 +220,6 @@ SIMULATOR_FRAME::SIMULATOR_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     Bind( wxEVT_COMMAND_MENU_SELECTED, wxCommandEventHandler( SIMULATOR_FRAME::onExit ), this, wxID_EXIT );
 
     Bind( EVT_SIM_UPDATE, &SIMULATOR_FRAME::onUpdateSim, this );
-    Bind( EVT_SIM_REPORT, &SIMULATOR_FRAME::onSimReport, this );
     Bind( EVT_SIM_STARTED, &SIMULATOR_FRAME::onSimStarted, this );
     Bind( EVT_SIM_FINISHED, &SIMULATOR_FRAME::onSimFinished, this );
 
@@ -198,6 +238,19 @@ SIMULATOR_FRAME::SIMULATOR_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     Raise();
 
     m_ui->InitWorkbook();
+    m_ui->FlushSimConsole();
+
+    // InitWorkbook() bypasses SIMULATOR_FRAME::LoadWorkbook()'s modified-flag reset.
+    CallAfter(
+            [this]()
+            {
+                // Showing the frame can still resize it, and sash gravity would shift the restored positions
+                m_ui->SetSubWindowsSashSize();
+
+                m_workbookModified = false;
+                UpdateTitle();
+            } );
+
     UpdateTitle();
 }
 
@@ -207,8 +260,10 @@ SIMULATOR_FRAME::~SIMULATOR_FRAME()
     NULL_REPORTER devnull;
 
     m_simulator->Attach( nullptr, wxEmptyString, 0, wxEmptyString, devnull );
+    m_simulator->SetSimStateListener( nullptr );
     m_simulator->SetReporter( nullptr );
-    delete m_reporter;
+    delete m_stateListener;
+    delete m_consoleReporter;
 }
 
 
@@ -379,13 +434,12 @@ bool SIMULATOR_FRAME::LoadSimulator( const wxString& aSimCommand, unsigned aSimO
     if( !m_schematicFrame->ReadyToNetlist( _( "Simulator requires a fully annotated schematic." ) ) )
         return false;
 
-    // If we are using the new connectivity, make sure that we do a full-rebuild
-    if( ADVANCED_CFG::GetCfg().m_IncrementalConnectivity )
-        m_schematicFrame->RecalculateConnections( nullptr, GLOBAL_CLEANUP );
+    m_schematicFrame->PrepareForNetlist();
 
     bool success = m_simulator->Attach( m_circuitModel, aSimCommand, aSimOptions,
                                         Prj().GetProjectPath(), s_reporter );
 
+    m_schematicFrame->RefreshConnectivity( true );
     showNetlistErrors( s_reporter );
 
     return success;
@@ -399,7 +453,45 @@ void SIMULATOR_FRAME::ReloadSimulator( const wxString& aSimCommand, unsigned aSi
     m_simulator->Attach( m_circuitModel, aSimCommand, aSimOptions, Prj().GetProjectPath(),
                          s_reporter );
 
+    m_schematicFrame->RefreshConnectivity( true );
     showNetlistErrors( s_reporter );
+}
+
+
+void SIMULATOR_FRAME::destroyTabPlot( SIM_TAB* aSimTab )
+{
+    wxString oldPlotName = aSimTab->GetSpicePlotName();
+
+    if( oldPlotName.IsEmpty() )
+        return;
+
+    // A run may report a plot that another tab still owns (e.g. an FFT deriving from a TRAN plot,
+    // or an aborted run that produced nothing new).  Never destroy such a shared plot; just forget
+    // this tab's reference to it.
+    if( m_ui->IsPlotOwnedByOtherTab( aSimTab, oldPlotName ) )
+    {
+        aSimTab->SetSpicePlotName( wxEmptyString );
+        return;
+    }
+
+    // A noise run produces a pair of plots (odd spectral density noiseN, even integrated noiseN+1).
+    // Destroy both regardless of which of the pair the tab happened to record.
+    long noiseNumber = 0;
+
+    if( oldPlotName.StartsWith( wxS( "noise" ) ) && oldPlotName.Mid( 5 ).ToLong( &noiseNumber ) )
+    {
+        long spectral = ( noiseNumber % 2 == 0 ) ? noiseNumber - 1 : noiseNumber;
+
+        m_simulator->Command( wxString::Format( wxT( "destroy noise%ld" ), spectral ).ToStdString() );
+        m_simulator->Command(
+                wxString::Format( wxT( "destroy noise%ld" ), spectral + 1 ).ToStdString() );
+    }
+    else
+    {
+        m_simulator->Command( "destroy " + oldPlotName.ToStdString() );
+    }
+
+    aSimTab->SetSpicePlotName( wxEmptyString );
 }
 
 
@@ -425,6 +517,10 @@ void SIMULATOR_FRAME::StartSimulation()
         }
         else
         {
+            // Free the tab's previous FFT plot before recomputing; destroyTabPlot() leaves the
+            // shared TRAN plot it derives from untouched.
+            destroyTabPlot( simTab );
+
             m_simulator->Command( "setplot " + tranSpicePlot.ToStdString() );
 
             wxArrayString commands = wxSplit( simTab->GetSimCommand(), '\n' );
@@ -471,6 +567,11 @@ void SIMULATOR_FRAME::StartSimulation()
     {
         m_simFinished = false;
 
+        // Free this tab's previous plot only once the rerun is committed, so a failed netlist or
+        // a busy simulator leaves the existing results intact.  Other tabs' plots must survive
+        // (e.g. an FFT consumes a prior TRAN plot).
+        destroyTabPlot( simTab );
+
         m_ui->OnSimUpdate();
         m_simulator->Run();
 
@@ -500,6 +601,24 @@ const std::vector<wxString> SIMULATOR_FRAME::SimPlotVectors()
 const std::vector<wxString> SIMULATOR_FRAME::Signals()
 {
     return m_ui->Signals();
+}
+
+
+const std::vector<wxString>& SIMULATOR_FRAME::NativeSignals()
+{
+    return m_ui->NativeSignals();
+}
+
+
+const std::vector<wxString>& SIMULATOR_FRAME::Netnames()
+{
+    return m_ui->Netnames();
+}
+
+
+std::vector<wxString> SIMULATOR_FRAME::DeviceVoltages()
+{
+    return m_ui->DeviceVoltages();
 }
 
 
@@ -543,13 +662,12 @@ bool SIMULATOR_FRAME::LoadWorkbook( const wxString& aPath )
 {
     if( m_ui->LoadWorkbook( aPath ) )
     {
-        UpdateTitle();
-
         // Successfully loading a workbook does not count as modifying it.  Clear the modified
         // flag after all the EVT_WORKBOOK_MODIFIED events have been processed.
         CallAfter( [this]()
                    {
                        m_workbookModified = false;
+                       UpdateTitle();
                    } );
 
         return true;
@@ -583,6 +701,12 @@ void SIMULATOR_FRAME::ToggleSimConsole()
 void SIMULATOR_FRAME::ToggleSimSidePanel()
 {
     m_ui->ToggleSimSidePanel();
+}
+
+
+void SIMULATOR_FRAME::ToggleSmithChart()
+{
+    m_ui->ToggleSmithChart();
 }
 
 
@@ -638,10 +762,13 @@ bool SIMULATOR_FRAME::canCloseWindow( wxCloseEvent& aEvent )
                 filename.SetFullName( Prj().GetProjectName() + wxT( ".wbk" ) );
         }
 
+        // Join literally, a picked file name may hold '$' or a leading '~'
+        filename = FromFsPath( ToFsPath( Prj().GetProjectPath() ) / ToFsPath( filename.GetFullPath() ) );
+
         return HandleUnsavedChanges( this, _( "Save changes to workbook?" ),
                 [&]() -> bool
                 {
-                    return SaveWorkbook( Prj().AbsolutePath( filename.GetFullName() ) );
+                    return SaveWorkbook( filename.GetFullPath() );
                 } );
     }
 
@@ -673,7 +800,7 @@ void SIMULATOR_FRAME::setupUIConditions()
     EDA_BASE_FRAME::setupUIConditions();
 
     ACTION_MANAGER*   mgr = m_toolManager->GetActionManager();
-    wxASSERT( mgr );
+    wxCHECK2( mgr, return );
 
     auto showGridCondition =
             [this]( const SELECTION& aSel )
@@ -701,6 +828,26 @@ void SIMULATOR_FRAME::setupUIConditions()
             {
                 return m_ui->DarkModePlots();
             };
+
+    auto smithChartCondition =
+            [this]( const SELECTION& aSel )
+            {
+                SIM_PLOT_TAB* plotTab = dynamic_cast<SIM_PLOT_TAB*>( GetCurrentSimTab() );
+                return plotTab && plotTab->IsSmithMode();
+            };
+
+    auto haveSPPlot =
+            [this]( const SELECTION& aSel )
+            {
+                SIM_PLOT_TAB* plotTab = dynamic_cast<SIM_PLOT_TAB*>( GetCurrentSimTab() );
+                return plotTab && plotTab->GetSimType() == ST_SP;
+            };
+
+    auto trackCursorCondition = [this]( const SELECTION& aSel )
+    {
+        SIM_PLOT_TAB* plotTab = dynamic_cast<SIM_PLOT_TAB*>( GetCurrentSimTab() );
+        return plotTab && plotTab->IsTrackCursorEnabled();
+    };
 
     auto simRunning =
             [this]( const SELECTION& aSel )
@@ -784,7 +931,10 @@ void SIMULATOR_FRAME::setupUIConditions()
     mgr->SetConditions( SCH_ACTIONS::toggleGrid,            CHECK( showGridCondition ) );
     mgr->SetConditions( SCH_ACTIONS::toggleLegend,          CHECK( showLegendCondition ) );
     mgr->SetConditions( SCH_ACTIONS::toggleDottedSecondary, CHECK( showDottedCondition ) );
+    mgr->SetConditions( SCH_ACTIONS::toggleSmithChart,
+                        ACTION_CONDITIONS().Check( smithChartCondition ).Enable( haveSPPlot ) );
     mgr->SetConditions( SCH_ACTIONS::toggleDarkModePlots,   CHECK( darkModePlotCondition ) );
+    mgr->SetConditions( SCH_ACTIONS::toggleTrackCursor,     CHECK( trackCursorCondition ) );
 
     mgr->SetConditions( SCH_ACTIONS::newAnalysisTab,        ENABLE( SELECTION_CONDITIONS::ShowAlways ) );
     mgr->SetConditions( SCH_ACTIONS::simAnalysisProperties, ENABLE( haveSim ) );
@@ -805,8 +955,17 @@ void SIMULATOR_FRAME::onSimStarted( wxCommandEvent& aEvent )
 }
 
 
+std::vector<SIM_CONSOLE_ENTRY> SIMULATOR_FRAME::TakeSimReportEntries()
+{
+    return m_consoleReporter->TakePendingEntries();
+}
+
+
 void SIMULATOR_FRAME::onSimFinished( wxCommandEvent& aEvent )
 {
+    if( IsClosing() )
+        return;
+
     // Sometimes (for instance with a directive like wrdata my_file.csv "my_signal")
     // the simulator is in idle state (simulation is finished), but still running, during
     // the time the file is written. So gives a slice of time to fully finish the work:
@@ -859,6 +1018,12 @@ void SIMULATOR_FRAME::onUpdateSim( wxCommandEvent& aEvent )
 
     if( simulatorLock.owns_lock() )
     {
+        // Tuner drags and multi-run steps rerun through here without going through
+        // StartSimulation(), so free the prior plot to keep repeated updates from leaking.  A
+        // multi-run step's data is already copied into m_multiRunState before the next step.
+        if( SIM_TAB* simTab = m_ui->GetCurrentSimTab() )
+            destroyTabPlot( simTab );
+
         m_ui->OnSimUpdate();
         m_simulator->Run();
     }
@@ -868,12 +1033,6 @@ void SIMULATOR_FRAME::onUpdateSim( wxCommandEvent& aEvent )
     }
 
     updateInProgress = false;
-}
-
-
-void SIMULATOR_FRAME::onSimReport( wxCommandEvent& aEvent )
-{
-    m_ui->OnSimReport( aEvent.GetString() );
 }
 
 
@@ -896,7 +1055,6 @@ void SIMULATOR_FRAME::OnModify()
 
 
 wxDEFINE_EVENT( EVT_SIM_UPDATE, wxCommandEvent );
-wxDEFINE_EVENT( EVT_SIM_REPORT, wxCommandEvent );
 
 wxDEFINE_EVENT( EVT_SIM_STARTED, wxCommandEvent );
 wxDEFINE_EVENT( EVT_SIM_FINISHED, wxCommandEvent );

@@ -14,13 +14,10 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <qa_utils/file_utils.h>
 #include <qa_utils/wx_utils/unit_test_utils.h>
 
 #include <eda_item.h>
@@ -29,10 +26,11 @@
 #include <base_units.h>
 #include <algorithm>
 #include <cstring>
+#include <clocale>
+#include <locale>
 #include <limits>
 #include <wx/ffile.h>
 #include <wx/filefn.h>
-#include <wx/filename.h>
 
 
 class TEST_GRAPHICS_IMPORTER : public GRAPHICS_IMPORTER
@@ -282,7 +280,9 @@ BOOST_AUTO_TEST_CASE( DxfSourceLayersArePreserved )
         "0\n"
         "EOF\n";
 
-    wxString dxfPath = wxFileName::CreateTempFileName( wxS( "kicad_dxf_layers" ) );
+    KI_TEST::SCOPED_TEMP_DIR tempDir( "kicad_dxf_layers" );
+    const wxString           dxfPath = tempDir.CreateChildFileStr( "layers.dxf" );
+
     BOOST_REQUIRE( !dxfPath.IsEmpty() );
 
     {
@@ -298,7 +298,6 @@ BOOST_AUTO_TEST_CASE( DxfSourceLayersArePreserved )
     plugin.SetImporter( &importer );
 
     BOOST_REQUIRE( plugin.Load( dxfPath ) );
-    wxRemoveFile( dxfPath );
 
     std::vector<wxString> sourceLayers = plugin.GetSourceLayers();
 
@@ -312,6 +311,48 @@ BOOST_AUTO_TEST_CASE( DxfSourceLayersArePreserved )
     BOOST_REQUIRE_EQUAL( importer.m_lines.size(), 1 );
     BOOST_REQUIRE_EQUAL( importer.m_lineSourceLayers.size(), 1 );
     BOOST_CHECK_EQUAL( importer.m_lineSourceLayers[0], wxS( "Outline" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( NativeDxfImportPreservesLocales )
+{
+    DXF_IMPORT_PLUGIN plugin;
+    TEST_GRAPHICS_IMPORTER importer;
+    plugin.SetUnit( DXF_IMPORT_UNITS::MM );
+    plugin.SetImporter( &importer );
+
+    const std::string cLocale = std::setlocale( LC_ALL, nullptr );
+    const std::string cppLocale = std::locale().name();
+    const wxString path = wxString::FromUTF8( KI_TEST::GetTestDataRootDir() )
+                          + wxS( "/common/import_gfx/issue22127_fusion360_splines.dxf" );
+
+    BOOST_REQUIRE( plugin.Load( path ) );
+    BOOST_REQUIRE( plugin.Import() );
+    BOOST_CHECK_EQUAL( std::string( std::setlocale( LC_ALL, nullptr ) ), cLocale );
+    BOOST_CHECK_EQUAL( std::locale().name(), cppLocale );
+}
+
+
+BOOST_AUTO_TEST_CASE( DxfForgedPointCountsIssue26011 )
+{
+    auto importDxf = []( const wxString& aName )
+    {
+        DXF_IMPORT_PLUGIN      plugin;
+        TEST_GRAPHICS_IMPORTER importer;
+        plugin.SetUnit( DXF_IMPORT_UNITS::MM );
+        plugin.SetImporter( &importer );
+
+        const wxString path =
+                wxString::FromUTF8( KI_TEST::GetTestDataRootDir() ) + wxS( "/common/import_gfx/" ) + aName;
+
+        BOOST_REQUIRE( plugin.Load( path ) );
+        BOOST_REQUIRE( plugin.Import() );
+        return importer.m_lines.size();
+    };
+
+    // Both files declare over a billion points but supply at most two
+    BOOST_CHECK_EQUAL( importDxf( wxS( "issue26011_lwpolyline.dxf" ) ), 1 );
+    BOOST_CHECK_EQUAL( importDxf( wxS( "issue26011_spline.dxf" ) ), 0 );
 }
 
 

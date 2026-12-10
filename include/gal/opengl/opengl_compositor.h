@@ -17,11 +17,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -81,6 +77,17 @@ public:
 
     // @copydoc COMPOSITOR::Present()
     virtual void Present() override;
+
+    /**
+     * Give up ownership of the GL objects without deleting them.
+     *
+     * Used when the owning context can no longer be made current.  A delete would then be
+     * executed against whichever context is current, which may belong to another share group
+     * entirely - the 3D canvas creates unshared contexts - and would destroy an unrelated
+     * object that happens to carry the same name.  The names are released when the owning
+     * context is destroyed.
+     */
+    void Abandon();
 
     // Constant used by glBindFramebuffer to turn off rendering to framebuffers
     static const unsigned int DIRECT_RENDERING = 0;

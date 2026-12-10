@@ -15,24 +15,27 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/gpl-3.0.html
- * or you may search the http://www.gnu.org website for the version 3 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "allegro_builder.h"
 #include "allegro_db_utils.h"
+#include "convert/allegro_db.h"
+#include "layer_ids.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <regex>
 #include <set>
+#include <string>
 #include <tuple>
 #include <unordered_set>
 
 #include <convert/allegro_pcb_structs.h>
 
+#include <wx/arrstr.h>
 #include <wx/log.h>
 
 #include <core/profile.h>
@@ -42,8 +45,11 @@
 #include <board_design_settings.h>
 #include <convert_basic_shapes_to_polygon.h>
 #include <geometry/shape_utils.h>
+#include <trigo.h>
+#include <hash.h>
 #include <project/net_settings.h>
 #include <footprint.h>
+#include <lib_id.h>
 #include <netclass.h>
 #include <pad.h>
 #include <pcb_group.h>
@@ -81,9 +87,10 @@ static uint32_t PadGetNextInFootprint( const BLOCK_BASE& aBlock )
 
     if( type != 0x32 )
     {
-        THROW_IO_ERROR(
-                wxString::Format( "Unexpected next item in 0x32 pad list: block type %#04x, offset %#lx, key %#010x",
-                                  type, aBlock.GetOffset(), aBlock.GetKey() ) );
+        THROW_IO_ERRORF( wxT( "Unexpected next item in 0x32 pad list: block type %#04x, offset %#lx, key %#010x" ),
+                         type,
+                         aBlock.GetOffset(),
+                         aBlock.GetKey() );
     }
 
     // When iterating in a footprint use this field, not m_Next.
@@ -184,13 +191,7 @@ static const std::unordered_map<LAYER_INFO, wxString> s_OptionalFixedMappings = 
 // clang-format on
 
 
-/**
- * Build a unique display name for a LAYER_INFO entry from the static maps above,
- * suitable for presentation in the layer mapping dialog.
- *
- * Refer to https://www.artwork.com/all2dxf/alleggeo.htm for layer orders.
- */
-static wxString layerInfoDisplayName( const LAYER_INFO& aLayerInfo )
+static wxString layerClassDisplayName( uint8_t aClass )
 {
     // clang-format off
     static const std::unordered_map<uint8_t, wxString> s_ClassNames = {
@@ -215,7 +216,26 @@ static wxString layerInfoDisplayName( const LAYER_INFO& aLayerInfo )
         { LAYER_INFO::CLASS::BOUNDARY,              wxS( "Boundary" ) },
         { LAYER_INFO::CLASS::CONSTRAINTS_REGION,    wxS( "Constraints Region" ) },
     };
+    // clang-format on
 
+    const auto classIt = s_ClassNames.find( aClass );
+
+    if( classIt != s_ClassNames.end() )
+        return classIt->second;
+
+    return wxString::Format( wxS( "Class_%02X" ), aClass );
+}
+
+
+/**
+ * Build a unique display name for a LAYER_INFO entry from the static maps above,
+ * suitable for presentation in the layer mapping dialog.
+ *
+ * Refer to https://www.artwork.com/all2dxf/alleggeo.htm for layer orders.
+ */
+static wxString layerInfoDisplayName( const LAYER_INFO& aLayerInfo )
+{
+    // clang-format off
     static const std::unordered_map<uint8_t, wxString> s_BoardGeomSubclassNames = {
         { LAYER_INFO::SUBCLASS::BGEOM_OUTLINE,              wxS( "Outline" ) },
         { LAYER_INFO::SUBCLASS::BGEOM_CONSTRAINT_AREA,      wxS( "Constraint Area" ) },
@@ -340,13 +360,7 @@ static wxString layerInfoDisplayName( const LAYER_INFO& aLayerInfo )
     };
     // clang-format on
 
-    wxString   className;
-    const auto classIt = s_ClassNames.find( aLayerInfo.m_Class );
-
-    if( classIt != s_ClassNames.end() )
-        className = classIt->second;
-    else
-        className = wxString::Format( wxS( "Class_%02X" ), aLayerInfo.m_Class );
+    const wxString className = layerClassDisplayName( aLayerInfo.m_Class );
 
     wxString subclassName;
 
@@ -373,7 +387,7 @@ static wxString layerInfoDisplayName( const LAYER_INFO& aLayerInfo )
         subclassName = wxString::Format( wxS( "Subclass_%02X" ), aLayerInfo.m_Subclass );
     }
 
-    return className + wxS( "/" ) + subclassName;
+    return className + wxS( "." ) + subclassName;
 }
 
 
@@ -395,6 +409,24 @@ static bool layerIsZone( const LAYER_INFO& aLayerInfo )
          aLayerInfo.m_Class == LAYER_INFO::CLASS::PACKAGE_KEEPOUT ||
          aLayerInfo.m_Class == LAYER_INFO::CLASS::ROUTE_KEEPOUT ||
          aLayerInfo.m_Class == LAYER_INFO::CLASS::VIA_KEEPOUT )
+        return true;
+
+    // Some manufacturing subclasses work better as rule areas (zones) rather than
+    // shapes.
+    if( aLayerInfo.m_Class == LAYER_INFO::CLASS::MANUFACTURING
+        && ( aLayerInfo.m_Subclass == LAYER_INFO::SUBCLASS::MFR_NO_GLOSS_ALL
+             || aLayerInfo.m_Subclass == LAYER_INFO::SUBCLASS::MFR_NO_GLOSS_TOP
+             || aLayerInfo.m_Subclass == LAYER_INFO::SUBCLASS::MFR_NO_GLOSS_BOTTOM
+             || aLayerInfo.m_Subclass == LAYER_INFO::SUBCLASS::MFR_NO_GLOSS_INTERNAL
+             || aLayerInfo.m_Subclass == LAYER_INFO::SUBCLASS::MFR_NO_PROBE_BOTTOM
+             || aLayerInfo.m_Subclass == LAYER_INFO::SUBCLASS::MFR_NO_PROBE_TOP
+             || aLayerInfo.m_Subclass == LAYER_INFO::SUBCLASS::MFR_PROBE_BOTTOM
+             || aLayerInfo.m_Subclass == LAYER_INFO::SUBCLASS::MFR_PROBE_TOP ) )
+        return true;
+
+    if( aLayerInfo.m_Class == LAYER_INFO::CLASS::PACKAGE_GEOMETRY
+        && ( aLayerInfo.m_Subclass == LAYER_INFO::SUBCLASS::PGEOM_DFA_BOUND_BOTTOM
+             || aLayerInfo.m_Subclass == LAYER_INFO::SUBCLASS::PGEOM_DFA_BOUND_TOP ) )
         return true;
 
     return false;
@@ -450,6 +482,22 @@ LAYER_INFO expectLayerFromBlock( const BLOCK_BASE& aBlock )
 }
 
 
+/// Map a 0-based copper index (0 = F_Cu, aTotal-1 = B_Cu) to a KiCad copper layer.
+static PCB_LAYER_ID nthCopperLayerId( int aIndex, int aTotal )
+{
+    if( aIndex <= 0 )
+        return F_Cu;
+
+    if( aIndex >= aTotal - 1 )
+        return B_Cu;
+
+    return ToLAYER_ID( In1_Cu + ( aIndex - 1 ) * 2 );
+}
+
+
+/// Layer list property bit of a negative plane layer
+static constexpr uint32_t LAYER_PROP_PLANE = 0x100;
+
 /**
  * Class to handle the mapping for Allegro CLASS/SUBCLASS idiom to KiCad layers.
  */
@@ -463,16 +511,19 @@ class ALLEGRO::LAYER_MAPPER
     struct CUSTOM_LAYER
     {
         wxString m_Name;
+        uint32_t m_Properties = 0;
         // LAYER_ARTWORK: POSITIVE/NEGATIVE
         // LAYER_USE: empty, EMBEDDED_PLANE, ...?
         // bool m_IsConductor;
     };
 
 public:
-    LAYER_MAPPER( const BRD_DB& aRawBoard, BOARD& aBoard, const LAYER_MAPPING_HANDLER& aLayerMappingHandler ) :
+    LAYER_MAPPER( const BRD_DB& aRawBoard, BOARD& aBoard, const LAYER_MAPPING_HANDLER& aLayerMappingHandler,
+                  REPORTER& aReporter ) :
             m_layerMappingHandler( aLayerMappingHandler ),
             m_brdDb( aRawBoard ),
-            m_board( aBoard )
+            m_board( aBoard ),
+            m_reporter( aReporter )
     {}
 
     void ProcessLayerList( uint8_t aClass, const BLK_0x2A_LAYER_LIST& aList )
@@ -488,14 +539,20 @@ public:
                 {
                     const wxString& layerName = m_brdDb.GetString( entry.mLayerNameId );
 
-                    classLayers.emplace_back( CUSTOM_LAYER( layerName ) );
+                    CUSTOM_LAYER layer( layerName );
+                    layer.m_Properties = entry.m_Properties;
+
+                    classLayers.emplace_back( std::move( layer ) );
                 }
             }
             else if( aList.m_NonRefEntries.has_value() )
             {
                 for( const BLK_0x2A_LAYER_LIST::NONREF_ENTRY& entry : aList.m_NonRefEntries.value() )
                 {
-                    classLayers.emplace_back( CUSTOM_LAYER( entry.m_Name ) );
+                    CUSTOM_LAYER layer( entry.m_Name );
+                    layer.m_Properties = entry.m_Properties;
+
+                    classLayers.emplace_back( std::move( layer ) );
                 }
             }
             else
@@ -524,32 +581,97 @@ public:
         if( customLayerIt == m_ClassCustomLayerLists.end() || !customLayerIt->second )
         {
             wxLogTrace( traceAllegroBuilder, "No ETCH layer class found; cannot finalize layers" );
+
+            // Nothing will be mapped, so a layer added from here on can be named right away.
+            m_layersFinalized = true;
             return;
         }
 
         const std::vector<CUSTOM_LAYER>& etchLayers = *customLayerIt->second;
         const size_t                     numCuLayers = etchLayers.size();
 
-        m_board.GetDesignSettings().SetCopperLayerCount( numCuLayers );
+        m_etchLayerCount = static_cast<int>( numCuLayers );
 
+        // KiCad boards need an even copper layer count, so an odd stackup gets an empty inner layer
+        m_board.GetDesignSettings().SetCopperLayerCount( static_cast<int>( numCuLayers + numCuLayers % 2 ) );
+
+        // Reserve built-in KiCad layer names, copper names, and static mapping names so
+        // non-ETCH custom layers (e.g. DRAWING_FORMAT.TOP or DRAWING_FORMAT.BOTTOM
+        // artwork callout layers) do not collide in the name-keyed mapping table or
+        // produce duplicate layer names on the board.
+        m_reservedLayerNames.clear();
+        m_namedUserLayers.clear();
+
+        for( PCB_LAYER_ID id : LSET::AllNonCuMask().Seq() )
+        {
+            if( !IsUserLayer( id ) )
+            {
+                m_reservedLayerNames.insert( m_board.GetStandardLayerName( id ) );
+            }
+            else if( m_board.IsLayerEnabled( id ) && hasOwnName( id ) )
+            {
+                // A board we are appending to already named this layer. It is not ours to take.
+                m_reservedLayerNames.insert( m_board.GetLayerName( id ) );
+                m_namedUserLayers.insert( id );
+            }
+        }
+
+        for( const auto& [layerInfo, kiLayer] : s_LayerKiMap )
+            m_reservedLayerNames.insert( layerInfoDisplayName( layerInfo ) );
+
+        std::vector<wxString>         etchNames;
         std::vector<INPUT_LAYER_DESC> inputLayers;
+        std::set<wxString>            describedLayers;
+        etchNames.reserve( numCuLayers );
+
+        // The handler answers by name, so a repeated name is a row the user cannot map on its
+        // own. Keep the first descriptor for a name and drop the later ones.
+        auto addInputLayer =
+                [&]( const wxString& aName, PCB_LAYER_ID aAutoMapLayer, const LSET& aPermittedLayers, bool aRequired )
+        {
+            if( !describedLayers.insert( aName ).second )
+                return;
+
+            INPUT_LAYER_DESC desc;
+            desc.Name = aName;
+            desc.AutoMapLayer = aAutoMapLayer;
+            desc.PermittedLayers = aPermittedLayers;
+            desc.Required = aRequired;
+            inputLayers.push_back( desc );
+        };
 
         for( size_t li = 0; li < numCuLayers; ++li )
         {
-            INPUT_LAYER_DESC desc;
-            desc.Name = etchLayers[li].m_Name;
-            desc.AutoMapLayer = getNthCopperLayer( li, numCuLayers );
-            desc.PermittedLayers = LSET::AllCuMask();
-            desc.Required = true;
-            inputLayers.push_back( desc );
+            const PCB_LAYER_ID defaultCu = getNthCopperLayer( li, numCuLayers );
+            wxString           cuName = SanitizeLayerName( etchLayers[li].m_Name );
+
+            if( cuName.IsEmpty() )
+                cuName = m_board.GetStandardLayerName( defaultCu );
+
+            cuName = unusedLayerName( cuName );
+            m_reservedLayerNames.insert( cuName );
+            etchNames.push_back( cuName );
+
+            addInputLayer( cuName, defaultCu, LSET::AllCuMask(), true );
         }
 
-        // Add non-ETCH custom layers so they appear in the layer mapping dialog
-        const std::vector<CUSTOM_LAYER>* etchList = m_ClassCustomLayerLists[LAYER_INFO::CLASS::ETCH];
-        int nextAutoUser = 0;
+        // Add non-ETCH custom layers in deterministic class/subclass order so they
+        // appear consistently in the layer mapping dialog.
+        const std::vector<CUSTOM_LAYER>*           etchList = customLayerIt->second;
+        int                                        nextAutoUser = m_numUserLayersUsed;
+        std::vector<uint8_t>                       sortedClasses;
+        sortedClasses.reserve( m_ClassCustomLayerLists.size() );
 
         for( const auto& [classId, layerList] : m_ClassCustomLayerLists )
+            sortedClasses.push_back( classId );
+
+        std::sort( sortedClasses.begin(), sortedClasses.end() );
+        m_customLayerDialogNames.clear();
+
+        for( uint8_t classId : sortedClasses )
         {
+            const std::vector<CUSTOM_LAYER>* layerList = m_ClassCustomLayerLists.at( classId );
+
             if( classId == LAYER_INFO::CLASS::ETCH || layerList == etchList )
                 continue;
 
@@ -561,61 +683,130 @@ public:
                 if( s_LayerKiMap.count( li ) )
                     continue;
 
-                INPUT_LAYER_DESC desc;
-                desc.Name = layerInfoDisplayName( li );
+                wxString dialogName = SanitizeLayerName( layerList->at( si ).m_Name );
 
-                if( layerList->at( si ).m_Name.length() > 0 )
-                    desc.Name = layerList->at( si ).m_Name;
+                if( dialogName.IsEmpty() )
+                    dialogName = layerInfoDisplayName( li );
+                else if( m_reservedLayerNames.count( dialogName ) )
+                    dialogName = layerClassDisplayName( classId ) + wxS( "." ) + dialogName;
 
-                desc.AutoMapLayer = getNthUserLayer( nextAutoUser++ );
-                desc.PermittedLayers = LSET::AllLayersMask();
-                desc.Required = false;
-                inputLayers.push_back( desc );
+                // Subclasses that share a name share a layer, so this name is not claimed here.
+                dialogName = unusedLayerName( dialogName );
 
-                m_customLayerDialogNames[li] = desc.Name;
+                m_customLayerDialogNames.emplace_back( li, dialogName );
+
+                if( !describedLayers.count( dialogName ) && !m_MappedOptionalLayers.count( dialogName ) )
+                {
+                    if( nextAutoUser >= MAX_USER_DEFINED_LAYERS )
+                        reportUserLayerLimit();
+
+                    addInputLayer( dialogName, getNthUserLayer( nextAutoUser++ ), LSET::AllLayersMask(), false );
+                }
             }
         }
 
         // The layers that maybe lump together multiple Allegro class:subclasses
-        // into a single, named, KiCad layer
+        // into a single, named, KiCad layer. Sorted, so the dialog rows and the names that win
+        // a shared layer do not depend on how the maps happen to be laid out.
+        std::vector<wxString> optionalNames;
+        optionalNames.reserve( m_MappedOptionalLayers.size() );
+
         for( const auto& [layerName, kiLayer] : m_MappedOptionalLayers )
-        {
-            INPUT_LAYER_DESC desc;
-            desc.Name = layerName;
-            desc.AutoMapLayer = kiLayer;
-            desc.PermittedLayers = LSET::AllLayersMask();
-            desc.Required = false;
-            inputLayers.push_back( desc );
-        }
+            optionalNames.push_back( layerName );
+
+        std::sort( optionalNames.begin(), optionalNames.end() );
+
+        for( const wxString& layerName : optionalNames )
+            addInputLayer( layerName, m_MappedOptionalLayers.at( layerName ), LSET::AllLayersMask(), false );
+
+        std::vector<LAYER_INFO> staticLayers;
+        staticLayers.reserve( s_LayerKiMap.size() );
 
         for( const auto& [layerInfo, kiLayer] : s_LayerKiMap )
+            staticLayers.push_back( layerInfo );
+
+        std::sort( staticLayers.begin(), staticLayers.end(),
+                   []( const LAYER_INFO& aLhs, const LAYER_INFO& aRhs )
+                   {
+                       return std::tie( aLhs.m_Class, aLhs.m_Subclass ) < std::tie( aRhs.m_Class, aRhs.m_Subclass );
+                   } );
+
+        for( const LAYER_INFO& layerInfo : staticLayers )
         {
-            INPUT_LAYER_DESC desc;
-            desc.Name = layerInfoDisplayName( layerInfo );
-            desc.AutoMapLayer = kiLayer;
-            desc.PermittedLayers = LSET::AllLayersMask();
-            desc.Required = false;
-            inputLayers.push_back( desc );
+            addInputLayer( layerInfoDisplayName( layerInfo ), s_LayerKiMap.at( layerInfo ), LSET::AllLayersMask(),
+                           false );
         }
 
         std::map<wxString, PCB_LAYER_ID> resolvedMapping = m_layerMappingHandler( inputLayers );
+
+        // A handler is free to leave a copper layer out, so each one keeps its default in that
+        // case. Resolve them once, both the enabled set and the mapping below need them.
+        std::vector<PCB_LAYER_ID> etchLayerIds;
+        etchLayerIds.reserve( numCuLayers );
+
+        for( size_t li = 0; li < numCuLayers; ++li )
+        {
+            auto it = resolvedMapping.find( etchNames[li] );
+
+            etchLayerIds.push_back( ( it != resolvedMapping.end() && it->second != PCB_LAYER_ID::UNDEFINED_LAYER )
+                                            ? it->second
+                                            : getNthCopperLayer( li, numCuLayers ) );
+        }
+
+        // Enable all mapped layers first so BOARD::SetLayerName() accepts their names. A new
+        // board comes with unnamed user layers enabled, and those are not ours to keep.
+        LSET enabledLayersMask = m_board.GetEnabledLayers();
+
+        for( PCB_LAYER_ID id : LSET::UserDefinedLayersMask().Seq() )
+        {
+            if( !hasOwnName( id ) )
+                enabledLayersMask.reset( id );
+        }
+
+        for( PCB_LAYER_ID lId : etchLayerIds )
+            enabledLayersMask |= LSET{ lId };
+
+        for( const auto& [name, layerId] : resolvedMapping )
+        {
+            if( layerId != PCB_LAYER_ID::UNDEFINED_LAYER )
+                enabledLayersMask |= LSET{ layerId };
+        }
+
+        m_board.SetEnabledLayers( enabledLayersMask );
+
+        int userLayers = 0;
+
+        for( int u = 0; u < MAX_USER_DEFINED_LAYERS; ++u )
+        {
+            if( enabledLayersMask.Contains( getNthUserLayer( u ) ) )
+            {
+                userLayers++;
+                m_numUserLayersUsed = std::max( m_numUserLayersUsed, u + 1 );
+            }
+        }
+
+        wxLogTrace( traceAllegroBuilder, "After mapping, there are %d user layers", userLayers );
 
         // Apply copper layer mapping
         for( size_t li = 0; li < numCuLayers; ++li )
         {
             const LAYER_INFO layerInfo{ LAYER_INFO::CLASS::ETCH, static_cast<uint8_t>( li ) };
-            const wxString&  layerName = etchLayers[li].m_Name;
 
-            auto it = resolvedMapping.find( layerName );
-            PCB_LAYER_ID lId = ( it != resolvedMapping.end() ) ? it->second
-                                                               : getNthCopperLayer( li, numCuLayers );
-
-            m_customLayerToKiMap[layerInfo] = lId;
-            m_board.SetLayerName( lId, layerName );
+            m_customLayerToKiMap[layerInfo] = etchLayerIds[li];
+            m_board.SetLayerName( etchLayerIds[li], etchNames[li] );
         }
 
+        auto assignUserLayerName = [this]( PCB_LAYER_ID aLayerId, const wxString& aName )
+        {
+            if( !IsUserLayer( aLayerId ) || !m_namedUserLayers.insert( aLayerId ).second )
+                return;
+
+            m_reservedLayerNames.insert( aName );
+            m_board.SetLayerName( aLayerId, aName );
+        };
+
         // Apply non-copper static layer mapping from the handler result
-        for( const auto& [layerInfo, defaultKiLayer] : s_LayerKiMap )
+        for( const LAYER_INFO& layerInfo : staticLayers )
         {
             const wxString displayName = layerInfoDisplayName( layerInfo );
 
@@ -624,7 +815,20 @@ public:
             if( rmIt != resolvedMapping.end() && rmIt->second != PCB_LAYER_ID::UNDEFINED_LAYER )
             {
                 m_staticLayerOverrides[layerInfo] = rmIt->second;
+                assignUserLayerName( rmIt->second, displayName );
             }
+        }
+
+        // Apply pre-mapped optional layers from the handler result
+        for( const wxString& layerName : optionalNames )
+        {
+            PCB_LAYER_ID& kiLayer = m_MappedOptionalLayers.at( layerName );
+            auto          rmIt = resolvedMapping.find( layerName );
+
+            if( rmIt != resolvedMapping.end() && rmIt->second != PCB_LAYER_ID::UNDEFINED_LAYER )
+                kiLayer = rmIt->second;
+
+            assignUserLayerName( kiLayer, layerName );
         }
 
         // Apply custom layer mapping from the handler result
@@ -635,29 +839,18 @@ public:
             if( rmIt != resolvedMapping.end() && rmIt->second != PCB_LAYER_ID::UNDEFINED_LAYER )
             {
                 m_customLayerToKiMap[layerInfo] = rmIt->second;
-                m_board.SetLayerName( rmIt->second, dialogName );
+                m_MappedOptionalLayers.try_emplace( dialogName, rmIt->second );
+                assignUserLayerName( rmIt->second, dialogName );
             }
         }
 
-        // Enable all the layers we ended up mapping to
-        LSET enabledLayersMask = m_board.GetEnabledLayers();
-        int userLayers = 0;
         for( const auto& [name, layerId] : resolvedMapping )
         {
-            if( layerId != PCB_LAYER_ID::UNDEFINED_LAYER )
-                enabledLayersMask |= LSET{ layerId };
-
-            if( IsUserLayer( layerId ) )
-                userLayers++;
-
             wxLogTrace( traceAllegroBuilder, "Mapping Allegro layer '%s' to KiCad layer '%s' (%d)", name,
                         m_board.GetLayerName( layerId ), layerId );
-
-            m_board.SetLayerName( layerId, name );
         }
-        m_board.SetEnabledLayers( enabledLayersMask );
-        wxLogTrace( traceAllegroBuilder, "After mapping, there are %d user layers", userLayers );
-        m_board.GetDesignSettings().SetUserDefinedLayerCount( userLayers );
+
+        m_layersFinalized = true;
     }
 
     PCB_LAYER_ID GetLayer( const LAYER_INFO& aLayerInfo )
@@ -681,9 +874,9 @@ public:
             // exceed the copper layer count and must fall through to the custom
             // layer mapping below.
             const auto etchIt = m_ClassCustomLayerLists.find( LAYER_INFO::CLASS::ETCH );
-            if( etchIt != m_ClassCustomLayerLists.end()
-                && cLayerList == etchIt->second
-                && aLayerInfo.m_Subclass < cLayerList->size() )
+
+            if( etchIt != m_ClassCustomLayerLists.end() && cLayerList == etchIt->second
+                && IsEtchSubclass( aLayerInfo.m_Subclass ) )
             {
                 const PCB_LAYER_ID cuLayer = getNthCopperLayer( aLayerInfo.m_Subclass, cLayerList->size() );
                 // Remember this mapping
@@ -728,8 +921,44 @@ public:
     }
 
     /**
+     * Plane layers are drawn as negatives, so a line on one is a void and not copper. This is a property of the
+     * source layer, as several source layers can share one KiCad layer.
+     */
+    bool IsPlaneLayer( const LAYER_INFO& aLayerInfo ) const
+    {
+        const auto etchIt = m_ClassCustomLayerLists.find( LAYER_INFO::CLASS::ETCH );
+        const auto classIt = m_ClassCustomLayerLists.find( aLayerInfo.m_Class );
+
+        // Other classes can draw on the copper layers through the same list
+        if( etchIt == m_ClassCustomLayerLists.end() || classIt == m_ClassCustomLayerLists.end()
+            || classIt->second != etchIt->second || !etchIt->second
+            || aLayerInfo.m_Subclass >= etchIt->second->size() )
+        {
+            return false;
+        }
+
+        return ( etchIt->second->at( aLayerInfo.m_Subclass ).m_Properties & LAYER_PROP_PLANE ) != 0;
+    }
+
+    /**
+     * Return whether this subclass indexes the ETCH layer list, i.e. names a copper layer.
+     *
+     * BOUNDARY and other classes share the ETCH list, but their subclass values can run past the
+     * end of it (0xFD Team Design partitions, for example). Those do not name a copper layer.
+     */
+    bool IsEtchSubclass( uint8_t aSubclass ) const
+    {
+        const auto etchIt = m_ClassCustomLayerLists.find( LAYER_INFO::CLASS::ETCH );
+
+        return etchIt != m_ClassCustomLayerLists.end() && etchIt->second && aSubclass < etchIt->second->size();
+    }
+
+
+    /**
      * Return whether this layer ID is something we mapped to, or the catch-all unmapped layer.
      */
+    int GetEtchLayerCount() const { return m_etchLayerCount; }
+
     bool IsLayerMapped( PCB_LAYER_ID aLayerId ) const
     {
         return aLayerId != m_unmappedLayer;
@@ -741,6 +970,7 @@ public:
      *
      * Use this function to create/choose a user layer instead.
      */
+
     PCB_LAYER_ID GetPlaceBounds( bool aTop )
     {
         const wxString name = aTop ? "PLACE_BOUND_TOP" : "PLACE_BOUND_BOTTOM";
@@ -843,17 +1073,54 @@ public:
 private:
     static PCB_LAYER_ID getNthCopperLayer( int aNum, int aTotal )
     {
-        if( aNum == 0 )
-            return F_Cu;
-        if( aNum == aTotal - 1 )
-            return B_Cu;
-        return ToLAYER_ID( 2 * ( aNum + 1 ) );
+        return nthCopperLayerId( aNum, aTotal );
+    }
+
+    /**
+     * Return whether a layer carries a name of its own rather than its standard KiCad name.
+     */
+    bool hasOwnName( PCB_LAYER_ID aLayerId ) const
+    {
+        return m_board.GetLayerName( aLayerId ) != m_board.GetStandardLayerName( aLayerId );
+    }
+
+    /**
+     * Return a name close to aName that no layer has taken yet. The name is not claimed, so a
+     * caller that means to keep it has to add it to the reserved names itself.
+     */
+    wxString unusedLayerName( const wxString& aName ) const
+    {
+        wxString name = aName;
+
+        for( int suffix = 2; m_reservedLayerNames.count( name ); ++suffix )
+            name = wxString::Format( wxS( "%s_%d" ), aName, suffix );
+
+        return name;
     }
 
     static PCB_LAYER_ID getNthUserLayer( int aNum )
     {
         aNum = std::min( aNum, MAX_USER_DEFINED_LAYERS - 1 );
         return ToLAYER_ID( static_cast<int>( User_1 ) + 2 * aNum );
+    }
+
+    /**
+     * Past the last user layer there is nowhere left to put a layer, so everything else lands
+     * on the last one. Say so once, because the merge is not otherwise visible.
+     */
+    void reportUserLayerLimit()
+    {
+        if( m_reportedUserLayerLimit )
+            return;
+
+        m_reportedUserLayerLimit = true;
+
+        m_reporter.Report(
+                wxString::Format( _( "The board uses more layers than the %d KiCad user layers. "
+                                     "The layers that did not fit share '%s'." ),
+                                  MAX_USER_DEFINED_LAYERS,
+                                  m_board.GetStandardLayerName( getNthUserLayer( MAX_USER_DEFINED_LAYERS - 1 ) ) ),
+                RPT_SEVERITY_WARNING );
     }
 
     /**
@@ -877,9 +1144,28 @@ private:
 
     PCB_LAYER_ID addUserLayer( const wxString& aName )
     {
+        if( m_numUserLayersUsed >= MAX_USER_DEFINED_LAYERS )
+            reportUserLayerLimit();
+
         const PCB_LAYER_ID lId = getNthUserLayer( m_numUserLayersUsed++ );
-        m_board.GetDesignSettings().SetUserDefinedLayerCount( m_board.GetDesignSettings().GetUserDefinedLayerCount() + 1 );
-        m_board.SetLayerName( lId, aName );
+
+        if( !m_board.IsLayerEnabled( lId ) )
+            m_board.SetEnabledLayers( m_board.GetEnabledLayers() | LSET{ lId } );
+
+        // Until the handler has had its say a user layer is only a reservation, and the name
+        // may yet land somewhere else. FinalizeLayers() names it.
+        if( m_layersFinalized && m_namedUserLayers.insert( lId ).second )
+        {
+            wxString safeName = SanitizeLayerName( aName );
+
+            if( safeName.IsEmpty() )
+                safeName = m_board.GetStandardLayerName( lId );
+
+            safeName = unusedLayerName( safeName );
+            m_reservedLayerNames.insert( safeName );
+            m_board.SetLayerName( lId, safeName );
+        }
+
         wxLogTrace( traceAllegroBuilder, "Adding user layer %s: %s", LayerName( lId ), aName );
         return lId;
     }
@@ -898,6 +1184,7 @@ private:
      * including the copper layers.
      */
     std::unordered_map<LAYER_INFO, PCB_LAYER_ID> m_customLayerToKiMap;
+    int m_etchLayerCount = 0;
 
     /**
      * This is a map of optional, Allegro layers that we have mapped to KiCad layers with given names.
@@ -915,7 +1202,17 @@ private:
      * Names used in the layer mapping dialog for custom (non-ETCH, non-static) layers.
      * Populated during FinalizeLayers(), consumed when applying the handler result.
      */
-    std::unordered_map<LAYER_INFO, wxString> m_customLayerDialogNames;
+    std::vector<std::pair<LAYER_INFO, wxString>> m_customLayerDialogNames;
+
+    /**
+     * Every layer name already spoken for, so a new one can be made unique against them.
+     */
+    std::unordered_set<wxString> m_reservedLayerNames;
+
+    /**
+     * The user layers that already carry a name. The first name to reach a layer keeps it.
+     */
+    std::unordered_set<PCB_LAYER_ID> m_namedUserLayers;
 
     /**
      * A record of what we _failed_ to map.
@@ -931,6 +1228,10 @@ private:
 
     const BRD_DB& m_brdDb;
     BOARD&        m_board;
+    REPORTER&     m_reporter;
+
+    bool m_reportedUserLayerLimit = false;
+    bool m_layersFinalized = false;
 };
 
 
@@ -939,7 +1240,7 @@ BOARD_BUILDER::BOARD_BUILDER( const BRD_DB& aRawBoard, BOARD& aBoard, REPORTER& 
                               const LAYER_MAPPING_HANDLER& aLayerMappingHandler ) :
         m_brdDb( aRawBoard ), m_board( aBoard ), m_reporter( aReporter ), m_progressReporter( aProgressReporter ),
         m_layerMappingHandler( aLayerMappingHandler ),
-        m_layerMapper( std::make_unique<LAYER_MAPPER>( m_brdDb, m_board, m_layerMappingHandler ) )
+        m_layerMapper( std::make_unique<LAYER_MAPPER>( m_brdDb, m_board, m_layerMappingHandler, m_reporter ) )
 {
     // Internal coordinates are stored in <base> / <divisor> units.
 
@@ -1010,7 +1311,7 @@ public:
 
         size_t task( FILL_INFO& fillInfo ) override
         {
-            SHAPE_POLY_SET finalFillPolys = *fillInfo.m_Zone->Outline();
+            SHAPE_POLY_SET finalFillPolys = fillInfo.m_Zone->GetBoardOutline();
 
             finalFillPolys.ClearArcs();
             fillInfo.m_CombinedFill.ClearArcs();
@@ -1049,6 +1350,20 @@ public:
             return;
 
         m_FillInfos.emplace_back( &aZone, aLayer, std::move( aFilledArea ) );
+    }
+
+    void AppendPolygonForZone( ZONE& aZone, SHAPE_POLY_SET aFilledArea, PCB_LAYER_ID aLayer )
+    {
+        for( FILL_INFO& fillInfo : m_FillInfos )
+        {
+            if( fillInfo.m_Zone == &aZone && fillInfo.m_Layer == aLayer )
+            {
+                fillInfo.m_CombinedFill.Append( aFilledArea );
+                return;
+            }
+        }
+
+        QueuePolygonForZone( aZone, std::move( aFilledArea ), aLayer );
     }
 
 private:
@@ -1095,6 +1410,17 @@ VECTOR2I BOARD_BUILDER::scaleSize( const VECTOR2I& aSize ) const
         clampForScale( std::abs( aSize.x ) * m_scale ),
         clampForScale( std::abs( aSize.y ) * m_scale ),
     };
+}
+
+
+int BOARD_BUILDER::shapeWidth( uint32_t aAllegroWidth, PCB_LAYER_ID aLayer ) const
+{
+    const int width = scale( static_cast<int>( aAllegroWidth ) );
+
+    if( width <= 0 )
+        return m_board.GetDesignSettings().GetLineThickness( aLayer );
+
+    return width;
 }
 
 
@@ -1197,12 +1523,14 @@ void BOARD_BUILDER::createNets()
         if( netName.IsEmpty() )
             netName = wxString::Format( wxS( "Net_%d" ), netCode );
 
-        auto kiNetInfo = std::make_unique<NETINFO_ITEM>( &m_board, netName, netCode );
+        const bool    isNew = m_board.FindNet( netName ) == nullptr;
+        NETINFO_ITEM* kiNetInfo = m_board.FindOrAddNet( netName, netCode, ADD_MODE::BULK_APPEND );
         netCode++;
 
-        m_netCache[netBlk.m_Key] = kiNetInfo.get();
-        bulkAdded.push_back( kiNetInfo.get() );
-        m_board.Add( kiNetInfo.release(), ADD_MODE::BULK_APPEND );
+        m_netCache[netBlk.m_Key] = kiNetInfo;
+
+        if( isNew )
+            bulkAdded.push_back( kiNetInfo );
     }
 
     m_board.FinalizeBulkAdd( bulkAdded );
@@ -1281,6 +1609,28 @@ void BOARD_BUILDER::applyConstraintSets()
             setName = resolveConstraintSetNameFromField( csBlock.m_FieldPtr );
         }
 
+        // Pre-V172 boards store the name as an index into the 0x36 name table
+        if( setName.IsEmpty() && !isV172Plus && ( csBlock.m_NameStrKey >> 24 ) == 0x03 )
+        {
+            const uint32_t index = csBlock.m_NameStrKey & 0x00FFFFFF;
+
+            TYPED_LL_WALKER<BLK_0x36_DEF_TABLE> nameTables( m_brdDb.m_Header->m_LL_0x36.m_Head,
+                                                            m_brdDb.m_Header->m_LL_0x36.m_Tail, m_brdDb );
+
+            for( const BLK_0x36_DEF_TABLE& table : nameTables )
+            {
+                if( table.m_Code != 0x03 || index >= table.m_Items.size() )
+                    continue;
+
+                const auto& item = std::get<BLK_0x36_DEF_TABLE::X03>( table.m_Items[index] );
+
+                if( item.m_Str16x.has_value() )
+                    setName = wxString( item.m_Str16x.value() );
+
+                break;
+            }
+        }
+
         if( setName.IsEmpty() )
             setName = wxString::Format( wxS( "CS_%d" ), csIndex );
 
@@ -1341,7 +1691,7 @@ void BOARD_BUILDER::applyConstraintSets()
         if( netSettings->HasNetclass( ncName ) )
             continue;
 
-        auto nc = std::make_shared<NETCLASS>( ncName );
+        std::shared_ptr<NETCLASS> nc = std::make_shared<NETCLASS>( ncName );
 
         if( def.lineWidth > 0 )
             nc->SetTrackWidth( def.lineWidth );
@@ -1381,24 +1731,33 @@ void BOARD_BUILDER::applyConstraintSets()
     {
         // Field 0x1a0 references the constraint set. It can be an integer (string table key
         // that matches 0x1D.m_NameStrKey) or a direct string (the constraint set name).
-        auto csField =
-                GetFirstFieldOfType( m_brdDb, netBlk.m_FieldsPtr, netBlk.m_Key, FIELD_KEYS::PHYS_CONSTRAINT_SET );
-
-        wxString assignedSetName;
-
-        if( csField.has_value() )
+        auto resolveSetName = [&]( const std::optional<FIELD_VALUE>& aField ) -> wxString
         {
-            if( auto* intVal = std::get_if<uint32_t>( &csField.value() ) )
+            if( !aField.has_value() )
+                return wxEmptyString;
+
+            if( auto* intVal = std::get_if<uint32_t>( &aField.value() ) )
             {
                 auto it = keyToSetName.find( *intVal );
-
-                if( it != keyToSetName.end() )
-                    assignedSetName = it->second;
+                return it != keyToSetName.end() ? it->second : wxString();
             }
-            else if( auto* strVal = std::get_if<wxString>( &csField.value() ) )
+
+            if( auto* strVal = std::get_if<wxString>( &aField.value() ) )
+                return constraintSets.count( *strVal ) ? *strVal : wxString();
+
+            return wxEmptyString;
+        };
+
+        wxString assignedSetName = resolveSetName( GetFirstFieldOfType( m_brdDb, netBlk.m_FieldsPtr, netBlk.m_Key,
+                                                                         FIELD_KEYS::PHYS_CONSTRAINT_SET ) );
+
+        // Differential pairs carry the set on their match group table instead of on the net
+        if( assignedSetName.IsEmpty() )
+        {
+            if( const BLK_0x2C_TABLE* table = resolveMatchGroupTable( netBlk ) )
             {
-                if( constraintSets.count( *strVal ) )
-                    assignedSetName = *strVal;
+                assignedSetName = resolveSetName( GetFirstFieldOfType( m_brdDb, table->m_Ptr2, table->m_Key,
+                                                                        FIELD_KEYS::PHYS_CONSTRAINT_SET ) );
             }
         }
 
@@ -1470,7 +1829,7 @@ void BOARD_BUILDER::applyNetConstraints()
         if( netSettings->HasNetclass( ncName ) )
             continue;
 
-        auto nc = std::make_shared<NETCLASS>( ncName );
+        std::shared_ptr<NETCLASS> nc = std::make_shared<NETCLASS>( ncName );
         nc->SetTrackWidth( widthNm );
         netSettings->SetNetclass( ncName, nc );
 
@@ -1495,15 +1854,15 @@ void BOARD_BUILDER::applyNetConstraints()
 }
 
 
-wxString BOARD_BUILDER::resolveMatchGroupName( const BLK_0x1B_NET& aNet ) const
+const BLK_0x2C_TABLE* BOARD_BUILDER::resolveMatchGroupTable( const BLK_0x1B_NET& aNet ) const
 {
     if( aNet.m_MatchGroupPtr == 0 )
-        return wxEmptyString;
+        return nullptr;
 
     const BLOCK_BASE* block = m_brdDb.GetObjectByKey( aNet.m_MatchGroupPtr );
 
     if( !block )
-        return wxEmptyString;
+        return nullptr;
 
     uint32_t tableKey = 0;
 
@@ -1532,20 +1891,26 @@ wxString BOARD_BUILDER::resolveMatchGroupName( const BLK_0x1B_NET& aNet ) const
     }
     else
     {
-        return wxEmptyString;
+        return nullptr;
     }
 
     if( tableKey == 0 )
-        return wxEmptyString;
+        return nullptr;
 
     // Verify the target is actually a 0x2C TABLE before calling expectBlockByKey to
     // avoid noisy warnings on boards with unexpected pointer chain configurations.
     const BLOCK_BASE* tableBlock = m_brdDb.GetObjectByKey( tableKey );
 
     if( !tableBlock || tableBlock->GetBlockType() != 0x2C )
-        return wxEmptyString;
+        return nullptr;
 
-    const BLK_0x2C_TABLE* tbl = expectBlockByKey<BLK_0x2C_TABLE>( tableKey );
+    return expectBlockByKey<BLK_0x2C_TABLE>( tableKey );
+}
+
+
+wxString BOARD_BUILDER::resolveMatchGroupName( const BLK_0x1B_NET& aNet ) const
+{
+    const BLK_0x2C_TABLE* tbl = resolveMatchGroupTable( aNet );
 
     if( !tbl || tbl->m_StringPtr == 0 )
         return wxEmptyString;
@@ -1553,9 +1918,10 @@ wxString BOARD_BUILDER::resolveMatchGroupName( const BLK_0x1B_NET& aNet ) const
     const wxString& name = m_brdDb.GetString( tbl->m_StringPtr );
 
     wxLogTrace( traceAllegroBuilder, "Resolving match group name for NET '%s': found table at key %#010x, subtype %#x, name '%s'",
-                m_brdDb.GetString( aNet.m_NetName ), tableKey, tbl->m_SubType, name );
+                m_brdDb.GetString( aNet.m_NetName ), tbl->m_Key, tbl->m_SubType, name );
 
-    return name;
+    // A group made from a schematic path keeps Cadence's \name\ wrapper, which is not part of the name
+    return DecodeEscapedIdentifiers( name );
 }
 
 
@@ -1601,7 +1967,7 @@ void BOARD_BUILDER::applyMatchGroups()
         if( netSettings->HasNetclass( ncName ) )
             continue;
 
-        auto nc = std::make_shared<NETCLASS>( ncName );
+        std::shared_ptr<NETCLASS> nc = std::make_shared<NETCLASS>( ncName );
 
         // Inherit constraint set values from the first net's current netclass so that
         // clearance and track width from the underlying constraint set are not lost.
@@ -1679,23 +2045,24 @@ static std::unordered_set<LAYER_INFO> ScanForLayers( const BRD_DB& aDb )
 {
     std::unordered_set<LAYER_INFO> layersFound;
 
-    const auto& addLayer = [&]( std::optional<LAYER_INFO>& info )
-    {
-        if( info.has_value() )
-        {
-            layersFound.insert( std::move( info.value() ) );
-        }
-    };
+    const auto& addLayer =
+            [&]( std::optional<LAYER_INFO>& info )
+            {
+                if( info.has_value() )
+                    layersFound.insert( std::move( info.value() ) );
+            };
 
-    const auto& simpleWalker = [&]( const FILE_HEADER::LINKED_LIST& aLL )
-    {
-        LL_WALKER walker{ aLL, aDb };
-        for( const BLOCK_BASE* block : walker )
-        {
-            std::optional<LAYER_INFO> info = tryLayerFromBlock( *block );
-            addLayer( info );
-        }
-    };
+    const auto& simpleWalker =
+            [&]( const FILE_HEADER::LINKED_LIST& aLL )
+            {
+                LL_WALKER walker{ aLL, aDb };
+
+                for( const BLOCK_BASE* block : walker )
+                {
+                    std::optional<LAYER_INFO> info = tryLayerFromBlock( *block );
+                    addLayer( info );
+                }
+            };
 
     simpleWalker( aDb.m_Header->m_LL_Shapes );
     simpleWalker( aDb.m_Header->m_LL_0x24_0x28 );
@@ -1709,14 +2076,14 @@ void BOARD_BUILDER::setupLayers()
 {
     wxLogTrace( traceAllegroBuilder, "Setting up layer mapping from Allegro to KiCad" );
 
-    const auto& layerMap = m_brdDb.m_Header->m_LayerMap;
-
-    for( size_t i = 0; i < layerMap.size(); ++i )
+    for( size_t i = 0; i < m_brdDb.m_Header->m_LayerMap.size(); ++i )
     {
-        const uint8_t classNum = static_cast<uint8_t>( i );
+        FILE_HEADER::LAYER_MAP_ENTRY& layerMapEntry = m_brdDb.m_Header->m_LayerMap[i];
 
-        const uint32_t x2aKey = layerMap[i].m_LayerList0x2A;
+        const uint8_t  classNum = static_cast<uint8_t>( i );
+        const uint32_t x2aKey = layerMapEntry.m_LayerList0x2A;
 
+        // Skip empty layer map entries
         if( x2aKey == 0 )
             continue;
 
@@ -1732,6 +2099,7 @@ void BOARD_BUILDER::setupLayers()
     std::unordered_set<LAYER_INFO> layersFound = ScanForLayers( m_brdDb );
 
     wxLogTrace( traceAllegroBuilder, "Scanned %zu layers", layersFound.size() );
+
     for( const LAYER_INFO& info : layersFound )
     {
         wxLogTrace( traceAllegroBuilder, " - %#02x:%#02x (%s)", info.m_Class, info.m_Subclass,
@@ -1760,9 +2128,10 @@ const BLK_0x36_DEF_TABLE::FontDef_X08* BOARD_BUILDER::getFontDef( unsigned aInde
 {
     if( aIndex == 0 || aIndex > m_fontDefList.size() )
     {
-        m_reporter.Report(
-                wxString::Format( "Font def index %u requested, have %zu entries", aIndex, m_fontDefList.size() ),
-                RPT_SEVERITY_WARNING );
+        m_reporter.Report( wxString::Format( "Font def index %u requested, have %zu entries",
+                                             aIndex,
+                                             m_fontDefList.size() ),
+                           RPT_SEVERITY_WARNING );
         return nullptr;
     }
 
@@ -1779,7 +2148,6 @@ std::unique_ptr<PCB_SHAPE> BOARD_BUILDER::buildLineSegment( const BLK_0x15_16_17
 {
     VECTOR2I  start = scale( { aSegment.m_StartX, aSegment.m_StartY } );
     VECTOR2I  end = scale( { aSegment.m_EndX, aSegment.m_EndY } );
-    const int width = scale( aSegment.m_Width );
 
     if( !m_layerMapper->IsLayerMapped( aLayer ) )
     {
@@ -1791,15 +2159,7 @@ std::unique_ptr<PCB_SHAPE> BOARD_BUILDER::buildLineSegment( const BLK_0x15_16_17
     shape->SetLayer( aLayer );
     shape->SetStart( start );
     shape->SetEnd( end );
-
-    {
-        int adjustedWidth = width;
-
-        if( adjustedWidth <= 0 )
-            adjustedWidth = m_board.GetDesignSettings().GetLineThickness( aLayer );
-
-        shape->SetWidth( adjustedWidth );
-    }
+    shape->SetWidth( shapeWidth( aSegment.m_Width, aLayer ) );
 
     return shape;
 }
@@ -1830,14 +2190,7 @@ std::unique_ptr<PCB_SHAPE> BOARD_BUILDER::buildArc( const BLK_0x01_ARC& aArc, co
 
     bool clockwise = ( aArc.m_SubType & 0x40 ) != 0;
 
-    {
-        int arcWidth = scale( aArc.m_Width );
-
-        if( arcWidth <= 0 )
-            arcWidth = m_board.GetDesignSettings().GetLineThickness( aLayer );
-
-        shape->SetWidth( arcWidth );
-    }
+    shape->SetWidth( shapeWidth( aArc.m_Width, aLayer ) );
 
     if( start == end )
     {
@@ -1867,7 +2220,22 @@ std::unique_ptr<PCB_SHAPE> BOARD_BUILDER::buildArc( const BLK_0x01_ARC& aArc, co
         VECTOR2I mid = start;
         RotatePoint( mid, c, -angle / 2.0 );
 
-        shape->SetArcGeometry( start, mid, end );
+        // A near-straight arc has a centre outside the coordinate range, so it cannot be transformed.
+        // The centre is measured before the arc is built since building it already rotates by it.
+        const double centreDistance =
+                ( CalcArcCenter( VECTOR2D( start ), VECTOR2D( mid ), VECTOR2D( end ) ) - VECTOR2D( start ) )
+                        .EuclideanNorm();
+
+        if( !std::isfinite( centreDistance ) || centreDistance > std::numeric_limits<int>::max() / 4 )
+        {
+            shape->SetShape( SHAPE_T::SEGMENT );
+            shape->SetStart( start );
+            shape->SetEnd( end );
+        }
+        else
+        {
+            shape->SetArcGeometry( start, mid, end );
+        }
     }
 
     return shape;
@@ -1903,10 +2271,10 @@ std::unique_ptr<PCB_TEXT> BOARD_BUILDER::buildPcbText( const BLK_0x30_STR_WRAPPE
 
     if( !props )
     {
-        m_reporter.Report(
-                wxString::Format( "Expected one of the font properties fields in 0x30 object (key %#010x) to be set.",
-                                  aStrWrapper.m_Key ),
-                RPT_SEVERITY_WARNING );
+        m_reporter.Report( wxString::Format( "Expected one of the font properties fields in 0x30 object (key %#010x) "
+                                             "to be set.",
+                                             aStrWrapper.m_Key ),
+                           RPT_SEVERITY_WARNING );
         return nullptr;
     }
 
@@ -1918,7 +2286,11 @@ std::unique_ptr<PCB_TEXT> BOARD_BUILDER::buildPcbText( const BLK_0x30_STR_WRAPPE
     text->SetText( strGraphic->m_Value );
     text->SetTextWidth( scale( fontDef->m_CharWidth ) );
     text->SetTextHeight( scale( fontDef->m_CharHeight ) );
-    text->SetTextThickness( std::max( 1, scale( fontDef->m_StrokeWidth ) ) );
+
+    if( fontDef->m_StrokeWidth > 0 )
+        text->SetTextThickness( scale( fontDef->m_StrokeWidth ) );
+    else
+        text->SetTextThickness( GetPenSizeForNormal( scale( fontDef->m_CharHeight ) ) );
 
     const EDA_ANGLE textAngle = fromMillidegrees( aStrWrapper.m_Rotation );
     text->SetTextAngle( textAngle );
@@ -1932,8 +2304,11 @@ std::unique_ptr<PCB_TEXT> BOARD_BUILDER::buildPcbText( const BLK_0x30_STR_WRAPPE
     RotatePoint( textFontOffset, textAngle );
     text->SetPosition( textPos + textFontOffset );
 
-    if( props->m_Reversal == BLK_0x30_STR_WRAPPER::TEXT_REVERSAL::REVERSED )
+    if( props->m_Reversal == BLK_0x30_STR_WRAPPER::TEXT_REVERSAL::REVERSED
+        || props->m_Reversal == BLK_0x30_STR_WRAPPER::TEXT_REVERSAL::REVERSED_3 )
+    {
         text->SetMirrored( true );
+    }
 
     switch( props->m_Alignment )
     {
@@ -1960,26 +2335,28 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildDrillMarker( const 
     using MS = BLK_0x0C_PIN_DEF::MARKER_SHAPE;
     std::vector<std::unique_ptr<PCB_SHAPE>> shapes;
 
-    const uint32_t markerShape = aPinDef.GetShape();
+    const uint8_t markerShape = aPinDef.m_Shape;
 
     PCB_LAYER_ID   layer = getLayer( aPinDef.m_Layer );
     const VECTOR2I center = scale( VECTOR2I{ aPinDef.m_Coords[0], aPinDef.m_Coords[1] } );
     const VECTOR2I size = scaleSize( VECTOR2I{ aPinDef.m_Size[0], aPinDef.m_Size[1] } );
 
-    const auto addLine = [&]( const SEG& aSeg )
-    {
-        std::unique_ptr<PCB_SHAPE> shape = std::make_unique<PCB_SHAPE>( &aParent, SHAPE_T::SEGMENT );
-        shape->SetStart( aSeg.A );
-        shape->SetEnd( aSeg.B );
-        shapes.push_back( std::move( shape ) );
-    };
+    const auto addLine =
+            [&]( const SEG& aSeg )
+            {
+                std::unique_ptr<PCB_SHAPE> shape = std::make_unique<PCB_SHAPE>( &aParent, SHAPE_T::SEGMENT );
+                shape->SetStart( aSeg.A );
+                shape->SetEnd( aSeg.B );
+                shapes.push_back( std::move( shape ) );
+            };
 
-    const auto addPolyPts = [&]( const std::vector<VECTOR2I>& aPts )
-    {
-        std::unique_ptr<PCB_SHAPE> shape = std::make_unique<PCB_SHAPE>( &aParent, SHAPE_T::POLY );
-        shape->SetPolyPoints( aPts );
-        shapes.push_back( std::move( shape ) );
-    };
+    const auto addPolyPts =
+            [&]( const std::vector<VECTOR2I>& aPts )
+            {
+                std::unique_ptr<PCB_SHAPE> shape = std::make_unique<PCB_SHAPE>( &aParent, SHAPE_T::POLY );
+                shape->SetPolyPoints( aPts );
+                shapes.push_back( std::move( shape ) );
+            };
 
     switch( markerShape )
     {
@@ -2007,9 +2384,8 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildDrillMarker( const 
         std::vector<SEG> segs = KIGEOM::MakeCrossSegments( center, size, ANGLE_0 );
 
         for( const SEG& seg : segs )
-        {
             addLine( seg );
-        }
+
         break;
     }
     case MS::OBLONG_X:
@@ -2062,14 +2438,13 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildDrillMarker( const 
         break;
     }
     default:
-    {
         wxLogTrace( traceAllegroBuilder, "Unsupported drill marker shape type %#04x for pin definition with key %#010x",
                     markerShape, aPinDef.m_Key );
         break;
     }
-    }
 
     std::vector<std::unique_ptr<BOARD_ITEM>> items;
+
     for( std::unique_ptr<PCB_SHAPE>& shape : shapes )
     {
         shape->SetLayer( layer );
@@ -2109,8 +2484,10 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildGraphicItems( const
         const auto& graphicContainer = BlockDataAs<BLK_0x14_GRAPHIC>( aBlock );
 
         std::vector<std::unique_ptr<PCB_SHAPE>> shapes = buildShapes( graphicContainer, aParent );
+
         for( std::unique_ptr<PCB_SHAPE>& shape : shapes )
             newItems.push_back( std::move( shape ) );
+
         break;
     }
     case 0x24:
@@ -2118,16 +2495,20 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildGraphicItems( const
         const auto& rect = BlockDataAs<BLK_0x24_RECT>( aBlock );
 
         std::unique_ptr<PCB_SHAPE> shape = buildRect( rect, aParent );
+
         if( shape )
             newItems.push_back( std::move( shape ) );
+
         break;
     }
     case 0x28:
     {
-        const auto&                shapeData = BlockDataAs<BLK_0x28_SHAPE>( aBlock );
-        std::unique_ptr<PCB_SHAPE> shape = buildPolygon( shapeData, aParent );
-        if( shape )
+        const auto&                             shapeData = BlockDataAs<BLK_0x28_SHAPE>( aBlock );
+        std::vector<std::unique_ptr<PCB_SHAPE>> shapes = buildShape( shapeData, aParent );
+
+        for( std::unique_ptr<PCB_SHAPE>& shape : shapes )
             newItems.push_back( std::move( shape ) );
+
         break;
     }
     case 0x30:
@@ -2135,15 +2516,15 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildGraphicItems( const
         const auto& strWrapper = BlockDataAs<BLK_0x30_STR_WRAPPER>( aBlock );
 
         std::unique_ptr<BOARD_ITEM> newItem = buildPcbText( strWrapper, aParent );
+
         if( newItem )
             newItems.push_back( std::move( newItem ) );
+
         break;
     }
     default:
-    {
         wxLogTrace( traceAllegroBuilder, "    Unhandled block type for buildItems: %#04x", aBlock.GetBlockType() );
         break;
-    }
     }
 
     return newItems;
@@ -2153,6 +2534,89 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildGraphicItems( const
 PCB_LAYER_ID BOARD_BUILDER::getLayer( const LAYER_INFO& aLayerInfo ) const
 {
     return m_layerMapper->GetLayer( aLayerInfo );
+}
+
+
+// Only PCB_SHAPE carries a net among the types the filter handles, so no dynamic_cast on a path
+// that runs once per graphic
+static int graphicNetCode( const BOARD_ITEM& aItem )
+{
+    if( aItem.Type() == PCB_SHAPE_T )
+        return static_cast<const PCB_SHAPE&>( aItem ).GetNetCode();
+
+    return NETINFO_LIST::UNCONNECTED;
+}
+
+
+size_t BOARD_BUILDER::GRAPHIC_KEY_HASH::operator()( const BOARD_ITEM* aItem ) const
+{
+    size_t seed = 0;
+    hash_combine( seed, (int) aItem->Type(), (int) aItem->GetLayer(), graphicNetCode( *aItem ) );
+
+    if( aItem->Type() == PCB_SHAPE_T )
+    {
+        const PCB_SHAPE* shape = static_cast<const PCB_SHAPE*>( aItem );
+
+        hash_combine( seed, (int) shape->GetShape(), shape->GetStart().x, shape->GetStart().y,
+                      shape->GetEnd().x, shape->GetEnd().y, shape->GetWidth() );
+    }
+    else if( aItem->Type() == PCB_TEXT_T )
+    {
+        const PCB_TEXT* text = static_cast<const PCB_TEXT*>( aItem );
+
+        hash_combine( seed, text->GetPosition().x, text->GetPosition().y, text->GetText().ToStdString() );
+    }
+
+    return seed;
+}
+
+
+bool BOARD_BUILDER::GRAPHIC_KEY_EQ::operator()( const BOARD_ITEM* aFirst, const BOARD_ITEM* aSecond ) const
+{
+    if( aFirst->Type() != aSecond->Type()
+        || aFirst->GetLayer() != aSecond->GetLayer()
+        || graphicNetCode( *aFirst ) != graphicNetCode( *aSecond ) )
+    {
+        return false;
+    }
+
+    if( aFirst->Type() == PCB_SHAPE_T )
+        return static_cast<const PCB_SHAPE*>( aFirst )->Compare( static_cast<const PCB_SHAPE*>( aSecond ) ) == 0;
+
+    if( aFirst->Type() == PCB_TEXT_T )
+        return static_cast<const PCB_TEXT*>( aFirst )->Compare( static_cast<const PCB_TEXT*>( aSecond ) ) == 0;
+
+    return false;
+}
+
+
+bool BOARD_BUILDER::GRAPHIC_DEDUP::IsFirst( const BOARD_ITEM* aItem )
+{
+    if( aItem->Type() != PCB_SHAPE_T && aItem->Type() != PCB_TEXT_T )
+        return true;
+
+    return m_seen.insert( aItem ).second;
+}
+
+
+void BOARD_BUILDER::stampIds( BOARD_ITEM& aItem, uint32_t aKey, uint32_t& aSeq )
+{
+    // RFC 4122 name-based UUID, naming the item by the block it came from and its position
+    // within that block
+    aItem.SetUuidDirect( KIID::FromName( "allegro:" + std::to_string( aKey ) + ":" + std::to_string( aSeq++ ) ) );
+
+    // A group's children are board items in their own right, stamped where they are built.
+    // Descending into them here would also re-stamp them in the order of the group's
+    // pointer-keyed member set, which varies between runs
+    if( aItem.Type() == PCB_GROUP_T )
+        return;
+
+    aItem.RunOnChildren(
+            [&]( BOARD_ITEM* aChild )
+            {
+                stampIds( *aChild, aKey, aSeq );
+            },
+            RECURSE_MODE::NO_RECURSE );
 }
 
 
@@ -2170,6 +2634,11 @@ std::vector<std::unique_ptr<PCB_SHAPE>> BOARD_BUILDER::buildShapes( const BLK_0x
         layer = m_layerMapper->GetPlaceBounds( true );
     else if( layer == B_CrtYd )
         layer = m_layerMapper->GetPlaceBounds( false );
+
+    // Lines of the anti-etch class remove copper on any layer, as lines on a plane layer do. The lines of a
+    // footprint are in board coordinates too, so they join the same voids
+    const bool isVoidLine = m_layerMapper->IsPlaneLayer( aGraphic.m_Layer )
+                            || ( aGraphic.m_Layer.m_Class == LAYER_INFO::CLASS::ANTI_ETCH && IsCopperLayer( layer ) );
 
     const LL_WALKER segWalker{ aGraphic.m_SegmentPtr, aGraphic.m_Key, m_brdDb };
 
@@ -2194,15 +2663,22 @@ std::vector<std::unique_ptr<PCB_SHAPE>> BOARD_BUILDER::buildShapes( const BLK_0x
             break;
         }
         default:
-        {
             wxLogTrace( traceAllegroBuilder, "    Unhandled block type in BLK_0x14_GRAPHIC: %#04x",
                         segBlock->GetBlockType() );
             break;
         }
+
+        if( !shape )
+            continue;
+
+        // Void lines on a copper layer are kept as clearance and not as copper
+        if( isVoidLine )
+        {
+            shape->TransformShapeToPolygon( m_planeVoids[layer], layer, 0, ARC_HIGH_DEF, ERROR_INSIDE );
+            continue;
         }
 
-        if( shape )
-            shapes.push_back( std::move( shape ) );
+        shapes.push_back( std::move( shape ) );
     }
 
     return shapes;
@@ -2259,49 +2735,18 @@ std::unique_ptr<PCB_SHAPE> BOARD_BUILDER::buildRect( const BLK_0x0E_RECT& aRect,
 }
 
 
-std::unique_ptr<PCB_SHAPE> BOARD_BUILDER::buildPolygon( const BLK_0x28_SHAPE& aPolygon, BOARD_ITEM_CONTAINER& aParent )
-{
-    std::unique_ptr<PCB_SHAPE> shape = std::make_unique<PCB_SHAPE>( &aParent );
-
-    PCB_LAYER_ID layer = getLayer( aPolygon.m_Layer );
-    shape->SetLayer( layer );
-
-    shape->SetShape( SHAPE_T::POLY );
-
-    SHAPE_LINE_CHAIN chain = buildOutline( aPolygon );
-
-    if( chain.PointCount() < 3 )
-    {
-        wxLogTrace( traceAllegroBuilder, "Polygon (0x28) with key %#010x has fewer than 3 points, skipping",
-                    aPolygon.m_Key );
-        return nullptr;
-    }
-
-    chain.SetClosed( true );
-    shape->SetPolyShape( chain );
-
-    const int lineWidth = 0;
-    shape->SetWidth( lineWidth );
-
-    return shape;
-}
-
-
-std::vector<std::unique_ptr<PCB_SHAPE>> BOARD_BUILDER::buildPolygonShapes( const BLK_0x28_SHAPE& aShapeData,
+std::vector<std::unique_ptr<PCB_SHAPE>> BOARD_BUILDER::buildShapeSegments( const BLK_0x28_SHAPE& aShapeData,
+                                                                           PCB_LAYER_ID          aLayer,
                                                                            BOARD_ITEM_CONTAINER& aParent )
 {
     std::vector<std::unique_ptr<PCB_SHAPE>> shapes;
 
-    PCB_LAYER_ID layer = getLayer( aShapeData.m_Layer );
-
-    // Walk the segments in this shape and create PCB_SHAPE objects on Edge_Cuts
     const LL_WALKER segWalker{ aShapeData.m_FirstSegmentPtr, aShapeData.m_Key, m_brdDb };
 
     for( const BLOCK_BASE* segBlock : segWalker )
     {
-        std::unique_ptr<PCB_SHAPE> shape = std::make_unique<PCB_SHAPE>( &m_board );
-        shape->SetLayer( layer );
-        shape->SetWidth( m_board.GetDesignSettings().GetLineThickness( layer ) );
+        std::unique_ptr<PCB_SHAPE> shape = std::make_unique<PCB_SHAPE>( &aParent );
+        shape->SetLayer( aLayer );
 
         switch( segBlock->GetBlockType() )
         {
@@ -2309,11 +2754,14 @@ std::vector<std::unique_ptr<PCB_SHAPE>> BOARD_BUILDER::buildPolygonShapes( const
         {
             const auto& arc = BlockDataAs<BLK_0x01_ARC>( *segBlock );
 
+            shape->SetWidth( shapeWidth( arc.m_Width, aLayer ) );
+
             VECTOR2I start = scale( { arc.m_StartX, arc.m_StartY } );
             VECTOR2I end = scale( { arc.m_EndX, arc.m_EndY } );
             VECTOR2I c = scale( KiROUND( VECTOR2D{ arc.m_CenterX, arc.m_CenterY } ) );
 
             int radius = scale( arc.m_Radius );
+
             if( start == end )
             {
                 shape->SetShape( SHAPE_T::CIRCLE );
@@ -2358,7 +2806,7 @@ std::vector<std::unique_ptr<PCB_SHAPE>> BOARD_BUILDER::buildPolygonShapes( const
             shape->SetShape( SHAPE_T::SEGMENT );
             shape->SetStart( start );
             shape->SetEnd( end );
-            shape->SetWidth( m_board.GetDesignSettings().GetLineThickness( layer ) );
+            shape->SetWidth( shapeWidth( seg.m_Width, aLayer ) );
             break;
         }
         default:
@@ -2368,6 +2816,84 @@ std::vector<std::unique_ptr<PCB_SHAPE>> BOARD_BUILDER::buildPolygonShapes( const
 
         shapes.push_back( std::move( shape ) );
     }
+
+    return shapes;
+}
+
+
+/**
+ * Get the outline width of a 0x28 shape.
+ *
+ * The width is stored on the outline primitives, not on the shape itself. Every chain seen
+ * so far is uniform, so the first block is enough.
+ */
+static uint32_t getShapeOutlineWidth( const BLK_0x28_SHAPE& aShape, const BRD_DB& aBoard )
+{
+    LL_WALKER segWalker( aShape.m_FirstSegmentPtr, aShape.m_Key, aBoard );
+
+    for( const auto& segBlock : segWalker )
+    {
+        switch( segBlock->GetBlockType() )
+        {
+        case 0x01:
+            return BlockDataAs<BLK_0x01_ARC>( *segBlock ).m_Width;
+
+        case 0x15:
+        case 0x16:
+        case 0x17:
+            return BlockDataAs<BLK_0x15_16_17_SEGMENT>( *segBlock ).m_Width;
+
+        default:
+            return 0;
+        }
+    }
+
+    return 0;
+}
+
+
+std::vector<std::unique_ptr<PCB_SHAPE>> BOARD_BUILDER::buildShape( const BLK_0x28_SHAPE& aShape,
+                                                                   BOARD_ITEM_CONTAINER& aParent )
+{
+    std::vector<std::unique_ptr<PCB_SHAPE>> shapes;
+
+    const PCB_LAYER_ID layer = getLayer( aShape.m_Layer );
+
+    SHAPE_POLY_SET polySet = shapeToPolySet( aShape );
+
+    if( polySet.OutlineCount() == 0 || polySet.Outline( 0 ).PointCount() < 3 )
+    {
+        wxLogTrace( traceAllegroBuilder, "Polygon (0x28) with key %#010x does not enclose an area, skipping",
+                    aShape.m_Key );
+        return shapes;
+    }
+
+    const bool filledInAllegro = ( aShape.GetFlags() & BLK_0x28_SHAPE::FLAGS::FILLED ) != 0;
+
+    // Some common layers are treated as outlines rather than filled regions, even if
+    // they were filled in Allegro. Primarily this is to do with KiCad's renderer,
+    // as opaque filled regions would obscure other objects, whereas in Allegro a solid fill
+    // is a fine dot pattern that does not obscure underlying layers.
+    const bool forceOutline = layer == Edge_Cuts || layer == F_CrtYd || layer == B_CrtYd;
+
+    const bool isFilled = filledInAllegro && !forceOutline;
+
+    // The width comes from the outline primitives. It is 0 on filled shapes and on some
+    // unfilled ones, which then fall back to the layer's default width in KiCad.
+    const uint32_t width_unscaled = getShapeOutlineWidth( aShape, m_brdDb );
+    int            width_iu = 0;
+
+    if( width_unscaled > 0 || !isFilled )
+        width_iu = shapeWidth( width_unscaled, layer );
+
+    std::unique_ptr<PCB_SHAPE> shape = std::make_unique<PCB_SHAPE>( &aParent );
+    shape->SetLayer( layer );
+    shape->SetShape( SHAPE_T::POLY );
+    shape->SetWidth( width_iu );
+    shape->SetPolyShape( polySet );
+    shape->SetFilled( isFilled );
+
+    shapes.push_back( std::move( shape ) );
 
     return shapes;
 }
@@ -2393,7 +2919,8 @@ const BLK_0x07_COMPONENT_INST* BOARD_BUILDER::getFpInstRef( const BLK_0x2D_FOOTP
 
 
 std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK_0x1C_PADSTACK& aPadstack,
-                                                                       FOOTPRINT& aFp, const wxString& aPadName, int aNetcode )
+                                                                       FOOTPRINT& aFp, const wxString& aPadName,
+                                                                       int aNetcode, bool aBackSide )
 {
     // Not all Allegro PADSTACKS can be represented by a single KiCad pad. For example, the
     // paste and mask layers can have completely independent shapes in Allegro, but in KiCad that
@@ -2408,15 +2935,19 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
 
     const wxString& padStackName = m_brdDb.GetString( aPadstack.m_PadStr );
 
-    wxLogTrace( traceAllegroBuilder, "Building pad '%s' with %u layers", padStackName, aPadstack.GetLayerCount() );
+    wxLogTrace( traceAllegroBuilder, wxT( "Building pad '%s' with %u layers" ), padStackName,
+                aPadstack.GetLayerCount() );
 
     // First, gather all the copper layers into a set of shape props, which we can then use to decide on the padstack mode
     for( size_t i = 0; i < aPadstack.GetLayerCount(); ++i )
     {
         const size_t layerBaseIndex = aPadstack.m_NumFixedCompEntries + i * aPadstack.m_NumCompsPerLayer;
-        const ALLEGRO::PADSTACK_COMPONENT& padComp = aPadstack.m_Components[layerBaseIndex + BLK_0x1C_PADSTACK::LAYER_COMP_SLOT::PAD];
-        const ALLEGRO::PADSTACK_COMPONENT& antiPadComp = aPadstack.m_Components[layerBaseIndex + BLK_0x1C_PADSTACK::LAYER_COMP_SLOT::ANTIPAD];
-        const ALLEGRO::PADSTACK_COMPONENT& thermalComp = aPadstack.m_Components[layerBaseIndex + BLK_0x1C_PADSTACK::LAYER_COMP_SLOT::THERMAL_RELIEF];
+        const ALLEGRO::PADSTACK_COMPONENT& padComp = aPadstack.m_Components[layerBaseIndex
+                                                            + BLK_0x1C_PADSTACK::LAYER_COMP_SLOT::PAD];
+        const ALLEGRO::PADSTACK_COMPONENT& antiPadComp = aPadstack.m_Components[layerBaseIndex
+                                                            + BLK_0x1C_PADSTACK::LAYER_COMP_SLOT::ANTIPAD];
+        const ALLEGRO::PADSTACK_COMPONENT& thermalComp = aPadstack.m_Components[layerBaseIndex
+                                                            + BLK_0x1C_PADSTACK::LAYER_COMP_SLOT::THERMAL_RELIEF];
 
         // If this is zero just skip entirely - I don't think we can usefully make pads with just thermal relief
         // Flag up if that happens.
@@ -2424,22 +2955,26 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
         {
             if( antiPadComp.m_Type != PADSTACK_COMPONENT::TYPE_NULL )
             {
-                m_reporter.Report(
-                        wxString::Format( "Padstack %s: Copper layer %zu has no pad component, but has antipad",
-                                          padStackName, i ),
-                        RPT_SEVERITY_WARNING );
+                m_reporter.Report( wxString::Format( wxT( "Padstack %s: Copper layer %zu has no pad component, but "
+                                                          "has antipad" ),
+                                                     padStackName,
+                                                     i ),
+                                   RPT_SEVERITY_WARNING );
             }
+
             if( thermalComp.m_Type != PADSTACK_COMPONENT::TYPE_NULL )
             {
-                m_reporter.Report(
-                        wxString::Format( "Copper layer %zu has no pad component, but has thermal relief", i ),
-                        RPT_SEVERITY_WARNING );
+                m_reporter.Report( wxString::Format( wxT( "Copper layer %zu has no pad component, but has thermal "
+                                                          "relief" ),
+                                                     i ),
+                                   RPT_SEVERITY_WARNING );
             }
+
             continue;
         }
 
-        auto& layerCuProps = copperLayers[i];
-        wxLogTrace( traceAllegroBuilder, "  Adding copper layer %zu with pad type %d", i, (int) padComp.m_Type );
+        std::unique_ptr<PADSTACK::COPPER_LAYER_PROPS>& layerCuProps = copperLayers[i];
+        wxLogTrace( traceAllegroBuilder, wxT( "  Adding copper layer %zu with pad type %d" ), i, (int) padComp.m_Type );
         layerCuProps = std::make_unique<PADSTACK::COPPER_LAYER_PROPS>();
 
         switch( padComp.m_Type )
@@ -2447,29 +2982,29 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
         case PADSTACK_COMPONENT::TYPE_RECTANGLE:
             layerCuProps->shape.shape = PAD_SHAPE::RECTANGLE;
             layerCuProps->shape.size = scaleSize( VECTOR2I{ padComp.m_W, padComp.m_H } );
-            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_X3, padComp.m_X4 } );
+            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_OffsetX, padComp.m_OffsetY } );
             break;
         case PADSTACK_COMPONENT::TYPE_SQUARE:
             layerCuProps->shape.shape = PAD_SHAPE::RECTANGLE;
             layerCuProps->shape.size = scaleSize( VECTOR2I{ padComp.m_W, padComp.m_W } );
-            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_X3, padComp.m_X4 } );
+            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_OffsetX, padComp.m_OffsetY } );
             break;
         case PADSTACK_COMPONENT::TYPE_CIRCLE:
             layerCuProps->shape.shape = PAD_SHAPE::CIRCLE;
             layerCuProps->shape.size = scaleSize( VECTOR2I{ padComp.m_W, padComp.m_H } );
-            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_X3, padComp.m_X4 } );
+            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_OffsetX, padComp.m_OffsetY } );
             break;
         case PADSTACK_COMPONENT::TYPE_OBLONG_X:
         case PADSTACK_COMPONENT::TYPE_OBLONG_Y:
             layerCuProps->shape.shape = PAD_SHAPE::OVAL;
             layerCuProps->shape.size = scaleSize( VECTOR2I{ padComp.m_W, padComp.m_H } );
-            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_X3, padComp.m_X4 } );
+            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_OffsetX, padComp.m_OffsetY } );
             break;
         case PADSTACK_COMPONENT::TYPE_ROUNDED_RECTANGLE:
         {
             layerCuProps->shape.shape = PAD_SHAPE::ROUNDRECT;
             layerCuProps->shape.size = scaleSize( VECTOR2I{ padComp.m_W, padComp.m_H } );
-            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_X3, padComp.m_X4 } );
+            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_OffsetX, padComp.m_OffsetY } );
 
             int minDim = std::min( std::abs( padComp.m_W ), std::abs( padComp.m_H ) );
 
@@ -2484,7 +3019,7 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
         {
             layerCuProps->shape.shape = PAD_SHAPE::CHAMFERED_RECT;
             layerCuProps->shape.size = scaleSize( VECTOR2I{ padComp.m_W, padComp.m_H } );
-            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_X3, padComp.m_X4 } );
+            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_OffsetX, padComp.m_OffsetY } );
 
             int minDim = std::min( std::abs( padComp.m_W ), std::abs( padComp.m_H ) );
 
@@ -2502,7 +3037,7 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
             // (tan(22.5°) ≈ 0.414, half of that as ratio ≈ 0.207, but visually 0.293 is closer)
             layerCuProps->shape.shape = PAD_SHAPE::CHAMFERED_RECT;
             layerCuProps->shape.size = scaleSize( VECTOR2I{ padComp.m_W, padComp.m_H } );
-            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_X3, padComp.m_X4 } );
+            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_OffsetX, padComp.m_OffsetY } );
             layerCuProps->shape.chamfered_rect_ratio = 1.0 - 1.0 / sqrt( 2.0 );
             layerCuProps->shape.chamfered_rect_positions = RECT_CHAMFER_ALL;
             break;
@@ -2511,13 +3046,13 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
         {
             // Custom shape defined by a 0x28 polygon. Walk the shape's segments and build
             // a polygon primitive for this pad.
-            const BLK_0x28_SHAPE* shapeData = expectBlockByKey<BLK_0x28_SHAPE>( padComp.m_StrPtr );
+            const BLK_0x28_SHAPE* shapeData = expectBlockByKey<BLK_0x28_SHAPE>( padComp.m_ShapePtr );
 
             if( !shapeData )
             {
                 wxLogTrace( traceAllegroBuilder,
-                            "Padstack %s: SHAPE_SYMBOL on layer %zu has no 0x28 shape at %#010x",
-                            padStackName, i, padComp.m_StrPtr );
+                            wxT( "Padstack %s: SHAPE_SYMBOL on layer %zu has no 0x28 shape at %#010x" ),
+                            padStackName, i, padComp.m_ShapePtr );
                 break;
             }
 
@@ -2526,6 +3061,9 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
             if( outline.PointCount() >= 3 )
             {
                 outline.SetClosed( true );
+
+                // A custom pad ignores the shape offset, so it moves the outline instead
+                outline.Move( scale( VECTOR2I{ padComp.m_OffsetX, padComp.m_OffsetY } ) );
 
                 layerCuProps->shape.shape = PAD_SHAPE::CUSTOM;
                 layerCuProps->shape.anchor_shape = PAD_SHAPE::CIRCLE;
@@ -2540,7 +3078,7 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
 
                 layerCuProps->shape.size = VECTOR2I( anchorSize, anchorSize );
 
-                auto poly = std::make_shared<PCB_SHAPE>( nullptr, SHAPE_T::POLY );
+                std::shared_ptr<PCB_SHAPE> poly = std::make_shared<PCB_SHAPE>( nullptr, SHAPE_T::POLY );
                 poly->SetPolyShape( SHAPE_POLY_SET( outline ) );
                 poly->SetFilled( true );
                 poly->SetWidth( 0 );
@@ -2549,7 +3087,7 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
             else
             {
                 wxLogTrace( traceAllegroBuilder,
-                            "Padstack %s: SHAPE_SYMBOL on layer %zu produced only %d points",
+                            wxT( "Padstack %s: SHAPE_SYMBOL on layer %zu produced only %d points" ),
                             padStackName, i, outline.PointCount() );
             }
 
@@ -2559,16 +3097,15 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
         {
             layerCuProps->shape.shape = PAD_SHAPE::CUSTOM;
             layerCuProps->shape.anchor_shape = PAD_SHAPE::CIRCLE;
-            layerCuProps->shape.offset = scale( VECTOR2I{ padComp.m_X3, padComp.m_X4 } );
 
             const int w = std::max( padComp.m_W, 300 );
             const int h = std::max( padComp.m_H, 220 );
 
             SHAPE_LINE_CHAIN outline;
-            auto             S = [&]( int x, int y )
-            {
-                return scale( VECTOR2I{ x, y } );
-            };
+            auto S = [&]( int x, int y )
+                     {
+                         return scale( VECTOR2I{ x, y } );
+                     };
 
             // Regular pentagon with flat bottom edge
             outline.Append( S( 0, -h / 2 ) );
@@ -2577,17 +3114,17 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
             outline.Append( S( -w / 3, h / 2 ) );
             outline.Append( S( -w / 2, -h / 6 ) );
             outline.SetClosed( true );
+            outline.Move( S( padComp.m_OffsetX, padComp.m_OffsetY ) );
 
             BOX2I bbox = outline.BBox();
-            int   anchorSize = static_cast<int>(
-                    std::min( bbox.GetWidth(), bbox.GetHeight() ) / 7 );
+            int   anchorSize = static_cast<int>( std::min( bbox.GetWidth(), bbox.GetHeight() ) / 7 );
 
             if( anchorSize < 1 )
                 anchorSize = 1;
 
             layerCuProps->shape.size = VECTOR2I( anchorSize, anchorSize );
 
-            auto poly = std::make_shared<PCB_SHAPE>( nullptr, SHAPE_T::POLY );
+            std::shared_ptr<PCB_SHAPE> poly = std::make_shared<PCB_SHAPE>( nullptr, SHAPE_T::POLY );
             poly->SetPolyShape( SHAPE_POLY_SET( outline ) );
             poly->SetFilled( true );
             poly->SetWidth( 0 );
@@ -2595,10 +3132,11 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
             break;
         }
         default:
-            m_reporter.Report(
-                    wxString::Format( "Padstack %s: unhandled copper pad shape type %d on layer %zu",
-                                      padStackName, static_cast<int>( padComp.m_Type ), i ),
-                    RPT_SEVERITY_WARNING );
+            m_reporter.Report( wxString::Format( wxT( "Padstack %s: unhandled copper pad shape type %d on layer %zu" ),
+                                                 padStackName,
+                                                 static_cast<int>( padComp.m_Type ),
+                                                 i ),
+                               RPT_SEVERITY_WARNING );
             break;
         }
 
@@ -2606,8 +3144,8 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
         {
             if( antiPadComp.m_Type != padComp.m_Type )
             {
-                wxLogTrace( traceAllegroBuilder, "Padstack %s: copper layer %zu antipad shape %d "
-                            "differs from pad shape %d",
+                wxLogTrace( traceAllegroBuilder,
+                            wxT( "Padstack %s: copper layer %zu antipad shape %d differs from pad shape %d" ),
                             padStackName, i, antiPadComp.m_Type, padComp.m_Type );
             }
 
@@ -2616,16 +3154,15 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
 
             if( clearanceX && clearanceX != clearanceY )
             {
-                wxLogTrace( traceAllegroBuilder, "Padstack %s: copper layer %zu unequal antipad "
-                            "clearance X=%d Y=%d",
+                wxLogTrace( traceAllegroBuilder,
+                            wxT( "Padstack %s: copper layer %zu unequal antipad clearance X=%d Y=%d" ),
                             padStackName, i, clearanceX, clearanceY );
             }
 
-            if( antiPadComp.m_X3 != 0 || antiPadComp.m_X4 != 0 )
+            if( antiPadComp.m_OffsetX != 0 || antiPadComp.m_OffsetY != 0 )
             {
-                wxLogTrace( traceAllegroBuilder, "Padstack %s: copper layer %zu antipad offset "
-                            "%d, %d",
-                            padStackName, i, antiPadComp.m_X3, antiPadComp.m_X4 );
+                wxLogTrace( traceAllegroBuilder, wxT( "Padstack %s: copper layer %zu antipad offset %d, %d" ),
+                            padStackName, i, antiPadComp.m_OffsetX, antiPadComp.m_OffsetY );
             }
 
             layerCuProps->clearance = clearanceX;
@@ -2643,11 +3180,11 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
                     thermalGap = gap;
             }
 
-            wxLogTrace( traceAllegroBuilder,
-                        "Padstack %s: thermal relief type=%d, gap=%snm",
-                        padStackName, thermalComp.m_Type,
-                        thermalGap.has_value() ? wxString::Format( "%d", thermalGap.value() )
-                                               : wxString( "N/A" ) );
+            wxLogTrace( traceAllegroBuilder, wxT( "Padstack %s: thermal relief type=%d, gap=%snm" ),
+                        padStackName,
+                        thermalComp.m_Type,
+                        thermalGap.has_value() ? wxString::Format( wxT( "%d" ), thermalGap.value() )
+                                               : wxString( wxT( "N/A" ) ) );
         }
 
         // Padstack-level keepouts (antipad relief geometry) are handled via the
@@ -2663,38 +3200,37 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
     }
     else
     {
-        const auto layersEqual = [&](size_t aFrom, size_t aTo) -> bool
-        {
-            bool eq = true;
-            for( size_t i = aFrom + 1; i < aTo; ++i )
-            {
-                if( !copperLayers[i - 1] || !copperLayers[i] || *copperLayers[i - 1] != *copperLayers[i] )
+        const auto layersEqual =
+                [&](size_t aFrom, size_t aTo) -> bool
                 {
-                    eq = false;
-                    break;
-                }
-            }
-            return eq;
-        };
+                    bool eq = true;
+
+                    for( size_t i = aFrom + 1; i < aTo; ++i )
+                    {
+                        if( !copperLayers[i - 1] || !copperLayers[i] || *copperLayers[i - 1] != *copperLayers[i] )
+                        {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    return eq;
+                };
 
         for(size_t i = 0; i < copperLayers.size(); ++i )
-        {
-            wxLogTrace( traceAllegroBuilder, "  Layer %zu: %s", i, copperLayers[i] ? "present" : "null" );
-        }
+            wxLogTrace( traceAllegroBuilder, wxT( "  Layer %zu: %s" ), i, copperLayers[i] ? "present" : "null" );
 
         padStack.SetLayerSet( PAD::PTHMask() );
 
         if( copperLayers.front() && copperLayers.back() && layersEqual( 0, copperLayers.size() ) )
         {
-            wxLogTrace( traceAllegroBuilder, "  Using NORMAL padstack mode (all layers identical)" );
+            wxLogTrace( traceAllegroBuilder, wxT( "  Using NORMAL padstack mode (all layers identical)" ) );
             padStack.SetMode( PADSTACK::MODE::NORMAL );
             PADSTACK::COPPER_LAYER_PROPS& layerProps = padStack.CopperLayer( F_Cu );
             layerProps = *copperLayers.front();
         }
-        else if( copperLayers.front() && copperLayers.back()
-                 && layersEqual( 1, copperLayers.size() - 1 ) )
+        else if( copperLayers.front() && copperLayers.back() && layersEqual( 1, copperLayers.size() - 1 ) )
         {
-            wxLogTrace( traceAllegroBuilder, "  Using FRONT_INNER_BACK padstack mode (inner layers identical)" );
+            wxLogTrace( traceAllegroBuilder, wxT( "  Using FRONT_INNER_BACK padstack mode (inner layers identical)" ) );
             padStack.SetMode( PADSTACK::MODE::FRONT_INNER_BACK );
             padStack.CopperLayer( F_Cu ) = *copperLayers.front();
             padStack.CopperLayer( B_Cu ) = *copperLayers.back();
@@ -2705,7 +3241,7 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
         }
         else
         {
-            wxLogTrace( traceAllegroBuilder, "  Using CUSTOM padstack mode (layers differ)" );
+            wxLogTrace( traceAllegroBuilder, wxT( "  Using CUSTOM padstack mode (layers differ)" ) );
             padStack.SetMode( PADSTACK::MODE::CUSTOM );
 
             for( size_t i = 0; i < copperLayers.size(); ++i )
@@ -2713,14 +3249,12 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
                 if( !copperLayers[i] )
                     continue;
 
-                PCB_LAYER_ID layer = F_Cu;
+                const int    count = static_cast<int>( copperLayers.size() );
+                PCB_LAYER_ID layer = nthCopperLayerId( static_cast<int>( i ), count );
 
-                if( i == 0 )
-                    layer = F_Cu;
-                else if( i == copperLayers.size() - 1 )
-                    layer = B_Cu;
-                else
-                    layer = ToLAYER_ID( In1_Cu + static_cast<int>( i - 1 ) * 2 );
+                // The flip mirrors around the rounded-up stackup, so start from where it lands on the right layer
+                if( aBackSide && count % 2 != 0 )
+                    layer = m_board.FlipLayer( nthCopperLayerId( count - 1 - static_cast<int>( i ), count ) );
 
                 padStack.CopperLayer( layer ) = *copperLayers[i];
             }
@@ -2805,6 +3339,33 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
             padStack.Drill().shape = PAD_DRILL_SHAPE::CIRCLE;
     }
 
+    // A hole with no copper still needs a pad size, and KiCad takes the drill as that size
+    if( !isSmd && !aPadstack.IsPlated() )
+    {
+        for( PCB_LAYER_ID layer : padStack.UniqueLayers() )
+        {
+            PADSTACK::COPPER_LAYER_PROPS& props = padStack.CopperLayer( layer );
+
+            if( props.shape.size.x <= 0 || props.shape.size.y <= 0 )
+            {
+                props.shape.shape = drillW == drillH ? PAD_SHAPE::CIRCLE : PAD_SHAPE::OVAL;
+                props.shape.size = VECTOR2I( drillW, drillH );
+            }
+        }
+    }
+
+    // A pad with no copper and no hole has no size, which KiCad cannot save
+    if( isSmd && std::none_of( copperLayers.begin(), copperLayers.end(),
+                               []( const auto& aProps )
+                               {
+                                   return aProps != nullptr;
+                               } ) )
+    {
+        wxLogTrace( traceAllegroBuilder, wxT( "Padstack %s has no copper and no drill, skipping pad '%s'" ),
+                    padStackName, aPadName );
+        return padItems;
+    }
+
     std::unique_ptr<PAD> pad = std::make_unique<PAD>( &aFp );
     pad->SetPadstack( padStack );
     pad->SetNumber( aPadName );
@@ -2813,7 +3374,30 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
     if( isSmd )
     {
         pad->SetAttribute( PAD_ATTRIB::SMD );
-        pad->SetLayerSet( PAD::SMDMask() );
+
+        // A one-layer padstack starts on the layer of its pad, the bottom for the far fingers of an edge connector
+        const int    etchCount = m_layerMapper->GetEtchLayerCount();
+        PCB_LAYER_ID padLayer = F_Cu;
+
+        if( aPadstack.GetLayerCount() == 1 && aPadstack.m_StartLayer < etchCount )
+        {
+            // The start layer is in board order, and the footprint flip still to come mirrors it
+            const int    boardIndex = aBackSide ? etchCount - 1 - aPadstack.m_StartLayer : aPadstack.m_StartLayer;
+            PCB_LAYER_ID boardLayer = getLayer( LAYER_INFO{ LAYER_INFO::CLASS::ETCH,
+                                                            static_cast<uint8_t>( boardIndex ) } );
+
+            if( IsCopperLayer( boardLayer ) )
+                padLayer = aBackSide ? m_board.FlipLayer( boardLayer ) : boardLayer;
+        }
+
+        if( padLayer == F_Cu )
+            pad->SetLayerSet( PAD::SMDMask() );
+        else if( padLayer == B_Cu && m_brdDb.m_FmtVer < FMT_VER::V_172 )
+            pad->SetLayerSet( LSET( { B_Cu, B_Mask } ) ); // no 16.x bottom paste slot is known
+        else if( padLayer == B_Cu )
+            pad->SetLayerSet( LSET( { B_Cu, B_Paste, B_Mask } ) );
+        else
+            pad->SetLayerSet( LSET( { padLayer } ) );
     }
     else if( aPadstack.IsPlated() )
     {
@@ -2827,9 +3411,13 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
     }
 
     if( thermalGap.has_value() )
-        pad->SetThermalGap( thermalGap.value() );
-
-    padItems.push_back( std::move( pad ) );
+    {
+        pad->Padstack().ForEachUniqueLayer(
+                [&]( PCB_LAYER_ID layer )
+                {
+                    pad->SetThermalGap( layer, thermalGap.value() );
+                } );
+    }
 
     // Now, for each technical layer, we see if we can include it into the existing padstack, or if we need to add
     // it as a standalone pad
@@ -2837,25 +3425,226 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildPadItems( const BLK
     {
         const ALLEGRO::PADSTACK_COMPONENT& psComp = aPadstack.m_Components[i];
 
-        /// If this is zero just skip entirely
+        // Knock off known layers that are clearly null
         if( psComp.m_Type == PADSTACK_COMPONENT::TYPE_NULL)
+        {
+            if( m_brdDb.m_FmtVer < FMT_VER::V_172 )
+            {
+                if( i == BLK_0x1C_PADSTACK::SLOTS::SOLDERMASK_TOP_V16X )
+                    pad->SetLayerSet( pad->GetLayerSet().reset( F_Mask ) );
+                else if( i == BLK_0x1C_PADSTACK::SLOTS::SOLDERMASK_BOT_V16X )
+                    pad->SetLayerSet( pad->GetLayerSet().reset( B_Mask ) );
+                else if( i == BLK_0x1C_PADSTACK::SLOTS::PASTEMASK_TOP_V16X )
+                    pad->SetLayerSet( pad->GetLayerSet().reset( F_Paste ) );
+            }
+            else
+            {
+                if( i == BLK_0x1C_PADSTACK::SLOTS::SOLDERMASK_TOP_V17X )
+                    pad->SetLayerSet( pad->GetLayerSet().reset( F_Mask ) );
+                else if( i == BLK_0x1C_PADSTACK::SLOTS::SOLDERMASK_BOT_V17X )
+                    pad->SetLayerSet( pad->GetLayerSet().reset( B_Mask ) );
+                else if( i == BLK_0x1C_PADSTACK::SLOTS::PASTEMASK_TOP_V17X )
+                    pad->SetLayerSet( pad->GetLayerSet().reset( F_Paste ) );
+                else if( i == BLK_0x1C_PADSTACK::SLOTS::PASTEMASK_BOT_V17X )
+                    pad->SetLayerSet( pad->GetLayerSet().reset( B_Paste ) );
+            }
+
             continue;
+        }
 
         // All fixed slots are technical layers (solder mask, paste mask, film mask,
         // assembly variant, etc). Custom mask expansion extraction is not yet implemented;
         // KiCad's default pad-matches-mask behavior applies.
-        wxLogTrace( traceAllegroBuilder,
-                    "Fixed padstack slot %zu: type=%d, W=%d, H=%d",
+        wxLogTrace( traceAllegroBuilder, wxT( "Fixed padstack slot %zu: type=%d, W=%d, H=%d" ),
                     i, static_cast<int>( psComp.m_Type ), psComp.m_W, psComp.m_H );
     }
+
+    padItems.push_back( std::move( pad ) );
 
     return padItems;
 }
 
 
+static std::optional<double> modelUnitToMm( const wxString& aUnits )
+{
+    if( aUnits == wxS( "MM" ) )
+        return 1.0;
+    else if( aUnits == wxS( "CM" ) )
+        return 10.0;
+    else if( aUnits == wxS( "MICRONS" ) )
+        return 0.001;
+    else if( aUnits == wxS( "MILS" ) )
+        return 0.0254;
+    else if( aUnits == wxS( "INCH" ) )
+        return 25.4;
+
+    return std::nullopt;
+}
+
+
+// Allegro holds the model assignment on the package definition as two comma separated
+// properties, the file name plus cache metadata and the placement in the symbol frame
+static std::optional<FP_3DMODEL> build3DModel( const BRD_DB& aDb, const BLK_0x2B_FOOTPRINT_DEF& aFpDef )
+{
+    std::optional<FIELD_VALUE> fileField =
+            GetFirstFieldOfType( aDb, aFpDef.m_FieldsPtr, aFpDef.m_Key, FIELD_KEYS::MODEL_3D_FILE );
+
+    const wxString* fileValue = fileField.has_value() ? std::get_if<wxString>( &fileField.value() ) : nullptr;
+
+    if( !fileValue )
+        return std::nullopt;
+
+    wxString fileName = fileValue->BeforeFirst( ',' ).Trim( true ).Trim( false );
+
+    if( fileName.IsEmpty() )
+        return std::nullopt;
+
+    FP_3DMODEL model;
+    model.m_Filename = fileName;
+
+    std::optional<FIELD_VALUE> placementField =
+            GetFirstFieldOfType( aDb, aFpDef.m_FieldsPtr, aFpDef.m_Key, FIELD_KEYS::MODEL_3D_PLACEMENT );
+
+    const wxString* placementValue =
+            placementField.has_value() ? std::get_if<wxString>( &placementField.value() ) : nullptr;
+
+    if( !placementValue )
+        return model;
+
+    wxArrayString tokens = wxSplit( *placementValue, ',', '\0' );
+
+    if( tokens.size() < 7 )
+    {
+        wxLogTrace( traceAllegroBuilder, "  Ignoring malformed 3D placement '%s'", *placementValue );
+        return model;
+    }
+
+    const std::optional<double> toMm = modelUnitToMm( tokens[0].Trim( true ).Trim( false ).Upper() );
+
+    if( !toMm.has_value() )
+    {
+        wxLogTrace( traceAllegroBuilder, "  Unknown 3D placement units '%s'", tokens[0] );
+        return model;
+    }
+
+    std::array<double, 6> placement{};
+
+    for( size_t i = 0; i < placement.size(); ++i )
+    {
+        if( !tokens[i + 1].Trim( true ).Trim( false ).ToCDouble( &placement[i] ) )
+        {
+            wxLogTrace( traceAllegroBuilder, "  Ignoring malformed 3D placement '%s'", *placementValue );
+            return model;
+        }
+    }
+
+    // Allegro and the KiCad 3D scene share a Z-up, Y-up frame local to the symbol, but KiCad
+    // stores the negation of the rotation its renderers apply
+    model.m_Offset = VECTOR3D( placement[0] * *toMm, placement[1] * *toMm, placement[2] * *toMm );
+    model.m_Rotation = VECTOR3D( -placement[3], -placement[4], -placement[5] );
+
+    return model;
+}
+
+
+void BOARD_BUILDER::addFootprintText( FOOTPRINT& aFp, GRAPHIC_DEDUP& aGraphics, const BLK_0x30_STR_WRAPPER& aStrWrapper,
+                                      uint32_t aRefDesFieldKey, uint32_t aValueFieldKey )
+{
+    std::unique_ptr<PCB_TEXT> text = buildPcbText( aStrWrapper, aFp );
+
+    if( !text )
+        return;
+
+    const uint8_t textClass = aStrWrapper.m_Layer.m_Class;
+    const uint8_t textSubclass = aStrWrapper.m_Layer.m_Subclass;
+
+    bool isSilk = ( textSubclass == LAYER_INFO::SUBCLASS::SILKSCREEN_TOP
+                    || textSubclass == LAYER_INFO::SUBCLASS::SILKSCREEN_BOTTOM );
+    bool isAssembly = ( textSubclass == LAYER_INFO::SUBCLASS::ASSEMBLY_TOP
+                        || textSubclass == LAYER_INFO::SUBCLASS::ASSEMBLY_BOTTOM );
+
+    // The caller has already chosen which texts own the built-in fields.
+    if( aStrWrapper.m_Key == aRefDesFieldKey )
+    {
+        // Visible silkscreen refdes updates the built-in REFERENCE field.
+        // Unreferenced board-only footprints and '*' template placeholders keep their existing reference.
+        PCB_FIELD* const refDes = aFp.GetField( FIELD_T::REFERENCE );
+        const wxString   existingRef = aFp.GetReference();
+
+        if( ( aFp.GetAttributes() & FP_BOARD_ONLY ) || text->GetText().Contains( wxS( "*" ) ) )
+        {
+            *refDes = PCB_FIELD( *text, FIELD_T::REFERENCE );
+            refDes->SetText( existingRef );
+            refDes->SetTextAngle( text->GetTextAngle() );
+            refDes->SetVisible( !existingRef.IsEmpty() );
+        }
+        else
+        {
+            // KiCad netlisting requires non-digit + digit annotation.
+            if( !text->GetText().IsEmpty() && !wxIsalpha( text->GetText()[0] ) )
+                text->SetText( wxString( "UNK" ) + text->GetText() );
+
+            *refDes = PCB_FIELD( *text, FIELD_T::REFERENCE );
+            refDes->SetTextAngle( text->GetTextAngle() ); // Set to absolute orientation
+        }
+
+        return;
+    }
+
+    if( aStrWrapper.m_Key == aValueFieldKey )
+    {
+        PCB_FIELD* const valField = aFp.GetField( FIELD_T::VALUE );
+        *valField = PCB_FIELD( *text, FIELD_T::VALUE );
+        return;
+    }
+
+    // Everything else becomes derived content: user fields or plain graphics.
+    if( textClass == LAYER_INFO::CLASS::REF_DES && ( isSilk || isAssembly ) )
+    {
+        // Assembly refdes becomes a text item with the magic ${REFERENCE}
+        // if it's an un-referenced refdes (e.g. in an unplaced footprint)
+        if( text->GetText().Contains( wxS( "*" ) ) )
+            text->SetText( wxS( "${REFERENCE}" ) );
+
+        aFp.Add( text.release() );
+    }
+    else if( textClass == LAYER_INFO::CLASS::COMPONENT_VALUE )
+    {
+        PCB_FIELD* field = new PCB_FIELD( *text, FIELD_T::USER, wxS( "Component Value" ) );
+
+        // By default, hide the component value field unless it's on the silkscreen
+        field->SetVisible( isSilk );
+
+        aFp.Add( field, ADD_MODE::APPEND );
+    }
+    else if( textClass == LAYER_INFO::CLASS::DEVICE_TYPE )
+    {
+        PCB_FIELD* field = new PCB_FIELD( *text, FIELD_T::USER, wxS( "Device Type" ) );
+        field->SetVisible( !isAssembly );
+        aFp.Add( field, ADD_MODE::APPEND );
+    }
+    else if( textClass == LAYER_INFO::CLASS::TOLERANCE )
+    {
+        PCB_FIELD* field = new PCB_FIELD( *text, FIELD_T::USER, wxS( "Tolerance" ) );
+        field->SetVisible( isSilk );
+        aFp.Add( field, ADD_MODE::APPEND );
+    }
+    else if( textClass == LAYER_INFO::CLASS::USER_PART_NUMBER )
+    {
+        PCB_FIELD* field = new PCB_FIELD( *text, FIELD_T::USER, wxS( "User Part Number" ) );
+        field->SetVisible( isSilk );
+        aFp.Add( field, ADD_MODE::APPEND );
+    }
+    else if( aGraphics.IsFirst( text.get() ) )
+    {
+        aFp.Add( text.release() );
+    }
+}
+
+
 std::unique_ptr<FOOTPRINT> BOARD_BUILDER::buildFootprint( const BLK_0x2D_FOOTPRINT_INST& aFpInstance )
 {
-    auto fp = std::make_unique<FOOTPRINT>( &m_board );
+    std::unique_ptr<FOOTPRINT> fp = std::make_unique<FOOTPRINT>( &m_board );
 
     const BLK_0x07_COMPONENT_INST* fpInstData = getFpInstRef( aFpInstance );
 
@@ -2881,207 +3670,23 @@ std::unique_ptr<FOOTPRINT> BOARD_BUILDER::buildFootprint( const BLK_0x2D_FOOTPRI
     fp->SetReference( refDesStr );
     fp->GetField( FIELD_T::REFERENCE )->SetVisible( false );
 
+    // Symbols without a reference (dimensions, marks) have no schematic counterpart
+    if( refDesStr.IsEmpty() )
+        fp->SetAttributes( FP_BOARD_ONLY | FP_EXCLUDE_FROM_BOM | FP_EXCLUDE_FROM_POS_FILES );
+
     wxLogTrace( traceAllegroBuilder, "  Footprint reference: '%s'", refDesStr );
 
-    const VECTOR2I  fpPos = scale( VECTOR2I{ aFpInstance.m_CoordX, aFpInstance.m_CoordY } );
+    const VECTOR2I fpPos = scale( VECTOR2I{ aFpInstance.m_CoordX, aFpInstance.m_CoordY } );
+    fp->SetPosition( fpPos );
 
-    {
-        EDA_ANGLE rotation = fromMillidegrees( aFpInstance.m_Rotation );
+    // Coincidence filters. Pad geometry is placed before the footprint is flipped and rotated
+    // and everything else after, so it is filtered in its own space first and folded into the
+    // shared filter once the transform has been applied
+    GRAPHIC_DEDUP padDedup;
+    GRAPHIC_DEDUP fpGraphics;
 
-        if( backSide )
-            rotation = ANGLE_180 - rotation;
-
-        fp->SetPosition( fpPos );
-        fp->SetOrientation( rotation );
-    }
-
-    // Allegro stores placed instance data in board-absolute form: bottom-side
-    // components already have shapes on bottom layers with bottom-side positions.
-    // Allegro stores placed footprints in board-absolute form with final layers.
-    // KiCad stores footprints in canonical front-side form and uses Flip() to
-    // mirror both positions and layers to the back side.
-    //
-    // Move back-layer items to their front-side counterpart so that fp->Flip()
-    // consistently mirrors positions AND layers for all children. Without this,
-    // bottom-side footprints would have their back-layer graphics double-flipped
-    // to the front.
-    //
-    // Even if there isn't a layer flip, the postions still need to be flipped.
-    const auto canonicalizeLayer = [backSide, fpPos]( BOARD_ITEM* aItem )
-    {
-        if( backSide )
-            aItem->Flip( fpPos, FLIP_DIRECTION::LEFT_RIGHT );
-    };
-
-    TYPED_LL_WALKER<BLK_0x14_GRAPHIC> graphicsWalker{ aFpInstance.m_GraphicPtr, aFpInstance.m_Key, m_brdDb,
-                                                      MISMATCH_POLICY::REPORT };
-    graphicsWalker.SetMismatchReporter(
-            [this]( uint8_t aType, const BLOCK_BASE& )
-            {
-                m_reporter.Report( wxString::Format( "Unexpected type in graphics list: %#04x", aType ),
-                                   RPT_SEVERITY_WARNING );
-            } );
-
-    for( const BLK_0x14_GRAPHIC& graphics : graphicsWalker )
-    {
-        std::vector<std::unique_ptr<PCB_SHAPE>> shapes = buildShapes( graphics, *fp );
-
-        for( std::unique_ptr<PCB_SHAPE>& shape : shapes )
-        {
-            canonicalizeLayer( shape.get() );
-            fp->Add( shape.release() );
-        }
-    }
-
-    bool valueFieldSet = false;
-
-    TYPED_LL_WALKER<BLK_0x30_STR_WRAPPER> textWalker{ aFpInstance.m_TextPtr, aFpInstance.m_Key, m_brdDb,
-                                                      MISMATCH_POLICY::LOG_TRACE };
-
-    for( const BLK_0x30_STR_WRAPPER& strWrapper : textWalker )
-    {
-        std::unique_ptr<PCB_TEXT> text = buildPcbText( strWrapper, *fp );
-
-        if( !text )
-            continue;
-
-        canonicalizeLayer( text.get() );
-
-        const uint8_t textClass = strWrapper.m_Layer.m_Class;
-        const uint8_t textSubclass = strWrapper.m_Layer.m_Subclass;
-
-        bool isSilk = ( textSubclass == LAYER_INFO::SUBCLASS::SILKSCREEN_TOP
-                        || textSubclass == LAYER_INFO::SUBCLASS::SILKSCREEN_BOTTOM );
-        bool isAssembly = ( textSubclass == LAYER_INFO::SUBCLASS::ASSEMBLY_TOP
-                            || textSubclass == LAYER_INFO::SUBCLASS::ASSEMBLY_BOTTOM );
-
-        if( textClass == LAYER_INFO::CLASS::REF_DES && isSilk )
-        {
-            // Visible silkscreen refdes updates the built-in REFERENCE field.
-            PCB_FIELD* const refDes = fp->GetField( FIELD_T::REFERENCE );
-
-            // KiCad netlisting requires non-digit + digit annotation.
-            if( !text->GetText().IsEmpty() && !wxIsalpha( text->GetText()[0] ) )
-                text->SetText( wxString( "UNK" ) + text->GetText() );
-
-            *refDes = PCB_FIELD( *text, FIELD_T::REFERENCE );
-        }
-        else if( textClass == LAYER_INFO::CLASS::REF_DES && isAssembly )
-        {
-            // Assembly refdes becomes a user field with the KiCad reference variable
-            PCB_FIELD* field = new PCB_FIELD( *text, FIELD_T::USER, wxS( "Reference" ) );
-            field->SetText( wxS( "${REFERENCE}" ) );
-            field->SetVisible( false );
-            fp->Add( field, ADD_MODE::APPEND );
-        }
-        else if( textClass == LAYER_INFO::CLASS::COMPONENT_VALUE && isAssembly )
-        {
-            if( !valueFieldSet )
-            {
-                // First COMPONENT_VALUE on assembly updates the built-in VALUE field
-                PCB_FIELD* valField = fp->GetField( FIELD_T::VALUE );
-                *valField = PCB_FIELD( *text, FIELD_T::VALUE );
-                valField->SetVisible( false );
-                valueFieldSet = true;
-            }
-            else
-            {
-                PCB_FIELD* field = new PCB_FIELD( *text, FIELD_T::USER, wxS( "Component Value" ) );
-                field->SetVisible( false );
-                fp->Add( field, ADD_MODE::APPEND );
-            }
-        }
-        else if( textClass == LAYER_INFO::CLASS::DEVICE_TYPE )
-        {
-            PCB_FIELD* field = new PCB_FIELD( *text, FIELD_T::USER, wxS( "Device Type" ) );
-            field->SetVisible( !isAssembly );
-            fp->Add( field, ADD_MODE::APPEND );
-        }
-        else if( textClass == LAYER_INFO::CLASS::TOLERANCE )
-        {
-            PCB_FIELD* field = new PCB_FIELD( *text, FIELD_T::USER, wxS( "Tolerance" ) );
-            field->SetVisible( isSilk );
-            fp->Add( field, ADD_MODE::APPEND );
-        }
-        else if( textClass == LAYER_INFO::CLASS::USER_PART_NUMBER )
-        {
-            PCB_FIELD* field = new PCB_FIELD( *text, FIELD_T::USER, wxS( "User Part Number" ) );
-            field->SetVisible( isSilk );
-            fp->Add( field, ADD_MODE::APPEND );
-        }
-        else if( textClass == LAYER_INFO::CLASS::COMPONENT_VALUE && isSilk )
-        {
-            PCB_FIELD* field = new PCB_FIELD( *text, FIELD_T::USER, wxS( "Component Value" ) );
-            field->SetVisible( true );
-            fp->Add( field, ADD_MODE::APPEND );
-        }
-        else
-        {
-            fp->Add( text.release() );
-        }
-    }
-
-    // Assembly drawing
-    LL_WALKER assemblyWalker{ aFpInstance.m_AssemblyPtr, aFpInstance.m_Key, m_brdDb };
-
-    for( const BLOCK_BASE* assemblyBlock : assemblyWalker )
-    {
-        std::vector<std::unique_ptr<BOARD_ITEM>> shapes = buildGraphicItems( *assemblyBlock, *fp );
-
-        for( std::unique_ptr<BOARD_ITEM>& item : shapes )
-        {
-            canonicalizeLayer( item.get() );
-            fp->Add( item.release() );
-        }
-    }
-
-    // Areas (courtyards, etc)
-    LL_WALKER areaWalker{ aFpInstance.m_AreasPtr, aFpInstance.m_Key, m_brdDb };
-
-    // Probably don't need this as we can't have filled zone, but it's cheap
-    ZONE_FILL_HANDLER zoneFillHandler;
-
-    for( const BLOCK_BASE* areaBlock : areaWalker )
-    {
-        std::optional<LAYER_INFO> layerInfo = tryLayerFromBlock( *areaBlock );
-
-        if( layerInfo.has_value() && layerIsZone( *layerInfo ) )
-        {
-            // Zone within a footprint - we can handle keepouts at least
-            std::unique_ptr<ZONE> zone = buildZone( *areaBlock, {}, zoneFillHandler );
-            if( zone )
-            {
-                canonicalizeLayer( zone.get() );
-                fp->Add( zone.release() );
-            }
-        }
-        else
-        {
-            std::vector<std::unique_ptr<BOARD_ITEM>> shapes = buildGraphicItems( *areaBlock, *fp );
-
-            for( std::unique_ptr<BOARD_ITEM>& item : shapes )
-            {
-                canonicalizeLayer( item.get() );
-
-                // If we find shapes in the areas list, they are (presumably) filled.
-                // Maybe there's a flag to look at rather than just assuming this?
-                if( item->Type() == PCB_SHAPE_T )
-                {
-                    PCB_SHAPE& shape = static_cast<PCB_SHAPE&>( *item );
-
-                    // But in KiCad, courtyards are usually not filled even if they come in as "areas"
-                    if( shape.GetLayer() != F_CrtYd && shape.GetLayer() != B_CrtYd )
-                    {
-                        shape.SetFilled( true );
-                    }
-                }
-
-                fp->Add( item.release() );
-            }
-        }
-    }
-
-    // Find the pads
+    // Find the pads.
+    // Pads are in non-flipped local footprint's coordinate system
     TYPED_LL_WALKER<BLK_0x32_PLACED_PAD> padWalker{ aFpInstance.m_FirstPadPtr, aFpInstance.m_Key, m_brdDb,
                                                     MISMATCH_POLICY::THROW, PadGetNextInFootprint };
     for( const BLK_0x32_PLACED_PAD& placedPadInfo : padWalker )
@@ -3103,6 +3708,7 @@ std::unique_ptr<FOOTPRINT> BOARD_BUILDER::buildFootprint( const BLK_0x2D_FOOTPRI
         if( netAssignment )
         {
             auto netIt = m_netCache.find( netAssignment->m_Net );
+
             if( netIt != m_netCache.end() )
                 netCode = netIt->second->GetNetCode();
         }
@@ -3115,16 +3721,7 @@ std::unique_ptr<FOOTPRINT> BOARD_BUILDER::buildFootprint( const BLK_0x2D_FOOTPRI
         VECTOR2I  padLocalPos = scale( VECTOR2I{ padInfo->m_CoordsX, padInfo->m_CoordsY } );
         EDA_ANGLE padLocalRot = fromMillidegrees( padInfo->m_Rotation );
 
-        // Unlike other items, pads in "canonical front side form" - a normal pad is on F.Cu already,
-        // but the positions, like all the other items, are in board-absolute form, so we need to pre-transform
-        // so that the final footprint flip puts them in the right place.
-        if ( backSide )
-        {
-            RotatePoint( padLocalPos, ANGLE_180 );
-            padLocalRot += ANGLE_180;
-        }
-
-        std::vector<std::unique_ptr<BOARD_ITEM>> padItems = buildPadItems( *padStack, *fp, padName, netCode );
+        std::vector<std::unique_ptr<BOARD_ITEM>> padItems = buildPadItems( *padStack, *fp, padName, netCode, backSide );
 
         for( std::unique_ptr<BOARD_ITEM>& item : padItems )
         {
@@ -3135,17 +3732,233 @@ std::unique_ptr<FOOTPRINT> BOARD_BUILDER::buildFootprint( const BLK_0x2D_FOOTPRI
             }
 
             item->SetFPRelativePosition( padLocalPos );
-            fp->Add( item.release() );
+
+            if( padDedup.IsFirst( item.get() ) )
+                fp->Add( item.release() );
         }
     }
 
-    // Flip AFTER adding all children so that graphics, text, and pads all get
-    // their layers and positions mirrored correctly for bottom-layer footprints.
-    // We have carefully constructed a front-side canonical form by applying
-    // pre-transforms to compensate for the coming Flip().
-    if( backSide )
     {
-        fp->Flip( fpPos, FLIP_DIRECTION::LEFT_RIGHT );
+        EDA_ANGLE rotation = fromMillidegrees( aFpInstance.m_Rotation );
+
+        if( backSide )
+            fp->Flip( fpPos, FLIP_DIRECTION::LEFT_RIGHT );
+
+        fp->Rotate( fpPos, rotation );
+    }
+
+    // Pad geometry has landed in the same space as everything that follows, so record it and
+    // let the graphics coming next be filtered against it too
+    for( BOARD_ITEM* placed : fp->GraphicalItems() )
+        fpGraphics.IsFirst( placed );
+
+    // Graphics, text, and areas are stored in Allegro as board-absolute geometry
+    // on their final layers. Pads were already placed in local footprint space and
+    // the footprint Flip/Rotate above put them into board space, so these items
+    // can be added as-is.
+    TYPED_LL_WALKER<BLK_0x14_GRAPHIC> graphicsWalker{ aFpInstance.m_GraphicPtr, aFpInstance.m_Key, m_brdDb,
+                                                      MISMATCH_POLICY::REPORT };
+    graphicsWalker.SetMismatchReporter(
+            [this]( uint8_t aType, const BLOCK_BASE& )
+            {
+                m_reporter.Report( wxString::Format( "Unexpected type in graphics list: %#04x", aType ),
+                                   RPT_SEVERITY_WARNING );
+            } );
+
+    for( const BLK_0x14_GRAPHIC& graphics : graphicsWalker )
+    {
+        std::vector<std::unique_ptr<PCB_SHAPE>> shapes = buildShapes( graphics, *fp );
+
+        for( std::unique_ptr<PCB_SHAPE>& shape : shapes )
+        {
+            if( fpGraphics.IsFirst( shape.get() ) )
+                fp->Add( shape.release() );
+        }
+    }
+
+    // KiCad has one "real" REFERENCE and VALUE field per footprint, but Allegro can have
+    // several candidates for each. We choose the "best" once to be the "real" field and
+    // any remaining candidates are treated as plain graphics.
+    uint32_t refDesFieldKey = 0;
+    uint32_t valueFieldKey = 0;
+    int      refDesRank = -1;
+    int      valueRank = -1;
+
+    // Walk the text fields to determine the best REFERENCE and VALUE fields for this footprint
+    {
+        TYPED_LL_WALKER<BLK_0x30_STR_WRAPPER> fieldWalker{ aFpInstance.m_TextPtr, aFpInstance.m_Key, m_brdDb,
+                                                           MISMATCH_POLICY::LOG_TRACE };
+
+        for( const BLK_0x30_STR_WRAPPER& strWrapper : fieldWalker )
+        {
+            const uint8_t textClass = strWrapper.m_Layer.m_Class;
+            const uint8_t subclass = strWrapper.m_Layer.m_Subclass;
+
+            if( textClass == LAYER_INFO::CLASS::COMPONENT_VALUE )
+            {
+                // Prefer assembly values on the footprint's own side
+                int rank = 0;
+
+                const bool isAssembly = ( subclass == LAYER_INFO::SUBCLASS::ASSEMBLY_TOP
+                                          || subclass == LAYER_INFO::SUBCLASS::ASSEMBLY_BOTTOM );
+                const bool isOnBackSide = ( subclass == LAYER_INFO::SUBCLASS::ASSEMBLY_BOTTOM );
+
+                if( isAssembly )
+                    rank = ( isOnBackSide == backSide ) ? 2 : 1;
+
+                if( rank > valueRank )
+                {
+                    valueFieldKey = strWrapper.m_Key;
+                    valueRank = rank;
+                }
+
+                continue;
+            }
+
+            if( textClass == LAYER_INFO::CLASS::REF_DES )
+            {
+                // Likewise: silk refdes on the footprint's own side is preferred
+                int rank = 0;
+
+                const bool isSilk = ( subclass == LAYER_INFO::SUBCLASS::SILKSCREEN_TOP
+                                      || subclass == LAYER_INFO::SUBCLASS::SILKSCREEN_BOTTOM );
+                const bool isOnBackSide = ( subclass == LAYER_INFO::SUBCLASS::SILKSCREEN_BOTTOM );
+
+                if( isSilk )
+                    rank = ( isOnBackSide == backSide ) ? 2 : 1;
+
+                if( rank > refDesRank )
+                {
+                    refDesFieldKey = strWrapper.m_Key;
+                    refDesRank = rank;
+                }
+            }
+        }
+    }
+
+    TYPED_LL_WALKER<BLK_0x30_STR_WRAPPER> textWalker{ aFpInstance.m_TextPtr, aFpInstance.m_Key, m_brdDb,
+                                                      MISMATCH_POLICY::LOG_TRACE };
+
+    for( const BLK_0x30_STR_WRAPPER& strWrapper : textWalker )
+        addFootprintText( *fp, fpGraphics, strWrapper, refDesFieldKey, valueFieldKey );
+
+    // Assembly drawing
+    LL_WALKER assemblyWalker{ aFpInstance.m_AssemblyPtr, aFpInstance.m_Key, m_brdDb };
+
+    for( const BLOCK_BASE* assemblyBlock : assemblyWalker )
+    {
+        std::vector<std::unique_ptr<BOARD_ITEM>> shapes = buildGraphicItems( *assemblyBlock, *fp );
+
+        for( std::unique_ptr<BOARD_ITEM>& item : shapes )
+        {
+            if( fpGraphics.IsFirst( item.get() ) )
+                fp->Add( item.release() );
+        }
+    }
+
+    // Areas (courtyards, etc)
+    LL_WALKER areaWalker{ aFpInstance.m_AreasPtr, aFpInstance.m_Key, m_brdDb };
+
+    // Probably don't need this as we can't have filled zone, but it's cheap
+    ZONE_FILL_HANDLER zoneFillHandler;
+
+    for( const BLOCK_BASE* areaBlock : areaWalker )
+    {
+        std::optional<LAYER_INFO> layerInfo = tryLayerFromBlock( *areaBlock );
+
+        if( layerInfo.has_value() && layerIsZone( *layerInfo ) )
+        {
+            // Zone within a footprint - we can handle keepouts at least
+            std::unique_ptr<ZONE> zone = buildZone( *areaBlock, {}, zoneFillHandler, *fp );
+
+            if( zone )
+                fp->Add( zone.release() );
+        }
+        else
+        {
+            std::vector<std::unique_ptr<BOARD_ITEM>> shapes = buildGraphicItems( *areaBlock, *fp );
+
+            for( std::unique_ptr<BOARD_ITEM>& item : shapes )
+            {
+                if( fpGraphics.IsFirst( item.get() ) )
+                    fp->Add( item.release() );
+            }
+        }
+    }
+
+    // A net tie part has exactly two pads. Anything larger that stacks nets is more likely a source error
+    if( fp->Pads().size() != 2 )
+        return fp;
+
+    // Pads of different nets stacked on one point are a net tie, which KiCad only accepts when declared
+    std::vector<std::set<wxString>> tieGroups;
+
+    for( PAD* padA : fp->Pads() )
+    {
+        for( PAD* padB : fp->Pads() )
+        {
+            if( padA->GetNetCode() <= 0 || padB->GetNetCode() <= 0 || padA->GetNetCode() == padB->GetNetCode()
+                || padA->GetPosition() != padB->GetPosition() )
+            {
+                continue;
+            }
+
+            bool overlaps = false;
+
+            for( PCB_LAYER_ID layer : LSET( padA->GetLayerSet() & padB->GetLayerSet() & LSET::AllCuMask() ).Seq() )
+            {
+                if( padA->GetEffectiveShape( layer )->Collide( padB->GetEffectiveShape( layer ).get() ) )
+                {
+                    overlaps = true;
+                    break;
+                }
+            }
+
+            if( !overlaps )
+                continue;
+
+            std::set<wxString> merged{ padA->GetNumber(), padB->GetNumber() };
+
+            for( auto it = tieGroups.begin(); it != tieGroups.end(); )
+            {
+                if( it->count( padA->GetNumber() ) || it->count( padB->GetNumber() ) )
+                {
+                    merged.insert( it->begin(), it->end() );
+                    it = tieGroups.erase( it );
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+
+            tieGroups.push_back( std::move( merged ) );
+        }
+    }
+
+    for( const std::set<wxString>& group : tieGroups )
+    {
+        wxString numbers;
+
+        for( const wxString& number : group )
+        {
+            wxString escaped = number;
+
+            escaped.Replace( wxS( "\\" ), wxS( "\\\\" ) );
+            escaped.Replace( wxS( "," ), wxS( "\\," ) );
+
+            if( !numbers.IsEmpty() )
+                numbers += wxS( "," );
+
+            numbers += escaped;
+        }
+
+        fp->AddNetTiePadGroup( numbers );
+
+        m_reporter.Report( wxString::Format( _( "Footprint %s has stacked pads on different nets and is imported as a "
+                                                "net tie" ),
+                                             refDesStr ),
+                           RPT_SEVERITY_WARNING );
     }
 
     return fp;
@@ -3167,6 +3980,7 @@ std::vector<std::unique_ptr<BOARD_ITEM>> BOARD_BUILDER::buildTrack( const BLK_0x
     const PCB_LAYER_ID layer = getLayer( aTrackBlock.m_Layer );
 
     LL_WALKER segWalker{ aTrackBlock.m_FirstSegPtr, aTrackBlock.m_Key, m_brdDb };
+
     for( const BLOCK_BASE* block : segWalker )
     {
         const uint8_t segType = block->GetBlockType();
@@ -3257,22 +4071,38 @@ std::unique_ptr<BOARD_ITEM> BOARD_BUILDER::buildVia( const BLK_0x33_VIA& aViaDat
     via->SetPosition( scale( viaPos ) );
     via->SetNetCode( aNetCode );
 
-    via->SetTopLayer( F_Cu );
-    via->SetBottomLayer( B_Cu );
-
-    // Extract via size from the first copper layer's pad component
+    // The via size comes from the first copper layer's pad component.
     int viaWidth = 0;
 
     if( viaPadstack->GetLayerCount() > 0 )
     {
-        const size_t layerBaseIndex = viaPadstack->m_NumFixedCompEntries;
         const ALLEGRO::PADSTACK_COMPONENT& padComp =
-                viaPadstack->m_Components[layerBaseIndex + BLK_0x1C_PADSTACK::LAYER_COMP_SLOT::PAD];
+                viaPadstack->m_Components[viaPadstack->m_NumFixedCompEntries + BLK_0x1C_PADSTACK::LAYER_COMP_SLOT::PAD];
 
         if( padComp.m_Type != PADSTACK_COMPONENT::TYPE_NULL )
-        {
             viaWidth = scale( padComp.m_W );
-        }
+    }
+
+    const int totalCu = m_layerMapper->GetEtchLayerCount();
+
+    int startLayer = viaPadstack->m_StartLayer;
+    int layerCount = viaPadstack->GetLayerCount();
+    int endLayer = startLayer + layerCount - 1;
+
+    if( layerCount > 1 && layerCount < totalCu )
+    {
+        // Set the type before the layer pair: SanitizeLayers() snaps a THROUGH via back to
+        // F_Cu/B_Cu and would discard the span. Reaching an outer layer makes it BLIND, else BURIED.
+        const bool touchesOuter = ( startLayer == 0 ) || ( endLayer == totalCu - 1 );
+
+        via->SetViaType( touchesOuter ? VIATYPE::BLIND : VIATYPE::BURIED );
+        via->SetLayerPair( nthCopperLayerId( startLayer, totalCu ), nthCopperLayerId( endLayer, totalCu ) );
+    }
+    else
+    {
+        via->SetViaType( VIATYPE::THROUGH );
+        via->SetTopLayer( F_Cu );
+        via->SetBottomLayer( B_Cu );
     }
 
     int viaDrill = scale( viaPadstack->GetDrillSize() );
@@ -3288,9 +4118,8 @@ std::unique_ptr<BOARD_ITEM> BOARD_BUILDER::buildVia( const BLK_0x33_VIA& aViaDat
     if( viaWidth <= 0 )
     {
         const wxString& padstackName = m_brdDb.GetString( viaPadstack->m_PadStr );
-        wxLogTrace( traceAllegroBuilder,
-                    "Via at (%d, %d) in padstack '%s' key %#010x has no valid pad component, using drill-based "
-                    "fallback (%d * 2)",
+        wxLogTrace( traceAllegroBuilder, "Via at (%d, %d) in padstack '%s' key %#010x has no valid pad component, "
+                                         "using drill-based fallback (%d * 2)",
                     aViaData.m_CoordsX, aViaData.m_CoordsY, padstackName, viaPadstack->m_Key, viaDrill );
         viaWidth = viaDrill * 2;
     }
@@ -3337,6 +4166,7 @@ void BOARD_BUILDER::createTracks()
         {
             // Walk the 0x05/0x32/... list
             LL_WALKER connWalker{ assign.m_ConnItem, assign.m_Key, m_brdDb };
+
             for( const BLOCK_BASE* connItemBlock : connWalker )
             {
                 const uint8_t connType = connItemBlock->GetBlockType();
@@ -3357,7 +4187,11 @@ void BOARD_BUILDER::createTracks()
                 case 0x33:
                 {
                     const BLK_0x33_VIA& viaData = BlockDataAs<BLK_0x33_VIA>( *connItemBlock );
-                    newItemList.push_back( buildVia( viaData, netCode ) );
+
+                    // A via whose padstack is missing has nothing to place
+                    if( std::unique_ptr<BOARD_ITEM> via = buildVia( viaData, netCode ) )
+                        newItemList.push_back( std::move( via ) );
+
                     break;
                 }
                 case 0x32:
@@ -3381,16 +4215,16 @@ void BOARD_BUILDER::createTracks()
                 }
                 case 0x2E:
                 default:
-                {
-                    wxLogTrace( traceAllegroBuilder, "  Unhandled connected item code: %#04x",
-                                (int) connType );
+                    wxLogTrace( traceAllegroBuilder, "  Unhandled connected item code: %#04x", (int) connType );
                 }
-                }
+
+                uint32_t idSeq = 0;
 
                 for( std::unique_ptr<BOARD_ITEM>& newItem : newItemList )
                 {
+                    stampIds( *newItem, connItemBlock->GetKey(), idSeq );
                     newItems.push_back( newItem.get() );
-                    m_board.Add( newItem.release(), ADD_MODE::BULK_APPEND );
+                    m_board.Add( newItem.release(), ADD_MODE::BULK_APPEND, true );
                 }
             }
         }
@@ -3427,6 +4261,7 @@ void BOARD_BUILDER::createBoardShapes()
                 continue;
 
             std::unique_ptr<PCB_SHAPE> rectShape = buildRect( rectData, m_board );
+            stampIds( *rectShape, rectData.m_Key );
             newItems.push_back( std::move( rectShape ) );
             break;
         }
@@ -3438,17 +4273,20 @@ void BOARD_BUILDER::createBoardShapes()
             if( layerIsZone( shapeData.m_Layer ) )
                 continue;
 
-            std::vector<std::unique_ptr<PCB_SHAPE>> shapeItems = buildPolygonShapes( shapeData, m_board );
+            std::vector<std::unique_ptr<PCB_SHAPE>> shapeItems = buildShape( shapeData, m_board );
+            uint32_t                                idSeq = 0;
 
-            for( auto& shapeItem : shapeItems )
+            for( std::unique_ptr<PCB_SHAPE>& shapeItem : shapeItems )
+            {
+                stampIds( *shapeItem, shapeData.m_Key, idSeq );
                 newItems.push_back( std::move( shapeItem ) );
+            }
+
             break;
         }
         default:
-        {
             wxLogTrace( traceAllegroBuilder, "  Unhandled block type in outline walker: %#04x", block->GetBlockType() );
             break;
-        }
         }
     }
 
@@ -3456,6 +4294,7 @@ void BOARD_BUILDER::createBoardShapes()
     blockCount = 0;
 
     LL_WALKER outline2Walker( m_brdDb.m_Header->m_LL_Shapes, m_brdDb );
+
     for( const BLOCK_BASE* block : outline2Walker )
     {
         blockCount++;
@@ -3470,6 +4309,7 @@ void BOARD_BUILDER::createBoardShapes()
                 continue;
 
             std::unique_ptr<PCB_SHAPE> rectShape = buildRect( rectData, m_board );
+            stampIds( *rectShape, rectData.m_Key );
             newItems.push_back( std::move( rectShape ) );
             break;
         }
@@ -3481,6 +4321,7 @@ void BOARD_BUILDER::createBoardShapes()
                 continue;
 
             std::unique_ptr<PCB_SHAPE> rectShape = buildRect( rectData, m_board );
+            stampIds( *rectShape, rectData.m_Key );
             newItems.push_back( std::move( rectShape ) );
             break;
         }
@@ -3491,17 +4332,19 @@ void BOARD_BUILDER::createBoardShapes()
             if( layerIsZone( shapeData.m_Layer ) )
                 continue;
 
-            std::vector<std::unique_ptr<PCB_SHAPE>> shapeItems = buildPolygonShapes( shapeData, m_board );
+            std::vector<std::unique_ptr<PCB_SHAPE>> shapeItems = buildShape( shapeData, m_board );
+            uint32_t                                idSeq = 0;
 
-            for( auto& shapeItem : shapeItems )
+            for( std::unique_ptr<PCB_SHAPE>& shapeItem : shapeItems )
+            {
+                stampIds( *shapeItem, shapeData.m_Key, idSeq );
                 newItems.push_back( std::move( shapeItem ) );
+            }
             break;
         }
         default:
-        {
             wxLogTrace( traceAllegroBuilder, "  Unhandled block type in outline walker: %#04x", block->GetBlockType() );
             break;
-        }
         }
     }
 
@@ -3510,6 +4353,7 @@ void BOARD_BUILDER::createBoardShapes()
 
     TYPED_LL_WALKER<BLK_0x14_GRAPHIC> graphicContainerWalker( m_brdDb.m_Header->m_LL_0x14, m_brdDb,
                                                               MISMATCH_POLICY::LOG_TRACE );
+
     for( const BLK_0x14_GRAPHIC& graphicContainer : graphicContainerWalker )
     {
         blockCount++;
@@ -3518,34 +4362,55 @@ void BOARD_BUILDER::createBoardShapes()
             continue;
 
         std::vector<std::unique_ptr<PCB_SHAPE>> graphicItems = buildShapes( graphicContainer, m_board );
+        uint32_t                                idSeq = 0;
 
-        for( auto& item : graphicItems )
+        for( std::unique_ptr<PCB_SHAPE>& item : graphicItems )
+        {
+            stampIds( *item, graphicContainer.m_Key, idSeq );
             newItems.push_back( std::move( item ) );
+        }
     }
 
     wxLogTrace( traceAllegroBuilder, "  Found %d graphic container items", blockCount );
 
     std::vector<BOARD_ITEM*> addedItems;
+    int                      dropped = 0;
+
     for( std::unique_ptr<BOARD_ITEM>& item : newItems )
     {
+        if( !m_boardGraphics.IsFirst( item.get() ) )
+        {
+            dropped++;
+            continue;
+        }
+
         addedItems.push_back( item.get() );
-        m_board.Add( item.release(), ADD_MODE::BULK_APPEND );
+        m_board.Add( item.release(), ADD_MODE::BULK_APPEND, true );
     }
 
     m_board.FinalizeBulkAdd( addedItems );
+
+    if( dropped > 0 )
+        wxLogTrace( traceAllegroBuilder, "Dropped %d coincident board graphics", dropped );
 
     wxLogTrace( traceAllegroBuilder, "Created %zu board shapes", addedItems.size() );
 }
 
 
-const SHAPE_LINE_CHAIN& BOARD_BUILDER::buildSegmentChain( uint32_t aStartKey ) const
+SHAPE_LINE_CHAIN BOARD_BUILDER::buildSegmentChain( uint32_t aStartKey, const TRANSFORM_TRS& aXform ) const
 {
-    auto cacheIt = m_segChainCache.find( aStartKey );
+    const bool cacheable = aXform.IsIdentity();
 
-    if( cacheIt != m_segChainCache.end() )
-        return cacheIt->second;
+    if( cacheable )
+    {
+        auto cacheIt = m_segChainCache.find( aStartKey );
 
-    SHAPE_LINE_CHAIN& outline = m_segChainCache[aStartKey];
+        if( cacheIt != m_segChainCache.end() )
+            return cacheIt->second;
+    }
+
+    SHAPE_LINE_CHAIN  localOutline;
+    SHAPE_LINE_CHAIN& outline = cacheable ? m_segChainCache[aStartKey] : localOutline;
     uint32_t          currentKey = aStartKey;
 
     // Safety limit to prevent infinite loops on corrupt data
@@ -3572,6 +4437,9 @@ const SHAPE_LINE_CHAIN& BOARD_BUILDER::buildSegmentChain( uint32_t aStartKey ) c
 
             if( start == end )
             {
+                center = aXform.InverseApply( center );
+                start = aXform.InverseApply( start );
+
                 SHAPE_ARC shapeArc( center, start, ANGLE_360 );
                 outline.Append( shapeArc );
             }
@@ -3595,6 +4463,10 @@ const SHAPE_LINE_CHAIN& BOARD_BUILDER::buildSegmentChain( uint32_t aStartKey ) c
                 VECTOR2I mid = start;
                 RotatePoint( mid, center, -arcAngle / 2.0 );
 
+                start = aXform.InverseApply( start );
+                mid = aXform.InverseApply( mid );
+                end = aXform.InverseApply( end );
+
                 SHAPE_ARC shapeArc( start, mid, end, 0 );
                 outline.Append( shapeArc );
             }
@@ -3607,12 +4479,12 @@ const SHAPE_LINE_CHAIN& BOARD_BUILDER::buildSegmentChain( uint32_t aStartKey ) c
         case 0x17:
         {
             const auto& seg = BlockDataAs<BLK_0x15_16_17_SEGMENT>( *block );
-            VECTOR2I start = scale( { seg.m_StartX, seg.m_StartY } );
+            VECTOR2I    start = aXform.InverseApply( scale( { seg.m_StartX, seg.m_StartY } ) );
 
             if( outline.PointCount() == 0 || outline.CLastPoint() != start )
                 outline.Append( start );
 
-            VECTOR2I end = scale( { seg.m_EndX, seg.m_EndY } );
+            VECTOR2I end = aXform.InverseApply( scale( { seg.m_EndX, seg.m_EndY } ) );
             outline.Append( end );
             currentKey = seg.m_Next;
             break;
@@ -3627,7 +4499,7 @@ const SHAPE_LINE_CHAIN& BOARD_BUILDER::buildSegmentChain( uint32_t aStartKey ) c
 }
 
 
-SHAPE_LINE_CHAIN BOARD_BUILDER::buildOutline( const BLK_0x0E_RECT& aRect ) const
+SHAPE_LINE_CHAIN BOARD_BUILDER::buildOutline( const BLK_0x0E_RECT& aRect, const TRANSFORM_TRS& aXform ) const
 {
     SHAPE_LINE_CHAIN outline;
 
@@ -3644,11 +4516,14 @@ SHAPE_LINE_CHAIN BOARD_BUILDER::buildOutline( const BLK_0x0E_RECT& aRect ) const
     const EDA_ANGLE angle = fromMillidegrees( aRect.m_Rotation );
     outline.Rotate( angle, topLeft );
 
+    for( int i = 0; i < outline.PointCount(); i++ )
+        outline.SetPoint( i, aXform.InverseApply( outline.CPoint( i ) ) );
+
     return outline;
 }
 
 
-SHAPE_LINE_CHAIN BOARD_BUILDER::buildOutline( const BLK_0x24_RECT& aRect ) const
+SHAPE_LINE_CHAIN BOARD_BUILDER::buildOutline( const BLK_0x24_RECT& aRect, const TRANSFORM_TRS& aXform ) const
 {
     SHAPE_LINE_CHAIN outline;
 
@@ -3665,86 +4540,23 @@ SHAPE_LINE_CHAIN BOARD_BUILDER::buildOutline( const BLK_0x24_RECT& aRect ) const
     const EDA_ANGLE angle = fromMillidegrees( aRect.m_Rotation );
     outline.Rotate( angle, topLeft );
 
+    for( int i = 0; i < outline.PointCount(); i++ )
+        outline.SetPoint( i, aXform.InverseApply( outline.CPoint( i ) ) );
+
     return outline;
 }
 
 
-SHAPE_LINE_CHAIN BOARD_BUILDER::buildOutline( const BLK_0x28_SHAPE& aShape ) const
+SHAPE_LINE_CHAIN BOARD_BUILDER::buildOutline( const BLK_0x28_SHAPE& aShape, const TRANSFORM_TRS& aXform ) const
 {
-    SHAPE_LINE_CHAIN outline;
-    const LL_WALKER  segWalker{ aShape.m_FirstSegmentPtr, aShape.m_Key, m_brdDb };
-
-    for( const BLOCK_BASE* segBlock : segWalker )
-    {
-        switch( segBlock->GetBlockType() )
-        {
-        case 0x01:
-        {
-            const auto& arc = BlockDataAs<BLK_0x01_ARC>( *segBlock );
-            VECTOR2I    start = scale( { arc.m_StartX, arc.m_StartY } );
-            VECTOR2I    end = scale( { arc.m_EndX, arc.m_EndY } );
-            VECTOR2I    center = scale( KiROUND( VECTOR2D{ arc.m_CenterX, arc.m_CenterY } ) );
-
-            if( start == end )
-            {
-                SHAPE_ARC shapeArc( center, start, ANGLE_360 );
-                outline.Append( shapeArc );
-            }
-            else
-            {
-                bool clockwise = ( arc.m_SubType & 0x40 ) != 0;
-
-                EDA_ANGLE startAngle( start - center );
-                EDA_ANGLE endAngle( end - center );
-                startAngle.Normalize();
-                endAngle.Normalize();
-
-                EDA_ANGLE arcAngle = endAngle - startAngle;
-
-                if( clockwise && arcAngle < ANGLE_0 )
-                    arcAngle += ANGLE_360;
-
-                if( !clockwise && arcAngle > ANGLE_0 )
-                    arcAngle -= ANGLE_360;
-
-                VECTOR2I mid = start;
-                RotatePoint( mid, center, -arcAngle / 2.0 );
-
-                SHAPE_ARC shapeArc( start, mid, end, 0 );
-                outline.Append( shapeArc );
-            }
-
-            break;
-        }
-        case 0x15:
-        case 0x16:
-        case 0x17:
-        {
-            const auto& seg = BlockDataAs<BLK_0x15_16_17_SEGMENT>( *segBlock );
-            VECTOR2I    start = scale( { seg.m_StartX, seg.m_StartY } );
-
-            if( outline.PointCount() == 0 || outline.CLastPoint() != start )
-                outline.Append( start );
-
-            VECTOR2I end = scale( { seg.m_EndX, seg.m_EndY } );
-            outline.Append( end );
-            break;
-        }
-        default:
-            wxLogTrace( traceAllegroBuilder, "    Unhandled segment type in shape outline: %#04x",
-                        segBlock->GetBlockType() );
-            break;
-        }
-    }
-
-    return outline;
+    return buildSegmentChain( aShape.m_FirstSegmentPtr, aXform );
 }
 
 
-SHAPE_POLY_SET BOARD_BUILDER::shapeToPolySet( const BLK_0x28_SHAPE& aShape ) const
+SHAPE_POLY_SET BOARD_BUILDER::shapeToPolySet( const BLK_0x28_SHAPE& aShape, const TRANSFORM_TRS& aXform ) const
 {
     SHAPE_POLY_SET   polySet;
-    SHAPE_LINE_CHAIN outline = buildSegmentChain( aShape.m_FirstSegmentPtr );
+    SHAPE_LINE_CHAIN outline = buildSegmentChain( aShape.m_FirstSegmentPtr, aXform );
 
     if( outline.PointCount() < 3 )
     {
@@ -3767,7 +4579,7 @@ SHAPE_POLY_SET BOARD_BUILDER::shapeToPolySet( const BLK_0x28_SHAPE& aShape ) con
 
         const auto& keepout = BlockDataAs<BLK_0x34_KEEPOUT>( *holeBlock );
 
-        SHAPE_LINE_CHAIN holeOutline = buildSegmentChain( keepout.m_FirstSegmentPtr );
+        SHAPE_LINE_CHAIN holeOutline = buildSegmentChain( keepout.m_FirstSegmentPtr, aXform );
 
         if( holeOutline.PointCount() >= 3 )
         {
@@ -3782,7 +4594,8 @@ SHAPE_POLY_SET BOARD_BUILDER::shapeToPolySet( const BLK_0x28_SHAPE& aShape ) con
 }
 
 
-SHAPE_POLY_SET ALLEGRO::BOARD_BUILDER::tryBuildZoneShape( const BLOCK_BASE& aBlock )
+SHAPE_POLY_SET ALLEGRO::BOARD_BUILDER::tryBuildZoneShape( const BLOCK_BASE& aBlock,
+                                                          const TRANSFORM_TRS& aXform ) const
 {
     SHAPE_POLY_SET polySet;
 
@@ -3792,7 +4605,7 @@ SHAPE_POLY_SET ALLEGRO::BOARD_BUILDER::tryBuildZoneShape( const BLOCK_BASE& aBlo
     {
         const auto& rectData = BlockDataAs<BLK_0x0E_RECT>( aBlock );
 
-        SHAPE_LINE_CHAIN chain( buildOutline( rectData ) );
+        SHAPE_LINE_CHAIN chain( buildOutline( rectData, aXform ) );
         chain.SetClosed( true );
 
         polySet = SHAPE_POLY_SET( chain );
@@ -3802,7 +4615,7 @@ SHAPE_POLY_SET ALLEGRO::BOARD_BUILDER::tryBuildZoneShape( const BLOCK_BASE& aBlo
     {
         const auto& graphicContainer = BlockDataAs<BLK_0x14_GRAPHIC>( aBlock );
 
-        SHAPE_LINE_CHAIN chain = buildSegmentChain( graphicContainer.m_SegmentPtr );
+        SHAPE_LINE_CHAIN chain = buildSegmentChain( graphicContainer.m_SegmentPtr, aXform );
         chain.SetClosed( true );
 
         polySet = SHAPE_POLY_SET( chain );
@@ -3812,7 +4625,7 @@ SHAPE_POLY_SET ALLEGRO::BOARD_BUILDER::tryBuildZoneShape( const BLOCK_BASE& aBlo
     {
         const auto& rectData = BlockDataAs<BLK_0x24_RECT>( aBlock );
 
-        SHAPE_LINE_CHAIN chain( buildOutline( rectData ) );
+        SHAPE_LINE_CHAIN chain( buildOutline( rectData, aXform ) );
         chain.SetClosed( true );
 
         polySet = SHAPE_POLY_SET( chain );
@@ -3821,7 +4634,7 @@ SHAPE_POLY_SET ALLEGRO::BOARD_BUILDER::tryBuildZoneShape( const BLOCK_BASE& aBlo
     case 0x28:
     {
         const auto& shapeData = BlockDataAs<BLK_0x28_SHAPE>( aBlock );
-        polySet = shapeToPolySet( shapeData );
+        polySet = shapeToPolySet( shapeData, aXform );
         break;
     }
     default:
@@ -3834,7 +4647,7 @@ SHAPE_POLY_SET ALLEGRO::BOARD_BUILDER::tryBuildZoneShape( const BLOCK_BASE& aBlo
 
 std::unique_ptr<ZONE> BOARD_BUILDER::buildZone( const BLOCK_BASE&                     aBoundaryBlock,
                                                 const std::vector<const BLOCK_BASE*>& aRelatedBlocks,
-                                                ZONE_FILL_HANDLER&                    aZoneFillHandler )
+                                                ZONE_FILL_HANDLER& aZoneFillHandler, BOARD_ITEM_CONTAINER& aParent )
 {
     int              netCode = NETINFO_LIST::UNCONNECTED;
     const LAYER_INFO layerInfo = expectLayerFromBlock( aBoundaryBlock );
@@ -3846,13 +4659,12 @@ std::unique_ptr<ZONE> BOARD_BUILDER::buildZone( const BLOCK_BASE&               
 
     if( isCopperZone )
     {
-        // BOUNDARY shares the ETCH layer list, so resolve subclass via ETCH class
+        // BOUNDARY shares the ETCH layer list, so resolve subclass via ETCH class.
+        // Non-copper BOUNDARY subclasses (such as 0xFD Team Design partitions) exceed the ETCH list.
         if( layerInfo.m_Class == LAYER_INFO::CLASS::BOUNDARY )
         {
-            LAYER_INFO etchLayer{};
-            etchLayer.m_Class = LAYER_INFO::CLASS::ETCH;
-            etchLayer.m_Subclass = layerInfo.m_Subclass;
-            layer = getLayer( etchLayer );
+            if( m_layerMapper->IsEtchSubclass( layerInfo.m_Subclass ) )
+                layer = getLayer( LAYER_INFO{ LAYER_INFO::CLASS::ETCH, layerInfo.m_Subclass } );
         }
         else
         {
@@ -3864,14 +4676,21 @@ std::unique_ptr<ZONE> BOARD_BUILDER::buildZone( const BLOCK_BASE&               
         layer = F_Cu;
     }
 
-    if( isCopperZone && layer == UNDEFINED_LAYER )
+    if( isCopperZone && !IsCopperLayer( layer ) )
     {
-        wxLogTrace( traceAllegroBuilder, "  Skipping shape on layer %#02x:%#02x - unmapped copper layer",
+        wxLogTrace( traceAllegroBuilder, "  Skipping shape on layer %#02x:%#02x - not a copper layer",
                     layerInfo.m_Class, layerInfo.m_Subclass );
         return nullptr;
     }
 
-    const SHAPE_POLY_SET zoneShape = tryBuildZoneShape( aBoundaryBlock );
+    // Allegro area geometry is board-absolute. Footprint zones store local outlines,
+    // so undo the parent footprint transform when one is present.
+    TRANSFORM_TRS xform;
+
+    if( FOOTPRINT* fp = dynamic_cast<FOOTPRINT*>( &aParent ) )
+        xform = fp->GetTransform();
+
+    SHAPE_POLY_SET zoneShape = tryBuildZoneShape( aBoundaryBlock, xform );
 
     if( zoneShape.OutlineCount() != 1 )
     {
@@ -3880,13 +4699,16 @@ std::unique_ptr<ZONE> BOARD_BUILDER::buildZone( const BLOCK_BASE&               
         return nullptr;
     }
 
-    auto zone = std::make_unique<ZONE>( &m_board );
+    std::unique_ptr<ZONE> zone = std::make_unique<ZONE>( &aParent );
     zone->SetHatchStyle( ZONE_BORDER_DISPLAY_STYLE::NO_HATCH );
 
     if( isCopperZone )
     {
         zone->SetLayer( layer );
         zone->SetFillMode( ZONE_FILL_MODE::POLYGONS );
+        // Allegro clearance constraints are imported as net classes. Do not impose
+        // KiCad's default local zone clearance as another minimum.
+        zone->SetLocalClearance( 0 );
     }
     else
     {
@@ -3916,6 +4738,8 @@ std::unique_ptr<ZONE> BOARD_BUILDER::buildZone( const BLOCK_BASE&               
     }
 
     SHAPE_POLY_SET combinedFill;
+    int            linkedFillNet = NETINFO_LIST::UNCONNECTED;
+    bool           conflictingFillNets = false;
 
     for( const BLOCK_BASE* block : aRelatedBlocks )
     {
@@ -3947,7 +4771,20 @@ std::unique_ptr<ZONE> BOARD_BUILDER::buildZone( const BLOCK_BASE&               
         {
             const BLK_0x28_SHAPE& shapeData = BlockDataAs<BLK_0x28_SHAPE>( *block );
 
-            SHAPE_POLY_SET fillPolySet = shapeToPolySet( shapeData );
+            if( auto it = m_zoneFillShapes.find( block->GetKey() ); it != m_zoneFillShapes.end() )
+            {
+                int fillNet = it->second.netCode;
+
+                if( fillNet != NETINFO_LIST::UNCONNECTED )
+                {
+                    if( linkedFillNet == NETINFO_LIST::UNCONNECTED )
+                        linkedFillNet = fillNet;
+                    else if( fillNet != linkedFillNet )
+                        conflictingFillNets = true;
+                }
+            }
+
+            SHAPE_POLY_SET fillPolySet = shapeToPolySet( shapeData, xform );
             combinedFill.Append( fillPolySet );
             m_usedZoneFillShapes.emplace( block->GetKey() );
             break;
@@ -3955,6 +4792,10 @@ std::unique_ptr<ZONE> BOARD_BUILDER::buildZone( const BLOCK_BASE&               
         default: break;
         }
     }
+
+    // If the boundary has no NET record, use its directly listed fills' net when they agree.
+    if( isCopperZone && netCode == NETINFO_LIST::UNCONNECTED && !conflictingFillNets )
+        netCode = linkedFillNet;
 
     // Set net code AFTER layer assignment. SetNetCode checks IsOnCopperLayer() and
     // forces net=0 if the zone isn't on a copper layer yet.
@@ -3989,26 +4830,67 @@ std::unique_ptr<ZONE> BOARD_BUILDER::buildZone( const BLOCK_BASE&               
 }
 
 
-std::vector<const BLOCK_BASE*> BOARD_BUILDER::getShapeRelatedBlocks( const BLK_0x28_SHAPE& aShape ) const
+const BLK_0x2C_TABLE* BOARD_BUILDER::resolveBoundaryTable( const BLK_0x28_SHAPE& aShape ) const
 {
-    // Follow pointer chain: BOUNDARY.TablePtr -> 0x2C TABLE -> Ptr1 -> 0x37 -> m_Ptrs
+    uint32_t key = aShape.m_TablePtr;
+
+    // Group nesting is one hop on tested boards. Safety limit to prevent infinite loops on corrupt data.
+    static constexpr int MAX_GROUP_DEPTH = 8;
+
+    // A BOUNDARY that also belongs to a module/replicate group points to a 0x26 block whose
+    // m_GroupPtr references the parent group and whose m_MemberPtr references the shape's 0x2C table.
+    for( int depth = 0; depth < MAX_GROUP_DEPTH && key != 0; ++depth )
+    {
+        const BLOCK_BASE* block = m_brdDb.GetObjectByKey( key );
+
+        if( !block )
+        {
+            reportMissingBlock( key, BLK_0x2C_TABLE::BLOCK_TYPE_CODE );
+            return nullptr;
+        }
+
+        if( block->GetBlockType() == BLK_0x26_MATCH_GROUP::BLOCK_TYPE_CODE )
+        {
+            const auto& group = BlockDataAs<BLK_0x26_MATCH_GROUP>( *block );
+            key = group.m_MemberPtr;
+            continue;
+        }
+
+        if( block->GetBlockType() == BLK_0x2C_TABLE::BLOCK_TYPE_CODE )
+            return &BlockDataAs<BLK_0x2C_TABLE>( *block );
+
+        // Non-zone partition boundaries use a 0x26 whose m_MemberPtr points back to the 0x28 shape.
+        if( depth == 0 )
+            reportUnexpectedBlockType( block->GetBlockType(), BLK_0x2C_TABLE::BLOCK_TYPE_CODE, key,
+                                       block->GetOffset() );
+
+        return nullptr;
+    }
+
+    if( key != 0 )
+    {
+        wxLogTrace( traceAllegroBuilder, "  Gave up resolving the 0x2C table of BOUNDARY %#010x after %d hops",
+                    aShape.m_Key, MAX_GROUP_DEPTH );
+    }
+
+    return nullptr;
+}
+
+
+std::vector<const BLOCK_BASE*> BOARD_BUILDER::getShapeRelatedBlocks( const BLK_0x2C_TABLE* aTable ) const
+{
+    // Follow pointer chain: 0x2C TABLE -> Ptr1 -> 0x37 -> m_Ptrs
     std::vector<const BLOCK_BASE*> ret;
-    uint32_t                       tableKey = aShape.GetTablePtr();
 
-    if( tableKey == 0 )
+    if( !aTable )
         return ret;
 
-    const BLK_0x2C_TABLE* tbl = expectBlockByKey<BLK_0x2C_TABLE>( tableKey );
-
-    if( !tbl )
-        return ret;
-
-    const BLK_0x37_PTR_ARRAY* ptrArray = expectBlockByKey<BLK_0x37_PTR_ARRAY>( tbl->m_Ptr1 );
+    const BLK_0x37_PTR_ARRAY* ptrArray = expectBlockByKey<BLK_0x37_PTR_ARRAY>( aTable->m_Ptr1 );
 
     if( !ptrArray || ptrArray->m_Count == 0 )
         return ret;
 
-    const size_t count = std::min( std::min( ptrArray->m_Count, ptrArray->m_Capacity ), 100u );
+    const size_t count = std::min<size_t>( ptrArray->m_Count, ptrArray->m_Ptrs.size() );
     ret.resize( count );
 
     for( size_t i = 0; i < count; i++ )
@@ -4038,10 +4920,13 @@ void BOARD_BUILDER::createBoardText()
             continue;
         }
 
-        wxLogTrace( traceAllegroBuilder, "  Board text '%s' on layer %s at (%d, %d)",
-                    text->GetText(), m_board.GetLayerName( text->GetLayer() ),
-                    text->GetPosition().x, text->GetPosition().y );
+        wxLogTrace( traceAllegroBuilder, "  Board text '%s' on layer %s at (%d, %d)", text->GetText(),
+                    m_board.GetLayerName( text->GetLayer() ), text->GetPosition().x, text->GetPosition().y );
 
+        if( !m_boardGraphics.IsFirst( text.get() ) )
+            continue;
+
+        stampIds( *text, strWrapper.m_Key );
         m_board.Add( text.release(), ADD_MODE::APPEND );
         textCount++;
     }
@@ -4059,7 +4944,7 @@ void BulkAddToBoard( BOARD& aBoard, std::vector<std::unique_ptr<T>>&& aItems )
     for( std::unique_ptr<T>& item : aItems )
     {
         rawPointers.push_back( item.get() );
-        aBoard.Add( item.release(), ADD_MODE::BULK_APPEND );
+        aBoard.Add( item.release(), ADD_MODE::BULK_APPEND, true );
     }
 
     aBoard.FinalizeBulkAdd( rawPointers );
@@ -4072,6 +4957,7 @@ void BOARD_BUILDER::createZones()
 
     std::vector<std::unique_ptr<ZONE>> newZones;
     std::vector<std::unique_ptr<ZONE>> keepoutZones;
+    std::unordered_map<uint32_t, ZONE*> zoneByTable;
 
     ZONE_FILL_HANDLER zoneFillHandler;
 
@@ -4083,6 +4969,7 @@ void BOARD_BUILDER::createZones()
     {
         std::unique_ptr<ZONE> zone;
         LAYER_INFO            layerInfo{};
+        uint32_t              tableKey = 0;
 
         switch( block->GetBlockType() )
         {
@@ -4093,7 +4980,7 @@ void BOARD_BUILDER::createZones()
             if( !layerIsZone( rectData.m_Layer ) )
                 continue;
 
-            zone = buildZone( *block, {}, zoneFillHandler );
+            zone = buildZone( *block, {}, zoneFillHandler, m_board );
             layerInfo = rectData.m_Layer;
             break;
         }
@@ -4104,7 +4991,7 @@ void BOARD_BUILDER::createZones()
             if( !layerIsZone( rectData.m_Layer ) )
                 continue;
 
-            zone = buildZone( *block, {}, zoneFillHandler );
+            zone = buildZone( *block, {}, zoneFillHandler, m_board );
             layerInfo = rectData.m_Layer;
             break;
         }
@@ -4115,8 +5002,14 @@ void BOARD_BUILDER::createZones()
             if( !layerIsZone( shapeData.m_Layer ) )
                 continue;
 
-            zone = buildZone( *block, getShapeRelatedBlocks( shapeData ), zoneFillHandler );
+            const BLK_0x2C_TABLE* boundaryTable = resolveBoundaryTable( shapeData );
+
+            zone = buildZone( *block, getShapeRelatedBlocks( boundaryTable ), zoneFillHandler, m_board );
             layerInfo = shapeData.m_Layer;
+
+            if( shapeData.m_Layer.m_Class == LAYER_INFO::CLASS::BOUNDARY && boundaryTable )
+                tableKey = boundaryTable->m_Key;
+
             break;
         }
         default:
@@ -4132,6 +5025,17 @@ void BOARD_BUILDER::createZones()
             wxLogTrace( traceAllegroBuilder, "  Zone %#010x net=%d layer=%s class=%#04x:%#04x", block->GetKey(),
                         zone->GetNetCode(), m_board.GetLayerName( zone->GetFirstLayer() ), layerInfo.m_Class,
                         layerInfo.m_Subclass );
+
+            stampIds( *zone, block->GetKey() );
+
+            if( tableKey != 0 )
+            {
+                auto [it, inserted] = zoneByTable.emplace( tableKey, zone.get() );
+
+                // If multiple boundaries use this table, do not guess which one owns a fill.
+                if( !inserted )
+                    it->second = nullptr;
+            }
 
             newZones.push_back( std::move( zone ) );
         }
@@ -4156,7 +5060,7 @@ void BOARD_BUILDER::createZones()
             wxLogTrace( traceAllegroBuilder, "  Processing %s rect %#010x", layerInfoDisplayName( rectData.m_Layer ),
                         rectData.m_Key );
 
-            zone = buildZone( *block, {}, zoneFillHandler );
+            zone = buildZone( *block, {}, zoneFillHandler, m_board );
             break;
         }
         case 0x28:
@@ -4169,7 +5073,7 @@ void BOARD_BUILDER::createZones()
             wxLogTrace( traceAllegroBuilder, "  Processing %s shape %#010x", layerInfoDisplayName( shapeData.m_Layer ),
                         shapeData.m_Key );
 
-            zone = buildZone( *block, {}, zoneFillHandler );
+            zone = buildZone( *block, {}, zoneFillHandler, m_board );
             break;
         }
         default:
@@ -4178,8 +5082,41 @@ void BOARD_BUILDER::createZones()
 
         if( zone )
         {
+            stampIds( *zone, block->GetKey() );
             newZones.push_back( std::move( zone ) );
         }
+    }
+
+    // A boundary's pointer array can omit calculated copper pieces. Those pieces
+    // can still point through a 0x26 block to the boundary's 0x2C table.
+    for( const auto& [fillKey, fill] : m_zoneFillShapes )
+    {
+        if( m_usedZoneFillShapes.contains( fillKey ) || fill.netCode == NETINFO_LIST::UNCONNECTED )
+            continue;
+
+        const BLOCK_BASE* groupBlock = m_brdDb.GetObjectByKey( fill.shape->m_TablePtr );
+
+        if( !groupBlock || groupBlock->GetBlockType() != BLK_0x26_MATCH_GROUP::BLOCK_TYPE_CODE )
+            continue;
+
+        const auto& group = BlockDataAs<BLK_0x26_MATCH_GROUP>( *groupBlock );
+        auto        zoneIt = zoneByTable.find( group.m_GroupPtr );
+
+        if( zoneIt == zoneByTable.end() || !zoneIt->second )
+            continue;
+
+        ZONE* zone = zoneIt->second;
+
+        if( zone->GetIsRuleArea() || zone->GetNetCode() != fill.netCode || !zone->IsOnLayer( fill.layer ) )
+            continue;
+
+        SHAPE_POLY_SET fillPolys = shapeToPolySet( *fill.shape );
+        fillPolys.Simplify();
+
+        zoneFillHandler.AppendPolygonForZone( *zone, std::move( fillPolys ), fill.layer );
+        zone->SetIsFilled( true );
+        zone->SetNeedRefill( false );
+        m_usedZoneFillShapes.insert( fillKey );
     }
 
     // Deal with all the collected zone fill polygons now, all at once
@@ -4211,6 +5148,39 @@ void BOARD_BUILDER::createZones()
 
     wxLogTrace( traceAllegroBuilder, "Created %d zone outlines and %d keepout areas (%d merged away), ", boundaryCount,
                 keepoutCount, originalCount - mergedCount );
+}
+
+
+void BOARD_BUILDER::createPlaneVoidAreas()
+{
+    for( auto& [layer, voids] : m_planeVoids )
+    {
+        voids.Simplify();
+
+        if( voids.IsEmpty() )
+            continue;
+
+        // A zone saves only its first polygon, so every separate void gets an area of its own
+        for( const SHAPE_POLY_SET::POLYGON& polygon : voids.CPolygons() )
+        {
+            std::unique_ptr<ZONE> area = std::make_unique<ZONE>( &m_board );
+
+            area->SetIsRuleArea( true );
+            area->SetLayerSet( LSET( { layer } ) );
+            area->SetDoNotAllowZoneFills( true );
+            area->SetDoNotAllowTracks( false );
+            area->SetDoNotAllowVias( false );
+            area->SetDoNotAllowPads( false );
+            area->SetDoNotAllowFootprints( false );
+            area->SetZoneName( wxS( "Plane void" ) );
+            area->SetHatchStyle( ZONE_BORDER_DISPLAY_STYLE::NO_HATCH );
+            *area->Outline() = SHAPE_POLY_SET( polygon );
+
+            m_board.Add( area.release() );
+        }
+    }
+
+    m_planeVoids.clear();
 }
 
 
@@ -4271,7 +5241,8 @@ void BOARD_BUILDER::createTables()
 
                     for( std::unique_ptr<BOARD_ITEM>& newItem : buildGraphicItems( *entryBlock, m_board ) )
                     {
-                        newItems.push_back( std::move( newItem ) );
+                        if( m_boardGraphics.IsFirst( newItem.get() ) )
+                            newItems.push_back( std::move( newItem ) );
                     }
                 }
 
@@ -4301,9 +5272,15 @@ void BOARD_BUILDER::createTables()
             std::unique_ptr<PCB_GROUP> group = std::make_unique<PCB_GROUP>( &m_board );
             group->SetName( tableName );
 
-            for( const auto& item : newItems )
-                group->AddItem( item.get() );
+            uint32_t idSeq = 0;
 
+            for( const std::unique_ptr<BOARD_ITEM>& item : newItems )
+            {
+                stampIds( *item, tableData.m_Key, idSeq );
+                group->AddItem( item.get() );
+            }
+
+            stampIds( *group, tableData.m_Key, idSeq );
             newItems.push_back( std::move( group ) );
 
             BulkAddToBoard( m_board, std::move( newItems ) );
@@ -4338,16 +5315,19 @@ void BOARD_BUILDER::applyZoneFills()
         SHAPE_POLY_SET polySet = shapeToPolySet( *fill.shape );
         polySet.Simplify();
 
+        uint32_t idSeq = 0;
+
         for( const SHAPE_POLY_SET::POLYGON& poly : polySet.CPolygons() )
         {
             SHAPE_POLY_SET fractured( poly );
+            fractured.ClearArcs();
             fractured.Fracture( /* aSimplify */ false );
 
-            const bool isDynCopperShape = ( fill.shape->m_Unknown2.value_or( 0 ) & 0x1000 ) != 0;
+            const bool isDynCopperShape = ( fill.shape->GetFlags() & BLK_0x28_SHAPE::FLAGS::DYNAMIC_SHAPE ) != 0;
 
             if( isDynCopperShape )
             {
-                auto zone = std::make_unique<ZONE>( &m_board );
+                std::unique_ptr<ZONE> zone = std::make_unique<ZONE>( &m_board );
 
                 zone->SetTeardropAreaType( TEARDROP_TYPE::TD_VIAPAD );
                 zone->SetLayer( fill.layer );
@@ -4365,18 +5345,42 @@ void BOARD_BUILDER::applyZoneFills()
                 zone->SetNeedRefill( false );
                 zone->CalculateFilledArea();
 
+                stampIds( *zone, fillKey, idSeq );
                 m_board.Add( zone.release(), ADD_MODE::APPEND );
                 teardropCount++;
             }
+            else if( m_layerMapper->IsPlaneLayer( fill.shape->m_Layer ) )
+            {
+                // A negative plane has no clearance around other nets in its shape, so the copper has
+                // to be a zone that KiCad fills
+                std::unique_ptr<ZONE> zone = std::make_unique<ZONE>( &m_board );
+
+                zone->SetLayer( fill.layer );
+                zone->SetNetCode( fill.netCode );
+                zone->SetHatchStyle( ZONE_BORDER_DISPLAY_STYLE::NO_HATCH );
+                zone->SetFillMode( ZONE_FILL_MODE::POLYGONS );
+                zone->SetLocalClearance( 0 );
+                zone->SetMinThickness( 0 );
+                zone->Outline()->AddPolygon( poly );
+                zone->SetNeedRefill( true );
+
+                stampIds( *zone, fillKey, idSeq );
+                m_board.Add( zone.release(), ADD_MODE::APPEND );
+                copperShapeCount++;
+            }
             else
             {
-                auto shape = std::make_unique<PCB_SHAPE>( &m_board, SHAPE_T::POLY );
+                std::unique_ptr<PCB_SHAPE> shape = std::make_unique<PCB_SHAPE>( &m_board, SHAPE_T::POLY );
                 shape->SetPolyShape( fractured );
                 shape->SetFilled( true );
                 shape->SetLayer( fill.layer );
                 shape->SetNetCode( fill.netCode );
                 shape->SetStroke( STROKE_PARAMS( 0, LINE_STYLE::SOLID ) );
 
+                if( !m_boardGraphics.IsFirst( shape.get() ) )
+                    continue;
+
+                stampIds( *shape, fillKey, idSeq );
                 m_board.Add( shape.release(), ADD_MODE::APPEND );
                 copperShapeCount++;
             }
@@ -4460,11 +5464,9 @@ void BOARD_BUILDER::enablePadTeardrops()
 bool BOARD_BUILDER::BuildBoard()
 {
     wxLogTrace( traceAllegroBuilder, "Starting BuildBoard() - Phase 2 of Allegro import" );
-    wxLogTrace( traceAllegroBuilder, "  Format version: %d (V172+ = %s)",
-                static_cast<int>( m_brdDb.m_FmtVer ),
+    wxLogTrace( traceAllegroBuilder, "  Format version: %d (V172+ = %s)", static_cast<int>( m_brdDb.m_FmtVer ),
                 ( m_brdDb.m_FmtVer >= FMT_VER::V_172 ) ? "yes" : "no" );
-    wxLogTrace( traceAllegroBuilder, "  Allegro version string: %.60s",
-                m_brdDb.m_Header->m_AllegroVersion.data() );
+    wxLogTrace( traceAllegroBuilder, "  Allegro version string: %.60s", m_brdDb.m_Header->m_AllegroVersion.data() );
 
     if( m_progressReporter )
     {
@@ -4549,9 +5551,15 @@ bool BOARD_BUILDER::BuildBoard()
                 [this, &fpBlock]( uint8_t aType, const BLOCK_BASE& )
                 {
                     m_reporter.Report( wxString::Format( "Unexpected object of type %#04x found in footprint %#010x",
-                                                         aType, fpBlock.m_Key ),
+                                                         aType,
+                                                         fpBlock.m_Key ),
                                        RPT_SEVERITY_ERROR );
                 } );
+
+        const std::optional<FP_3DMODEL> model3D = build3DModel( m_brdDb, fpBlock );
+
+        LIB_ID fpId;
+        fpId.SetLibItemName( LIB_ID::FixIllegalLibItemChars( m_brdDb.GetString( fpBlock.m_FpStrRef ).utf8_string() ) );
 
         for( const BLK_0x2D_FOOTPRINT_INST& inst : instWalker )
         {
@@ -4559,6 +5567,12 @@ bool BOARD_BUILDER::BuildBoard()
 
             if( fp )
             {
+                fp->SetFPID( fpId );
+
+                if( model3D.has_value() )
+                    fp->Models().push_back( *model3D );
+
+                stampIds( *fp, inst.m_Key );
                 bulkAddedItems.push_back( fp.get() );
                 m_board.Add( fp.release(), ADD_MODE::BULK_APPEND, true );
             }
@@ -4581,6 +5595,9 @@ bool BOARD_BUILDER::BuildBoard()
 
     wxLogTrace( traceAllegroPerf, wxT( "  FinalizeBulkAdd: %.3f ms" ), buildTimer.msecs( true ) ); //format:allow
     wxLogTrace( traceAllegroBuilder, "Converted %zu footprints", bulkAddedItems.size() );
+
+    // the footprints have added their voids by now
+    createPlaneVoidAreas();
 
     enablePadTeardrops();
     wxLogTrace( traceAllegroPerf, wxT( "  enablePadTeardrops: %.3f ms" ), buildTimer.msecs( true ) ); //format:allow

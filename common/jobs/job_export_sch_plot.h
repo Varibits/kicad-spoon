@@ -14,8 +14,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #ifndef JOB_EXPORT_SCH_PLOT_H
@@ -60,6 +60,9 @@ public:
     bool                  m_plotDrawingSheet;
     std::vector<wxString> m_plotPages;
 
+    // KIID path of the sheet to plot in single-sheet mode; empty means the current sheet
+    wxString              m_sheetPath;
+
     bool                  m_show_hop_over;
     bool                  m_blackAndWhite;
     JOB_PAGE_SIZE         m_pageSizeSelect;
@@ -72,6 +75,8 @@ public:
 
     // Variant names to export. Empty vector means default variant only.
     std::vector<wxString> m_variantNames;
+
+    void FromJson( const nlohmann::json& aJson ) override;
 };
 
 
@@ -87,7 +92,7 @@ public:
 class KICOMMON_API JOB_EXPORT_SCH_PLOT_DXF : public JOB_EXPORT_SCH_PLOT
 {
 public:
-    JOB_EXPORT_SCH_PLOT_DXF();
+    JOB_EXPORT_SCH_PLOT_DXF( bool aOutputIsDirectory = true );
     wxString GetDefaultDescription() const override;
     wxString GetSettingsDialogTitle() const override;
 };
@@ -96,7 +101,7 @@ public:
 class KICOMMON_API JOB_EXPORT_SCH_PLOT_SVG : public JOB_EXPORT_SCH_PLOT
 {
 public:
-    JOB_EXPORT_SCH_PLOT_SVG();
+    JOB_EXPORT_SCH_PLOT_SVG( bool aOutputIsDirectory = true );
     wxString GetDefaultDescription() const override;
     wxString GetSettingsDialogTitle() const override;
 };
@@ -105,7 +110,7 @@ public:
 class KICOMMON_API JOB_EXPORT_SCH_PLOT_PS : public JOB_EXPORT_SCH_PLOT
 {
 public:
-    JOB_EXPORT_SCH_PLOT_PS();
+    JOB_EXPORT_SCH_PLOT_PS( bool aOutputIsDirectory = true );
     wxString GetDefaultDescription() const override;
     wxString GetSettingsDialogTitle() const override;
 };
@@ -122,7 +127,7 @@ public:
 class KICOMMON_API JOB_EXPORT_SCH_PLOT_PNG : public JOB_EXPORT_SCH_PLOT
 {
 public:
-    JOB_EXPORT_SCH_PLOT_PNG();
+    JOB_EXPORT_SCH_PLOT_PNG( bool aOutputIsDirectory = true );
     wxString GetDefaultDescription() const override;
     wxString GetSettingsDialogTitle() const override;
 

@@ -14,11 +14,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <sch_io/diptrace/sch_io_diptrace.h>
@@ -63,14 +59,14 @@ SCH_SHEET* SCH_IO_DIPTRACE::LoadSchematicFile( const wxString& aFileName,
                                                 SCH_SHEET* aAppendToMe,
                                                 const std::map<std::string, UTF8>* aProperties )
 {
-    wxASSERT( !aFileName.IsEmpty() && aSchematic != nullptr );
+    wxCHECK( !aFileName.IsEmpty() && aSchematic != nullptr, nullptr );
 
     if( m_progressReporter )
     {
         m_progressReporter->Report( wxString::Format( _( "Loading %s..." ), aFileName ) );
 
         if( !m_progressReporter->KeepRefreshing() )
-            THROW_IO_ERROR( _( "Open canceled by user." ) );
+            THROW_IO_CANCELLED();
     }
 
     SCH_SHEET* rootSheet = nullptr;

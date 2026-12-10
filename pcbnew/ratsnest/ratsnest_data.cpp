@@ -18,11 +18,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 /**
@@ -42,96 +38,89 @@ using namespace std::placeholders;
 #include <cassert>
 #include <limits>
 #include <list>
+#include <span>
+#include <tuple>
+
+#include <core/filter_kruskal.h>
+#include <core/union_find.h>
 
 #include <delaunator.hpp>
 
-class disjoint_set
+void RN_NET::kruskalMST( std::vector<CN_EDGE>& aEdges )
 {
-
-public:
-    disjoint_set( size_t size )
-    {
-        m_data.resize( size );
-        m_depth.resize( size, 0 );
-
-        for( size_t i = 0; i < size; i++ )
-            m_data[i]  = i;
-    }
-
-    int find( int aVal )
-    {
-        int root = aVal;
-
-        while( m_data[root] != root )
-            root = m_data[root];
-
-        // Compress the path
-        while( m_data[aVal] != aVal )
-        {
-            auto& tmp = m_data[aVal];
-            aVal      = tmp;
-            tmp       = root;
-        }
-
-        return root;
-    }
-
-
-    bool unite( int aVal1, int aVal2 )
-    {
-        aVal1 = find( aVal1 );
-        aVal2 = find( aVal2 );
-
-        if( aVal1 != aVal2 )
-        {
-            if( m_depth[aVal1] < m_depth[aVal2] )
-            {
-                m_data[aVal1] = aVal2;
-            }
-            else
-            {
-                m_data[aVal2] = aVal1;
-
-                if( m_depth[aVal1] == m_depth[aVal2] )
-                    m_depth[aVal1]++;
-            }
-
-            return true;
-        }
-
-        return false;
-    }
-
-private:
-    std::vector<int> m_data;
-    std::vector<int> m_depth;
-};
-
-
-void RN_NET::kruskalMST( const std::vector<CN_EDGE> &aEdges )
-{
-    disjoint_set dset( m_nodes.size() );
-
     m_rnEdges.clear();
 
-    int i = 0;
+    int tag = 0;
 
     for( const std::shared_ptr<CN_ANCHOR>& node : m_nodes )
-        node->SetTag( i++ );
+        node->SetTag( tag++ );
 
-    for( const CN_EDGE& tmp : aEdges )
+    KI_UNION_FIND forest( m_nodes.size() );
+
+    // A zero-weight edge is a connection the board already makes and can never be a ratsnest
+    // line, so uniting it here keeps it out of the sort where on a routed net it would dominate
+    size_t candidateCount = 0;
+
+    for( size_t ii = 0; ii < aEdges.size(); ++ii )
     {
-        const std::shared_ptr<const CN_ANCHOR>& source = tmp.GetSourceNode();
-        const std::shared_ptr<const CN_ANCHOR>& target = tmp.GetTargetNode();
+        const std::shared_ptr<const CN_ANCHOR>& source = aEdges[ii].GetSourceNode();
+        const std::shared_ptr<const CN_ANCHOR>& target = aEdges[ii].GetTargetNode();
 
         wxCHECK2( source && !source->Dirty() && target && !target->Dirty(), continue );
 
-        if( dset.unite( source->GetTag(), target->GetTag() ) )
+        if( aEdges[ii].GetWeight() > 0 )
         {
-            if( tmp.GetWeight() > 0 )
-                m_rnEdges.push_back( tmp );
+            if( candidateCount != ii )
+                aEdges[candidateCount] = std::move( aEdges[ii] );
+
+            ++candidateCount;
+        }
+        else
+        {
+            forest.Unite( source->GetTag(), target->GetTag() );
         }
     }
+
+    auto endpoints =
+            []( const CN_EDGE& aEdge )
+            {
+                return std::pair<size_t, size_t>( aEdge.GetSourceNode()->GetTag(),
+                                                  aEdge.GetTargetNode()->GetTag() );
+            };
+
+    // Canonical because an edge is undirected and the triangulator may hand it to us either
+    // way round; the tag then separates distinct anchors that share a position
+    auto orderKey =
+            []( const CN_EDGE& aEdge )
+            {
+                const std::shared_ptr<const CN_ANCHOR>& source = aEdge.GetSourceNode();
+                const std::shared_ptr<const CN_ANCHOR>& target = aEdge.GetTargetNode();
+
+                std::tuple<int, int, int> first( source->Pos().x, source->Pos().y,
+                                                 source->GetTag() );
+                std::tuple<int, int, int> second( target->Pos().x, target->Pos().y,
+                                                  target->GetTag() );
+
+                if( second < first )
+                    std::swap( first, second );
+
+                return std::tuple_cat( std::tuple( aEdge.GetWeight() ), first, second );
+            };
+
+    auto mstOrder =
+            [&orderKey]( const CN_EDGE& aLhs, const CN_EDGE& aRhs )
+            {
+                return orderKey( aLhs ) < orderKey( aRhs );
+            };
+
+    m_rnEdges.reserve( m_nodes.size() );
+
+    KI_MST::FilterKruskal<CN_EDGE>( std::span<CN_EDGE>( aEdges.data(), candidateCount ), forest,
+                                    mstOrder, endpoints,
+                                    [&]( const CN_EDGE& aEdge )
+                                    {
+                                        m_rnEdges.push_back( aEdge );
+                                    } );
 }
 
 
@@ -239,19 +228,18 @@ public:
             delaunator::Delaunator delaunator( node_pts );
             auto& triangles = delaunator.triangles;
 
-            for( size_t i = 0; i < triangles.size(); i += 3 )
+            // Half-edge e runs from triangles[e] to triangles[next(e)], so keeping the
+            // lower half of each opposite pair plus the hull edges visits each edge once
+            for( size_t e = 0; e < triangles.size(); e++ )
             {
-                addEdge( anchors[triangles[i]],     anchors[triangles[i + 1]] );
-                addEdge( anchors[triangles[i + 1]], anchors[triangles[i + 2]] );
-                addEdge( anchors[triangles[i + 2]], anchors[triangles[i]]     );
-            }
+                size_t opposite = delaunator.halfedges[e];
 
-            for( size_t i = 0; i < delaunator.halfedges.size(); i++ )
-            {
-                if( delaunator.halfedges[i] == delaunator::INVALID_INDEX )
+                if( opposite != delaunator::INVALID_INDEX && opposite < e )
                     continue;
 
-                addEdge( anchors[triangles[i]], anchors[triangles[delaunator.halfedges[i]]] );
+                size_t next = ( e % 3 == 2 ) ? e - 2 : e + 1;
+
+                addEdge( anchors[triangles[e]], anchors[triangles[next]] );
             }
         }
 
@@ -262,10 +250,25 @@ public:
             if( chain.size() < 2 )
                 continue;
 
-            std::sort( chain.begin(), chain.end(),
-                    [] ( const std::shared_ptr<CN_ANCHOR>& a, const std::shared_ptr<CN_ANCHOR>& b )
+            // Group by cluster in first-seen order; cluster addresses would vary the edges run to run
+            std::vector<const CN_CLUSTER*> clusterOrder;
+
+            for( const std::shared_ptr<CN_ANCHOR>& anchor : chain )
+            {
+                if( std::ranges::find( clusterOrder, anchor->GetCluster().get() ) == clusterOrder.end() )
+                    clusterOrder.push_back( anchor->GetCluster().get() );
+            }
+
+            auto clusterRank =
+                    [&]( const std::shared_ptr<CN_ANCHOR>& aAnchor )
                     {
-                        return a->GetCluster().get() < b->GetCluster().get();
+                        return std::ranges::find( clusterOrder, aAnchor->GetCluster().get() ) - clusterOrder.begin();
+                    };
+
+            std::stable_sort( chain.begin(), chain.end(),
+                    [&]( const std::shared_ptr<CN_ANCHOR>& a, const std::shared_ptr<CN_ANCHOR>& b )
+                    {
+                        return clusterRank( a ) < clusterRank( b );
                     } );
 
             for( unsigned int j = 1; j < chain.size(); j++ )
@@ -323,7 +326,9 @@ void RN_NET::compute()
         m_triangulator->AddNode( n );
 
     std::vector<CN_EDGE> triangEdges;
-    triangEdges.reserve( m_nodes.size() + m_boardEdges.size() );
+
+    // A Delaunay triangulation of n points has at most 3n-6 edges
+    triangEdges.reserve( 3 * m_nodes.size() + m_boardEdges.size() );
 
 #ifdef PROFILE
     PROF_TIMER cnt( "triangulate" );
@@ -335,8 +340,6 @@ void RN_NET::compute()
 
     for( const CN_EDGE& e : m_boardEdges )
         triangEdges.emplace_back( e );
-
-    std::sort( triangEdges.begin(), triangEdges.end() );
 
 // Get the minimal spanning tree
 #ifdef PROFILE
@@ -376,7 +379,9 @@ void RN_NET::OptimizeRNEdges()
                         {
                             SEG::ecoord dist_sq = ( pt - aPos ).SquaredEuclideanNorm();
 
-                            if( dist_sq < closest_dist_sq )
+                            // Connected items come in pointer order, so break ties on the point
+                            if( dist_sq < closest_dist_sq
+                                    || ( closest_item && dist_sq == closest_dist_sq && pt < closest_pt ) )
                             {
                                 closest_pt = pt;
                                 closest_item = zoneLayer;
@@ -467,13 +472,34 @@ void RN_NET::OptimizeRNEdges()
             }
         }
 
+        // Connected items come in pointer order, so equal distances fall back to the zone islands
+        auto islandKey =
+                []( CN_ITEM* aItem )
+                {
+                    CN_ZONE_LAYER* zoneLayer = static_cast<CN_ZONE_LAYER*>( aItem );
+                    return std::make_tuple( zoneLayer->Parent()->m_Uuid, zoneLayer->Layer(),
+                                            zoneLayer->SubpolyIndex() );
+                };
+
         std::sort( pairsToTest.begin(), pairsToTest.end(),
-                   []( const DIST_PAIR& dp_a, const DIST_PAIR& dp_b )
+                   [&]( const DIST_PAIR& dp_a, const DIST_PAIR& dp_b )
                    {
-                       return dp_a.dist_sq < dp_b.dist_sq;
+                       if( dp_a.dist_sq != dp_b.dist_sq )
+                           return dp_a.dist_sq < dp_b.dist_sq;
+
+                       return std::make_tuple( islandKey( connectedItemsA[dp_a.idA] ),
+                                               islandKey( connectedItemsB[dp_a.idB] ) )
+                              < std::make_tuple( islandKey( connectedItemsA[dp_b.idA] ),
+                                                 islandKey( connectedItemsB[dp_b.idB] ) );
                    } );
 
         const int c_polyPairsLimit = 3;
+
+        SEG::ecoord    best_dist_sq = VECTOR2I::ECOORD_MAX;
+        VECTOR2I       bestPtA;
+        VECTOR2I       bestPtB;
+        CN_ZONE_LAYER* bestZoneLayerA = nullptr;
+        CN_ZONE_LAYER* bestZoneLayerB = nullptr;
 
         for( size_t i = 0; i < pairsToTest.size() && i < c_polyPairsLimit; i++ )
         {
@@ -491,11 +517,26 @@ void RN_NET::OptimizeRNEdges()
             VECTOR2I ptA;
             VECTOR2I ptB;
 
-            if( shapeA.ClosestSegmentsFast( shapeB, ptA, ptB ) )
+            if( !shapeA.ClosestSegmentsFast( shapeB, ptA, ptB ) )
+                continue;
+
+            // The pairs are sorted by island centres, not by gap, so a later pair can be closer
+            SEG::ecoord dist_sq = ( ptB - ptA ).SquaredEuclideanNorm();
+
+            if( dist_sq < best_dist_sq )
             {
-                setOptimizedATo( std::make_shared<CN_ANCHOR>( ptA, zoneLayerA ) );
-                setOptimizedBTo( std::make_shared<CN_ANCHOR>( ptB, zoneLayerB ) );
+                best_dist_sq = dist_sq;
+                bestPtA = ptA;
+                bestPtB = ptB;
+                bestZoneLayerA = zoneLayerA;
+                bestZoneLayerB = zoneLayerB;
             }
+        }
+
+        if( bestZoneLayerA )
+        {
+            setOptimizedATo( std::make_shared<CN_ANCHOR>( bestPtA, bestZoneLayerA ) );
+            setOptimizedBTo( std::make_shared<CN_ANCHOR>( bestPtB, bestZoneLayerB ) );
         }
     };
 
@@ -559,9 +600,8 @@ void RN_NET::RemoveInvalidRefs()
                           return !edge.GetSourceNode() || !edge.GetTargetNode();
                       };
 
-    m_rnEdges.erase( std::remove_if( m_rnEdges.begin(), m_rnEdges.end(), is_invalid ), m_rnEdges.end() );
-    m_boardEdges.erase( std::remove_if( m_boardEdges.begin(), m_boardEdges.end(), is_invalid ),
-                        m_boardEdges.end() );
+    std::erase_if( m_rnEdges, is_invalid );
+    std::erase_if( m_boardEdges, is_invalid );
 }
 
 

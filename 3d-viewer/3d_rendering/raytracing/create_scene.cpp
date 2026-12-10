@@ -16,11 +16,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include "render_3d_raytrace_base.h"
@@ -30,7 +26,6 @@
 #include "shapes3D/cylinder_3d.h"
 #include "shapes3D/frustum_3d.h"
 #include "shapes3D/triangle_3d.h"
-#include "shapes3D/dummy_block_3d.h"
 #include "shapes2D/layer_item_2d.h"
 #include "shapes2D/ring_2d.h"
 #include "shapes2D/polygon_2d.h"
@@ -44,12 +39,11 @@
 
 #include <board.h>
 #include <footprint.h>
-#include <footprint_library_adapter.h>
+#include <pcb_3d_body.h>
 #include <eda_3d_viewer_frame.h>
-#include <project_pcb.h>
 #include <pad.h>
 #include <pcb_track.h>
-
+#include <layer_range.h>
 #include <base_units.h>
 #include <core/profile.h>        // To use GetRunningMicroSecs or another profiling utility
 
@@ -72,10 +66,6 @@ static float TransparencyControl( float aGrayColorValue, float aTransparency )
     return glm::max( glm::min( aGrayColorValue * ca + aaa, 1.0f ), 0.0f );
 }
 
-/**
- * Scale conversion from 3d model units to pcb units
- */
-#define UNITS3D_TO_UNITSPCB ( pcbIUScale.IU_PER_MM )
 
 
 void RENDER_3D_RAYTRACE_BASE::setupMaterials()
@@ -129,8 +119,15 @@ void RENDER_3D_RAYTRACE_BASE::setupMaterials()
                     * ConvertSRGBToLinear( (SFVEC3F) m_boardAdapter.m_SolderPasteColor ),
             SFVEC3F( 0.0f, 0.0f, 0.0f ),
             ConvertSRGBToLinear( (SFVEC3F) m_boardAdapter.m_SolderPasteColor )
-                    * ConvertSRGBToLinear(
-                            (SFVEC3F) m_boardAdapter.m_SolderPasteColor ),
+                    * ConvertSRGBToLinear( (SFVEC3F) m_boardAdapter.m_SolderPasteColor ),
+            0.10f * 128.0f, 0.0f, 0.0f );
+
+    m_materials.m_Adhesive = BLINN_PHONG_MATERIAL(
+            ConvertSRGBToLinear( (SFVEC3F) m_boardAdapter.m_AdhesiveColor )
+                    * ConvertSRGBToLinear( (SFVEC3F) m_boardAdapter.m_AdhesiveColor ),
+            SFVEC3F( 0.0f, 0.0f, 0.0f ),
+            ConvertSRGBToLinear( (SFVEC3F) m_boardAdapter.m_AdhesiveColor )
+                    * ConvertSRGBToLinear( (SFVEC3F) m_boardAdapter.m_AdhesiveColor ),
             0.10f * 128.0f, 0.0f, 0.0f );
 
     m_materials.m_SilkS = BLINN_PHONG_MATERIAL( ConvertSRGBToLinear( SFVEC3F( 0.11f ) ),
@@ -312,29 +309,30 @@ void RENDER_3D_RAYTRACE_BASE::createItemsFromContainer( const BVH_CONTAINER_2D* 
 
             // Clip counterbore/countersink cutouts from copper layers
             // Front cutouts affect F_Cu, back cutouts affect B_Cu
-            auto clipCutouts = [this, &object2d_A, &object2d_B]( const BVH_CONTAINER_2D& cutouts )
-            {
-                if( !cutouts.GetList().empty() )
-                {
-                    CONST_LIST_OBJECT2D intersecting;
-                    cutouts.GetIntersectingObjects( object2d_A->GetBBox(), intersecting );
+            auto clipCutouts =
+                    [this, &object2d_A, &object2d_B]( const BVH_CONTAINER_2D& cutouts )
+                    {
+                        if( !cutouts.GetList().empty() )
+                        {
+                            CONST_LIST_OBJECT2D intersecting;
+                            cutouts.GetIntersectingObjects( object2d_A->GetBBox(), intersecting );
 
-                    for( const OBJECT_2D* cutout : intersecting )
-                        object2d_B->push_back( cutout );
-                }
-            };
+                            for( const OBJECT_2D* cutout : intersecting )
+                                object2d_B->push_back( cutout );
+                        }
+                    };
 
             if( aLayer_id == F_Cu )
             {
                 clipCutouts( m_boardAdapter.GetFrontCounterboreCutouts() );
                 clipCutouts( m_boardAdapter.GetFrontCountersinkCutouts() );
-                clipCutouts( m_boardAdapter.GetTertiarydrillCutouts() );
+                clipCutouts( m_boardAdapter.GetFrontBackdrillCutouts() );
             }
             else if( aLayer_id == B_Cu )
             {
                 clipCutouts( m_boardAdapter.GetBackCounterboreCutouts() );
                 clipCutouts( m_boardAdapter.GetBackCountersinkCutouts() );
-                clipCutouts( m_boardAdapter.GetBackdrillCutouts() );
+                clipCutouts( m_boardAdapter.GetBackBackdrillCutouts() );
             }
         }
 
@@ -405,8 +403,7 @@ void RENDER_3D_RAYTRACE_BASE::createItemsFromContainer( const BVH_CONTAINER_2D* 
 extern void buildBoardBoundingBoxPoly( const BOARD* aBoard, SHAPE_POLY_SET& aOutline );
 
 
-void RENDER_3D_RAYTRACE_BASE::Reload( REPORTER* aStatusReporter, REPORTER* aWarningReporter,
-                                 bool aOnlyLoadCopperAndShapes )
+void RENDER_3D_RAYTRACE_BASE::Reload( bool aOnlyLoadCopperAndShapes, std::stop_token aStop )
 {
     m_reloadRequested = false;
 
@@ -419,10 +416,17 @@ void RENDER_3D_RAYTRACE_BASE::Reload( REPORTER* aStatusReporter, REPORTER* aWarn
 
     if( !aOnlyLoadCopperAndShapes )
     {
-        m_boardAdapter.InitSettings( aStatusReporter, aWarningReporter );
+        m_boardAdapter.InitSettings( m_activityReporter, m_warningReporter );
+        m_boardAdapter.CreateLayers( m_activityReporter );
 
         SFVEC3F camera_pos = m_boardAdapter.GetBoardCenter();
         m_camera.SetBoardLookAtPos( camera_pos );
+    }
+
+    {
+        // Drop the BVH before freeing objects it indexes (and before any layer rebuild).
+        std::lock_guard<std::mutex> lock( m_hitTestMutex );
+        m_accelerator.reset();
     }
 
     m_objectContainer.Clear();
@@ -431,8 +435,16 @@ void RENDER_3D_RAYTRACE_BASE::Reload( REPORTER* aStatusReporter, REPORTER* aWarn
 
     setupMaterials();
 
-    if( aStatusReporter )
-        aStatusReporter->Report( _( "Load Raytracing: board" ) );
+    if( aStop.stop_requested() )
+        return;
+
+    if( m_activityReporter )
+    {
+        if( aOnlyLoadCopperAndShapes )
+            m_activityReporter->Report( _( "Building hit-test scene..." ) );
+        else
+            m_activityReporter->Report( _( "Load Raytracing: board" ) );
+    }
 
     // Create and add the outline board
     delete m_outlineBoard2dObjects;
@@ -662,8 +674,13 @@ void RENDER_3D_RAYTRACE_BASE::Reload( REPORTER* aStatusReporter, REPORTER* aWarn
         }
     }
 
-    if( aStatusReporter )
-        aStatusReporter->Report( _( "Load Raytracing: layers" ) );
+    if( m_activityReporter )
+    {
+        if( aOnlyLoadCopperAndShapes )
+            m_activityReporter->Report( _( "Building hit-test scene: layers..." ) );
+        else
+            m_activityReporter->Report( _( "Load Raytracing: layers" ) );
+    }
 
     // Add layers maps (except B_Mask and F_Mask)
     for( const std::pair<const PCB_LAYER_ID, BVH_CONTAINER_2D*>& entry :
@@ -690,6 +707,8 @@ void RENDER_3D_RAYTRACE_BASE::Reload( REPORTER* aStatusReporter, REPORTER* aWarn
         {
         case B_Adhes:
         case F_Adhes:
+            materialLayer = &m_materials.m_Adhesive;
+            layerColor = m_boardAdapter.m_AdhesiveColor;
             break;
 
         case B_Paste:
@@ -725,11 +744,19 @@ void RENDER_3D_RAYTRACE_BASE::Reload( REPORTER* aStatusReporter, REPORTER* aWarn
             break;
 
         case B_CrtYd:
+            layerColor = m_boardAdapter.m_BCourtyardColor;
+            break;
+
         case F_CrtYd:
+            layerColor = m_boardAdapter.m_FCourtyardColor;
             break;
 
         case B_Fab:
+            layerColor = m_boardAdapter.m_BFabColor;
+            break;
+
         case F_Fab:
+            layerColor = m_boardAdapter.m_FFabColor;
             break;
 
         default:
@@ -757,10 +784,14 @@ void RENDER_3D_RAYTRACE_BASE::Reload( REPORTER* aStatusReporter, REPORTER* aWarn
         }
 
         createItemsFromContainer( container2d, layer_id, materialLayer, layerColor, 0.0f );
+
+        if( aStop.stop_requested() )
+            return;
     } // for each layer on map
 
-    // Create plated copper
-    if( m_boardAdapter.m_Cfg->m_Render.differentiate_plated_copper )
+    // Create plated copper.  Skip it in the picking scene: the overlay goes nowhere and
+    // blocks cross-probe on the pads under it.
+    if( m_boardAdapter.m_Cfg->m_Render.differentiate_plated_copper && !aOnlyLoadCopperAndShapes )
     {
         createItemsFromContainer( m_boardAdapter.GetPlatedPadsFront(), F_Cu, &m_materials.m_Copper,
                                   m_boardAdapter.m_CopperColor,
@@ -892,10 +923,18 @@ void RENDER_3D_RAYTRACE_BASE::Reload( REPORTER* aStatusReporter, REPORTER* aWarn
     int64_t stats_startLoad3DmodelsTime = stats_endConvertTime;
 #endif
 
-    if( aStatusReporter )
-        aStatusReporter->Report( _( "Loading 3D models..." ) );
+    if( m_activityReporter )
+    {
+        if( aOnlyLoadCopperAndShapes )
+            m_activityReporter->Report( _( "Building hit-test scene: 3D models..." ) );
+        else
+            m_activityReporter->Report( _( "Loading 3D models..." ) );
+    }
 
-    load3DModels( m_objectContainer, aOnlyLoadCopperAndShapes );
+    load3DModels( m_objectContainer, aOnlyLoadCopperAndShapes, aStop );
+
+    if( aStop.stop_requested() )
+        return;
 
 #ifdef PRINT_STATISTICS_3D_VIEWER
     int64_t stats_endLoad3DmodelsTime = GetRunningMicroSecs();
@@ -1065,16 +1104,31 @@ void RENDER_3D_RAYTRACE_BASE::Reload( REPORTER* aStatusReporter, REPORTER* aWarn
         m_camera.SetMinZoom( min_zoom );
     }
 
-    // Create an accelerator
-    delete m_accelerator;
-    m_accelerator = new BVH_PBRT( m_objectContainer, 8, SPLITMETHOD::MIDDLE );
+    if( aStop.stop_requested() )
+        return;
 
-    if( aStatusReporter )
+    // Create an accelerator
+    std::unique_ptr<ACCELERATOR_3D> accelerator =
+            std::make_unique<BVH_PBRT>( m_objectContainer, 8, SPLITMETHOD::MIDDLE );
+
+    {
+        std::lock_guard<std::mutex> lock( m_hitTestMutex );
+        m_accelerator = std::move( accelerator );
+    }
+
+    if( m_activityReporter )
     {
         // Calculation time in seconds
         double calculation_time = (double) ( GetRunningMicroSecs() - stats_startReloadTime ) / 1e6;
 
-        aStatusReporter->Report( wxString::Format( _( "Reload time %.3f s" ), calculation_time ) );
+        if( aOnlyLoadCopperAndShapes )
+        {
+            m_activityReporter->Report( wxString::Format( _( "Hit-test scene ready in %.3f s" ), calculation_time ) );
+        }
+        else
+        {
+            m_activityReporter->Report( wxString::Format( _( "Reload time %.3f s" ), calculation_time ) );
+        }
     }
 }
 
@@ -1236,33 +1290,54 @@ void RENDER_3D_RAYTRACE_BASE::backfillPostMachine()
         const float viaZBot = m_boardAdapter.GetLayerBottomZPos( bottomLayer );
 
         // Handle backdrill plugs
-        const auto secondaryDrillSize = via->GetSecondaryDrillSize();
-
-        if( secondaryDrillSize.has_value() && secondaryDrillSize.value() > 0 )
+        for( const PADSTACK::DRILL_PROPS& backdrill : { via->Padstack().SecondaryDrill(),
+                                                        via->Padstack().TertiaryDrill() } )
         {
-            const float backdrillRadius = secondaryDrillSize.value() * 0.5f * unitScale;
+            const float backdrillRadius = backdrill.size.x * 0.5f * unitScale;
 
             if( backdrillRadius > holeOuterRadius )
             {
-                PCB_LAYER_ID secStart = via->GetSecondaryDrillStartLayer();
-                PCB_LAYER_ID secEnd = via->GetSecondaryDrillEndLayer();
-
-                // Calculate where the backdrill ends and plug should start
-                const float secEndZ = m_boardAdapter.GetLayerBottomZPos( secEnd );
-
                 float plugZTop, plugZBot;
 
-                if( secStart == F_Cu )
+                if( backdrill.start == F_Cu )
                 {
-                    // Backdrill from top: plug goes from below backdrill end to via bottom
-                    plugZTop = secEndZ;
-                    plugZBot = viaZBot;
+                    plugZTop = m_boardAdapter.GetLayerTopZPos( F_Cu );
+                    float mustCutZ = m_boardAdapter.GetLayerBottomZPos( backdrill.end );
+
+                    // backdrill.end is the must-cut layer; the depth of the backdrill is 1/2-way through
+                    // the next dielectric layer.
+                    LAYER_RANGE copperLayers( backdrill.end, B_Cu, m_boardAdapter.GetBoard()->BoardCopperLayerCount() );
+                    auto        it = ++copperLayers.begin();
+
+                    if( it == copperLayers.end() )
+                    {
+                        plugZBot = mustCutZ;
+                    }
+                    else
+                    {
+                        float mustNotCutZ = m_boardAdapter.GetLayerTopZPos( *it );
+                        plugZBot = ( mustCutZ + mustNotCutZ ) / 2;
+                    }
                 }
                 else
                 {
-                    // Backdrill from bottom: plug goes from via top to above backdrill end
-                    plugZTop = viaZTop;
-                    plugZBot = secEndZ;
+                    plugZBot = m_boardAdapter.GetLayerBottomZPos( B_Cu );
+                    float mustCutZ = m_boardAdapter.GetLayerTopZPos( backdrill.end );
+
+                    // backdrill.end is the must-cut layer; the depth of the backdrill is 1/2-way through
+                    // the next dielectric layer.
+                    LAYER_RANGE copperLayers( B_Cu, backdrill.end, m_boardAdapter.GetBoard()->BoardCopperLayerCount() );
+                    auto        it = ++copperLayers.begin();
+
+                    if( it == copperLayers.end() )
+                    {
+                        plugZTop = mustCutZ;
+                    }
+                    else
+                    {
+                        float mustNotCutZ = m_boardAdapter.GetLayerBottomZPos( *it );
+                        plugZTop = (mustCutZ + mustNotCutZ ) / 2;
+                    }
                 }
 
                 if( plugZTop > plugZBot )
@@ -1916,7 +1991,8 @@ void RENDER_3D_RAYTRACE_BASE::addPadsAndVias()
 
 
 void RENDER_3D_RAYTRACE_BASE::addPlaceholderToRaytracer( CONTAINER_3D& aDstContainer, const FOOTPRINT* aFootprint,
-                                                         const glm::mat4& aFpMatrix, bool aHasExtrudedBody )
+                                                         const glm::mat4& aFpMatrix, bool aHasExtrudedBody,
+                                                         float aOpacity )
 {
     if( aHasExtrudedBody )
         return;
@@ -1937,24 +2013,34 @@ void RENDER_3D_RAYTRACE_BASE::addPlaceholderToRaytracer( CONTAINER_3D& aDstConta
     SFVEC3F boxMin( offsetX - bboxW * 0.5f, offsetY - bboxH * 0.5f, 0.0f );
     SFVEC3F boxMax( offsetX + bboxW * 0.5f, offsetY + bboxH * 0.5f, scaleZ );
 
-    BBOX_3D worldBBox;
-    worldBBox.Reset();
+    SFVEC3F corners[8];
 
     for( int i = 0; i < 8; ++i )
     {
         SFVEC3F corner( ( i & 1 ) ? boxMax.x : boxMin.x, ( i & 2 ) ? boxMax.y : boxMin.y,
                         ( i & 4 ) ? boxMax.z : boxMin.z );
 
-        glm::vec4 transformed = aFpMatrix * glm::vec4( corner, 1.0f );
-        worldBBox.Union( SFVEC3F( transformed ) );
+        corners[i] = SFVEC3F( aFpMatrix * glm::vec4( corner, 1.0f ) );
     }
 
-    DUMMY_BLOCK* placeholder = new DUMMY_BLOCK( worldBBox );
-    placeholder->SetBoardItem( const_cast<FOOTPRINT*>( aFootprint ) );
-    placeholder->SetMaterial( &m_materials.m_EpoxyBoard );
-    placeholder->SetColor( SFVEC3F( 1.0f, 0.5f, 0.0f ) );
+    static const int faces[6][4] = { { 4, 5, 7, 6 }, { 0, 2, 3, 1 }, { 0, 1, 5, 4 },
+                                     { 3, 2, 6, 7 }, { 0, 4, 6, 2 }, { 1, 3, 7, 5 } };
 
-    aDstContainer.Add( placeholder );
+    auto addTriangle = [&]( const SFVEC3F& aV0, const SFVEC3F& aV1, const SFVEC3F& aV2 )
+    {
+        TRIANGLE* triangle = new TRIANGLE( aV0, aV1, aV2 );
+        triangle->SetBoardItem( const_cast<FOOTPRINT*>( aFootprint ) );
+        triangle->SetMaterial( &m_materials.m_EpoxyBoard );
+        triangle->SetModelTransparency( 1.0f - aOpacity );
+        triangle->SetColor( SFVEC3F( 1.0f, 0.5f, 0.0f ) );
+        aDstContainer.Add( triangle );
+    };
+
+    for( const int* face : faces )
+    {
+        addTriangle( corners[face[0]], corners[face[2]], corners[face[1]] );
+        addTriangle( corners[face[0]], corners[face[3]], corners[face[2]] );
+    }
 }
 
 
@@ -2060,7 +2146,7 @@ bool RENDER_3D_RAYTRACE_BASE::addExtrudedBodyToRaytracer( CONTAINER_3D& aDstCont
 
     outline.Simplify();
 
-    const EXTRUDED_3D_BODY* body = aFootprint->GetExtrudedBody();
+    const EXTRUDED_3D_BODY* body = aFootprint->GetBody() ? aFootprint->GetBody()->GetExtruded() : nullptr;
     const float             biuTo3d = m_boardAdapter.BiuTo3dUnits();
 
     VECTOR2I fpPos = aFootprint->GetPosition();
@@ -2116,53 +2202,64 @@ bool RENDER_3D_RAYTRACE_BASE::addExtrudedBodyToRaytracer( CONTAINER_3D& aDstCont
         layerItem->SetBoardItem( const_cast<FOOTPRINT*>( aFootprint ) );
         layerItem->SetMaterial( bodyMaterial );
         layerItem->SetColor( objColor );
+        layerItem->SetModelTransparency( 1.0f - (float) c.a );
         aDstContainer.Add( layerItem );
     }
 
-    // Create metallic pin extrusions for THT pads (from opposite board side to standoff height)
+    // Create pin extrusions for pad holes (they move with the body, so the Z offset shifts them whole)
     if( standoff3d > 0.0f )
     {
         SHAPE_POLY_SET pinPoly;
+        SHAPE_POLY_SET pegPoly;
 
-        if( GetExtrusionPinOutline( aFootprint, pinPoly ) )
+        if( GetExtrusionPinOutlines( aFootprint, pinPoly, pegPoly ) )
         {
-            ApplyExtrusionTransform( pinPoly, body, fpPos );
-
             float oppositeSurfaceZ = m_boardAdapter.GetFootprintZPos( !isBack );
             float protrusion = 1.0f * pcbIUScale.IU_PER_MM * biuTo3d;
             float pinZBot, pinZTop;
 
             if( !isBack )
             {
-                pinZBot = oppositeSurfaceZ - protrusion;
-                pinZTop = boardSurfaceZ + standoff3d;
+                pinZBot = oppositeSurfaceZ - protrusion + zOffset3d;
+                pinZTop = boardSurfaceZ + standoff3d + zOffset3d;
             }
             else
             {
-                pinZTop = oppositeSurfaceZ + protrusion;
-                pinZBot = boardSurfaceZ - standoff3d;
+                pinZTop = oppositeSurfaceZ + protrusion - zOffset3d;
+                pinZBot = boardSurfaceZ - standoff3d - zOffset3d;
             }
+
+            auto addPinObjects =
+                    [&]( SHAPE_POLY_SET& aPoly, const MATERIAL* aMaterial, const SFVEC3F& aColor, float aTransparency )
+            {
+                if( aPoly.OutlineCount() == 0 )
+                    return;
+
+                ApplyExtrusionTransform( aPoly, body, fpPos );
+                aPoly.Fracture();
+
+                size_t prevPinCount = objList.size();
+
+                addOutlineToRaytracerObjects( m_containerWithObjectsToDelete, aPoly, biuTo3d, *aFootprint );
+
+                auto pinIt = objList.begin();
+                std::advance( pinIt, prevPinCount );
+
+                for( ; pinIt != objList.end(); ++pinIt )
+                {
+                    LAYER_ITEM* layerItem = new LAYER_ITEM( *pinIt, pinZBot, pinZTop );
+                    layerItem->SetBoardItem( const_cast<FOOTPRINT*>( aFootprint ) );
+                    layerItem->SetMaterial( aMaterial );
+                    layerItem->SetColor( aColor );
+                    layerItem->SetModelTransparency( aTransparency );
+                    aDstContainer.Add( layerItem );
+                }
+            };
 
             SFVEC3F metalColor = ConvertSRGBToLinear( SFVEC3F( 0.75f, 0.75f, 0.75f ) );
 
-            pinPoly.Fracture();
-
-            size_t prevPinCount = objList.size();
-
-            addOutlineToRaytracerObjects( m_containerWithObjectsToDelete, pinPoly, biuTo3d, *aFootprint );
-
-            // Wrap pin objects with material and Z extents
-            auto pinIt = objList.begin();
-            std::advance( pinIt, prevPinCount );
-
-            for( ; pinIt != objList.end(); ++pinIt )
-            {
-                LAYER_ITEM* layerItem = new LAYER_ITEM( *pinIt, pinZBot, pinZTop );
-                layerItem->SetBoardItem( const_cast<FOOTPRINT*>( aFootprint ) );
-                layerItem->SetMaterial( &m_materials.m_Copper );
-                layerItem->SetColor( metalColor );
-                aDstContainer.Add( layerItem );
-            }
+            addPinObjects( pinPoly, &m_materials.m_Copper, metalColor, 0.0f );
+            addPinObjects( pegPoly, bodyMaterial, objColor, 1.0f - (float) c.a );
         }
     }
 
@@ -2170,8 +2267,8 @@ bool RENDER_3D_RAYTRACE_BASE::addExtrudedBodyToRaytracer( CONTAINER_3D& aDstCont
 }
 
 
-void RENDER_3D_RAYTRACE_BASE::load3DModels( CONTAINER_3D& aDstContainer,
-                                            bool aSkipMaterialInformation )
+void RENDER_3D_RAYTRACE_BASE::load3DModels( CONTAINER_3D& aDstContainer, bool aSkipMaterialInformation,
+                                            std::stop_token aStop )
 {
     if( !m_boardAdapter.GetBoard() )
         return;
@@ -2187,72 +2284,27 @@ void RENDER_3D_RAYTRACE_BASE::load3DModels( CONTAINER_3D& aDstContainer,
     // Go for all footprints
     for( FOOTPRINT* fp : m_boardAdapter.GetBoard()->Footprints() )
     {
+        if( aStop.stop_requested() )
+            return;
+
         bool hasModels = !fp->Models().empty();
-        bool showMissing = m_boardAdapter.m_Cfg->m_Render.show_missing_models;
 
         // Placeholder is suppressed when an extrusion was built.
         bool hasExtrudedBody = false;
 
-        if( fp->HasExtrudedBody() && fp->GetExtrudedBody()->m_show && m_boardAdapter.IsFootprintShown( fp ) )
+        if( fp->HasBody() && fp->GetBody()->GetExtruded()->m_show && m_boardAdapter.IsFootprintShown( fp ) )
             hasExtrudedBody = addExtrudedBodyToRaytracer( aDstContainer, fp );
 
-        if( ( hasModels || showMissing ) && m_boardAdapter.IsFootprintShown( fp ) )
+        if( ( hasModels || m_boardAdapter.ShowMissingModels() ) && m_boardAdapter.IsFootprintShown( fp ) )
         {
-            double zpos = m_boardAdapter.GetFootprintZPos( fp->IsFlipped() );
-
-            VECTOR2I pos = fp->GetPosition();
-
-            glm::mat4 fpMatrix = glm::mat4( 1.0f );
-
-            fpMatrix = glm::translate( fpMatrix,
-                                       SFVEC3F( pos.x * m_boardAdapter.BiuTo3dUnits(),
-                                                -pos.y * m_boardAdapter.BiuTo3dUnits(),
-                                                zpos ) );
-
-            if( !fp->GetOrientation().IsZero() )
-            {
-                fpMatrix = glm::rotate( fpMatrix, (float) fp->GetOrientation().AsRadians(),
-                                        SFVEC3F( 0.0f, 0.0f, 1.0f ) );
-            }
-
-            if( fp->IsFlipped() )
-            {
-                fpMatrix = glm::rotate( fpMatrix, glm::pi<float>(), SFVEC3F( 0.0f, 1.0f, 0.0f ) );
-
-                fpMatrix = glm::rotate( fpMatrix, glm::pi<float>(), SFVEC3F( 0.0f, 0.0f, 1.0f ) );
-            }
-
-            const double modelunit_to_3d_units_factor =
-                    m_boardAdapter.BiuTo3dUnits() * UNITS3D_TO_UNITSPCB;
-
-            fpMatrix = glm::scale(
-                    fpMatrix, SFVEC3F( modelunit_to_3d_units_factor, modelunit_to_3d_units_factor,
-                                       modelunit_to_3d_units_factor ) );
+            const glm::mat4 fpMatrix = m_boardAdapter.GetFootprintMatrix( *fp );
 
             // Get the list of model files for this model
             S3D_CACHE* cacheMgr = m_boardAdapter.Get3dCacheManager();
 
-            wxString                libraryName = fp->GetFPID().GetLibNickname();
+            const wxString footprintBasePath = m_boardAdapter.GetFootprintLibraryPath( fp );
 
-            wxString                footprintBasePath = wxEmptyString;
-
-            if( m_boardAdapter.GetBoard()->GetProject() )
-            {
-                try
-                {
-                    // FindRow() can throw an exception
-                    std::optional<LIBRARY_TABLE_ROW*> fpRow =
-                    PROJECT_PCB::FootprintLibAdapter( m_boardAdapter.GetBoard()->GetProject() )
-                            ->GetRow( libraryName );
-
-                    if( fpRow )
-                        footprintBasePath = LIBRARY_MANAGER::GetFullURI( *fpRow, true );
-                }
-                catch( ... )
-                {
-                    // Do nothing if the libraryName is not found in lib table
-                }
-            }
+            bool placeholderAdded = false;
 
             for( FP_3DMODEL& model : fp->Models() )
             {
@@ -2270,39 +2322,25 @@ void RENDER_3D_RAYTRACE_BASE::load3DModels( CONTAINER_3D& aDstContainer,
                 // only add it if the return is not NULL.
                 if( modelPtr )
                 {
-                    glm::mat4 modelMatrix = fpMatrix;
-
-                    modelMatrix = glm::translate( modelMatrix,
-                            SFVEC3F( model.m_Offset.x, model.m_Offset.y, model.m_Offset.z ) );
-
-                    modelMatrix = glm::rotate( modelMatrix,
-                            (float) -( model.m_Rotation.z / 180.0f ) * glm::pi<float>(),
-                            SFVEC3F( 0.0f, 0.0f, 1.0f ) );
-
-                    modelMatrix = glm::rotate( modelMatrix,
-                            (float) -( model.m_Rotation.y / 180.0f ) * glm::pi<float>(),
-                            SFVEC3F( 0.0f, 1.0f, 0.0f ) );
-
-                    modelMatrix = glm::rotate( modelMatrix,
-                            (float) -( model.m_Rotation.x / 180.0f ) * glm::pi<float>(),
-                            SFVEC3F( 1.0f, 0.0f, 0.0f ) );
-
-                    modelMatrix = glm::scale( modelMatrix,
+                    glm::mat4 modelMatrix = fpMatrix * CalcModelMatrix(
+                            SFVEC3F( model.m_Offset.x, model.m_Offset.y, model.m_Offset.z ),
+                            SFVEC3F( model.m_Rotation.x, model.m_Rotation.y, model.m_Rotation.z ),
                             SFVEC3F( model.m_Scale.x, model.m_Scale.y, model.m_Scale.z ) );
 
                     addModels( aDstContainer, modelPtr, modelMatrix, (float) model.m_Opacity,
                                aSkipMaterialInformation, fp );
                 }
-                else if( showMissing )
+                else if( m_boardAdapter.ShowMissingModels() && !placeholderAdded )
                 {
-                    addPlaceholderToRaytracer( aDstContainer, fp, fpMatrix, hasExtrudedBody );
+                    addPlaceholderToRaytracer( aDstContainer, fp, fpMatrix, hasExtrudedBody, (float) model.m_Opacity );
+                    placeholderAdded = true;
                 }
             }
 
             // Footprint with no models assigned at all
-            if( !hasModels && showMissing )
+            if( !hasModels && m_boardAdapter.ShowMissingModels() )
             {
-                addPlaceholderToRaytracer( aDstContainer, fp, fpMatrix, hasExtrudedBody );
+                addPlaceholderToRaytracer( aDstContainer, fp, fpMatrix, hasExtrudedBody, 1.0f );
             }
         }
     }
@@ -2417,13 +2455,13 @@ void RENDER_3D_RAYTRACE_BASE::addModels( CONTAINER_3D& aDstContainer, const S3DM
                                          bool aSkipMaterialInformation, BOARD_ITEM* aBoardItem )
 {
     // Validate a3DModel pointers
-    wxASSERT( a3DModel != nullptr );
+    wxCHECK2( a3DModel != nullptr, return );
 
     if( a3DModel == nullptr )
         return;
 
-    wxASSERT( a3DModel->m_Materials != nullptr );
-    wxASSERT( a3DModel->m_Meshes != nullptr );
+    wxCHECK2( a3DModel->m_Materials != nullptr, return );
+    wxCHECK2( a3DModel->m_Meshes != nullptr, return );
     wxASSERT( a3DModel->m_MaterialsSize > 0 );
     wxASSERT( a3DModel->m_MeshesSize > 0 );
 
@@ -2450,9 +2488,9 @@ void RENDER_3D_RAYTRACE_BASE::addModels( CONTAINER_3D& aDstContainer, const S3DM
             const SMESH& mesh = a3DModel->m_Meshes[mesh_i];
 
             // Validate the mesh pointers
-            wxASSERT( mesh.m_Positions != nullptr );
-            wxASSERT( mesh.m_FaceIdx != nullptr );
-            wxASSERT( mesh.m_Normals != nullptr );
+            wxCHECK2( mesh.m_Positions != nullptr, continue );
+            wxCHECK2( mesh.m_FaceIdx != nullptr, continue );
+            wxCHECK2( mesh.m_Normals != nullptr, continue );
             wxASSERT( mesh.m_FaceIdxSize > 0 );
             wxASSERT( ( mesh.m_FaceIdxSize % 3 ) == 0 );
 
@@ -2484,8 +2522,7 @@ void RENDER_3D_RAYTRACE_BASE::addModels( CONTAINER_3D& aDstContainer, const S3DM
                     wxASSERT( idx1 < mesh.m_VertexSize );
                     wxASSERT( idx2 < mesh.m_VertexSize );
 
-                    if( ( idx0 < mesh.m_VertexSize ) && ( idx1 < mesh.m_VertexSize )
-                      && ( idx2 < mesh.m_VertexSize ) )
+                    if( IsTriangleInRange( mesh.m_FaceIdx, faceIdx, mesh.m_VertexSize ) )
                     {
                         const SFVEC3F& v0 = mesh.m_Positions[idx0];
                         const SFVEC3F& v1 = mesh.m_Positions[idx1];

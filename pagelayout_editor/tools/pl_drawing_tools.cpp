@@ -15,11 +15,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, you may find one here:
- * http://www.gnu.org/licenses/old-licenses/gpl-2.0.html
- * or you may search the http://www.gnu.org website for the version 2 license,
- * or you may write to the Free Software Foundation, Inc.,
- * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <class_draw_panel_gal.h>
@@ -29,6 +25,10 @@
 #include <bitmaps.h>
 #include <drawing_sheet/ds_draw_item.h>
 #include <drawing_sheet/ds_data_item.h>
+#include <drawing_sheet/ds_data_model.h>
+
+#include <dialogs/dialog_import_gfx.h>
+#include <import_gfx/graphics_importer_pl_editor.h>
 
 #include "pl_editor_frame.h"
 #include "tools/pl_actions.h"
@@ -40,6 +40,11 @@ PL_DRAWING_TOOLS::PL_DRAWING_TOOLS() :
         TOOL_INTERACTIVE( "plEditor.InteractiveDrawing" ),
         m_frame( nullptr ),
         m_selectionTool( nullptr )
+{
+}
+
+
+PL_DRAWING_TOOLS::~PL_DRAWING_TOOLS()
 {
 }
 
@@ -64,6 +69,9 @@ bool PL_DRAWING_TOOLS::Init()
 
 void PL_DRAWING_TOOLS::Reset( RESET_REASON aReason )
 {
+    if( aReason != REDRAW )
+        m_pendingItem.reset();
+
     if( aReason == MODEL_RELOAD )
         m_frame = getEditFrame<PL_EDITOR_FRAME>();
 }
@@ -73,12 +81,13 @@ int PL_DRAWING_TOOLS::PlaceItem( const TOOL_EVENT& aEvent )
 {
     DS_DATA_ITEM::DS_ITEM_TYPE type = aEvent.Parameter<DS_DATA_ITEM::DS_ITEM_TYPE>();
     VECTOR2I                   cursorPos;
-    DS_DRAW_ITEM_BASE*         item   = nullptr;
     bool                       isText = aEvent.IsAction( &PL_ACTIONS::placeText );
+    DS_DATA_ITEM*              item = nullptr;
 
     m_toolMgr->RunAction( ACTIONS::selectionClear );
 
-    m_frame->PushTool( aEvent );
+    TOOL_EVENT         originalEvent = aEvent;          // This can change out from under us when the event loop runs
+    SCOPED_TOOL_PUSHER raii( m_frame, originalEvent );
 
     auto setCursor =
             [&]()
@@ -100,14 +109,30 @@ int PL_DRAWING_TOOLS::PlaceItem( const TOOL_EVENT& aEvent )
             };
 
     auto cleanup =
-            [&] ()
+            [&]()
             {
-                m_toolMgr->RunAction( ACTIONS::selectionClear );
+                getView()->Remove( item->GetDrawItems()[0] );
                 item = nullptr;
+                m_pendingItem.reset();
+            };
 
-                // There's nothing to roll-back, but we still need to pop the undo stack
-                // This also deletes the item being placed.
-                m_frame->RollbackFromUndo();
+    auto createPending =
+            [&]() -> bool
+            {
+                m_pendingItem.reset( m_frame->CreateDrawingSheetItem( type ) );
+                item = m_pendingItem.get();
+
+                if( !item )
+                    return false;
+
+                item->MoveToIU( getViewControls()->GetCursorPosition() );
+
+                DS_DRAW_ITEM_BASE* drawItem = item->GetDrawItems()[0];
+                drawItem->SetFlags( IS_NEW | IS_MOVING );
+                getView()->Update( drawItem );
+
+                setCursor();
+                return true;
             };
 
     Activate();
@@ -115,6 +140,9 @@ int PL_DRAWING_TOOLS::PlaceItem( const TOOL_EVENT& aEvent )
     getViewControls()->ShowCursor( true );
     // Set initial cursor
     setCursor();
+
+    if( isText )
+        createPending();
 
     if( aEvent.HasPosition() )
         m_toolMgr->PrimeTool( aEvent.Position() );
@@ -125,17 +153,15 @@ int PL_DRAWING_TOOLS::PlaceItem( const TOOL_EVENT& aEvent )
         setCursor();
         cursorPos = getViewControls()->GetCursorPosition( !evt->DisableGridSnapping() );
 
-        if( evt->IsCancelInteractive() || ( item && evt->IsAction( &ACTIONS::undo ) )  )
+        if( evt->IsCancelInteractive() || ( !isText && item && evt->IsAction( &ACTIONS::undo ) ) )
         {
-            if( item )
-            {
+            bool wasPending = item != nullptr;
+
+            if( wasPending )
                 cleanup();
-            }
-            else
-            {
-                m_frame->PopTool( aEvent );
+
+            if( isText || !wasPending )
                 break;
-            }
         }
         else if( evt->IsActivate() )
         {
@@ -144,60 +170,55 @@ int PL_DRAWING_TOOLS::PlaceItem( const TOOL_EVENT& aEvent )
 
             if( evt->IsMoveTool() )
             {
-                // leave ourselves on the stack so we come back after the move
-                break;
+                // Make sure we come back after the move tool runs
+                m_frame->PushTool( originalEvent );
             }
-            else
-            {
-                m_frame->PopTool( aEvent );
-                break;
-            }
+
+            break;
         }
         else if( evt->IsClick( BUT_LEFT ) )
         {
-            bool placeItem = true;
+            bool placeItem = item != nullptr;
 
             if( !item )
             {
-                DS_DATA_ITEM* dataItem = m_frame->AddDrawingSheetItem( type );
+                m_toolMgr->RunAction( ACTIONS::selectionClear );
 
-                if( dataItem )  // dataItem = nullptr can happens if the command was cancelled
+                if( createPending() )
                 {
-                    m_frame->SaveCopyInUndoList();
-
-                    m_toolMgr->RunAction( ACTIONS::selectionClear );
-
-                    item = dataItem->GetDrawItems()[0];
-                    item->SetFlags( IS_NEW | IS_MOVING );
-
-                    // Select the item but don't inform other tools (to prevent the Properties
-                    // panel from updating the item before it has been placed)
-                    m_selectionTool->AddItemToSel( item, true );
-
-                    // update the cursor so it looks correct before another event
-                    setCursor();
-
-                    // Text is a single-click-place; all others are first-click-creates,
+                    // Text is a single-click-place. All others are first-click-creates,
                     // second-click-places.
-                    placeItem = dataItem->GetType() == DS_DATA_ITEM::DS_TEXT;
+                    placeItem = isText;
                 }
             }
 
             if( item && placeItem )
             {
-                item->GetPeer()->MoveStartPointToIU( cursorPos );
-                item->SetPosition( item->GetPeer()->GetStartPosIU( 0 ) );
-                item->ClearEditFlags();
-                getView()->Update( item );
+                m_frame->SaveCopyInUndoList();
+                DS_DATA_MODEL::GetTheInstance().Append( m_pendingItem.release() );
 
-                // Now we re-select and inform other tools, so that the Properties panel
+                item->MoveStartPointToIU( cursorPos );
+
+                DS_DRAW_ITEM_BASE* drawItem = item->GetDrawItems()[0];
+                drawItem->SetPosition( item->GetStartPosIU( 0 ) );
+                drawItem->ClearEditFlags();
+
+                // A full canvas rebuild drops the pending item from the view, so a plain
+                // view update is not enough to bring it back
+                getView()->Remove( drawItem );
+                getView()->Add( drawItem );
+
+                // Now we select and inform other tools, so that the Properties panel
                 // is updated.
                 m_toolMgr->RunAction( ACTIONS::selectionClear );
-                m_selectionTool->AddItemToSel( item, false );
+                m_selectionTool->AddItemToSel( drawItem, false );
 
                 item = nullptr;
 
                 m_frame->OnModify();
+
+                if( isText )
+                    createPending();
             }
         }
         else if( evt->IsClick( BUT_RIGHT ) )
@@ -210,18 +231,22 @@ int PL_DRAWING_TOOLS::PlaceItem( const TOOL_EVENT& aEvent )
         }
         else if( item && ( evt->IsAction( &ACTIONS::refreshPreview ) || evt->IsMotion() ) )
         {
-            item->GetPeer()->MoveStartPointToIU( cursorPos );
-            item->SetPosition( item->GetPeer()->GetStartPosIU( 0 ) );
-            getView()->Update( item );
+            item->MoveStartPointToIU( cursorPos );
+
+            DS_DRAW_ITEM_BASE* drawItem = item->GetDrawItems()[0];
+            drawItem->SetPosition( item->GetStartPosIU( 0 ) );
+
+            getView()->Remove( drawItem );
+            getView()->Add( drawItem );
         }
         else
         {
             evt->SetPassEvent();
         }
 
-        // Enable autopanning and cursor capture only when there is an item to be placed
-        getViewControls()->SetAutoPan( item != nullptr );
-        getViewControls()->CaptureCursor( item != nullptr );
+        // Enable autopanning and cursor capture only for two click placements
+        getViewControls()->SetAutoPan( !isText && item != nullptr );
+        getViewControls()->CaptureCursor( !isText && item != nullptr );
     }
 
     getViewControls()->SetAutoPan( false );
@@ -242,7 +267,8 @@ int PL_DRAWING_TOOLS::DrawShape( const TOOL_EVENT& aEvent )
 
     m_toolMgr->RunAction( ACTIONS::selectionClear );
 
-    m_frame->PushTool( aEvent );
+    TOOL_EVENT         originalEvent = aEvent;          // This can change out from under us when the event loop runs
+    SCOPED_TOOL_PUSHER raii( m_frame, originalEvent );
 
     auto setCursor =
             [&]()
@@ -294,7 +320,8 @@ int PL_DRAWING_TOOLS::DrawShape( const TOOL_EVENT& aEvent )
 
             if( evt->IsPointEditor() || evt->IsMoveTool() )
             {
-                // leave ourselves on the stack so we come back after the move
+                // Make sure we come back after the move tool is done
+                m_frame->PushTool( originalEvent );
                 break;
             }
         }
@@ -305,7 +332,8 @@ int PL_DRAWING_TOOLS::DrawShape( const TOOL_EVENT& aEvent )
                 m_frame->SaveCopyInUndoList();
                 m_toolMgr->RunAction( ACTIONS::selectionClear );
 
-                DS_DATA_ITEM* dataItem = m_frame->AddDrawingSheetItem( type );
+                DS_DATA_ITEM* dataItem = m_frame->CreateDrawingSheetItem( type );
+                DS_DATA_MODEL::GetTheInstance().Append( dataItem );
                 dataItem->MoveToIU( cursorPos );
 
                 item = dataItem->GetDrawItems()[0];
@@ -361,7 +389,65 @@ int PL_DRAWING_TOOLS::DrawShape( const TOOL_EVENT& aEvent )
     getViewControls()->SetAutoPan( false );
     getViewControls()->CaptureCursor( false );
     m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::ARROW );
-    m_frame->PopTool( aEvent );
+    return 0;
+}
+
+
+int PL_DRAWING_TOOLS::PlaceImportedGraphics( const TOOL_EVENT& aEvent )
+{
+    auto importer = std::make_unique<GRAPHICS_IMPORTER_PL_EDITOR>();
+
+    // The dialog takes the importer, but the items have to be fetched back out of it.
+    GRAPHICS_IMPORTER_PL_EDITOR* sink = importer.get();
+
+    // A drawing sheet has nothing to group items into.
+    DIALOG_IMPORT_GFX dlg( m_frame, std::move( importer ), false );
+
+    if( aEvent.HasParameter() )
+        dlg.SetFilenameOverride( *aEvent.Parameter<wxString*>() );
+
+    if( dlg.ShowModal() != wxID_OK )
+        return 0;
+
+    std::vector<std::unique_ptr<DS_DATA_ITEM>>& items = sink->GetDataItems();
+
+    if( items.empty() )
+    {
+        DisplayInfoMessage( m_frame, _( "No graphic items found in file." ) );
+        return 0;
+    }
+
+    m_frame->SaveCopyInUndoList();
+
+    m_toolMgr->RunAction( ACTIONS::selectionClear );
+
+    for( std::unique_ptr<DS_DATA_ITEM>& item : items )
+    {
+        DS_DATA_ITEM* dataItem = item.release();
+
+        DS_DATA_MODEL::GetTheInstance().Append( dataItem );
+
+        // Builds the item's drawable shapes and puts them in the view.
+        m_frame->SyncDataItem( dataItem );
+
+        for( DS_DRAW_ITEM_BASE* drawItem : dataItem->GetDrawItems() )
+            m_selectionTool->AddItemToSel( drawItem, true );
+    }
+
+    items.clear();
+
+    m_frame->OnModify();
+    m_frame->GetCanvas()->Refresh();
+
+    PL_SELECTION& selection = m_selectionTool->GetSelection();
+
+    // Hand the items to the move tool the way Paste does, so they jump to the cursor.
+    if( dlg.IsPlacementInteractive() && !selection.Empty() )
+    {
+        selection.SetReferencePoint( selection.GetTopLeftItem()->GetPosition() );
+        m_toolMgr->PostAction( PL_ACTIONS::move );
+    }
+
     return 0;
 }
 
@@ -372,4 +458,5 @@ void PL_DRAWING_TOOLS::setTransitions()
     Go( &PL_DRAWING_TOOLS::DrawShape,           PL_ACTIONS::drawRectangle.MakeEvent() );
     Go( &PL_DRAWING_TOOLS::PlaceItem,           PL_ACTIONS::placeText.MakeEvent() );
     Go( &PL_DRAWING_TOOLS::PlaceItem,           PL_ACTIONS::placeImage.MakeEvent() );
+    Go( &PL_DRAWING_TOOLS::PlaceImportedGraphics, PL_ACTIONS::placeImportedGraphics.MakeEvent() );
 }

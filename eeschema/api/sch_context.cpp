@@ -14,11 +14,12 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License along
- * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
 #include <api/sch_context.h>
+#include <api/sch_api_save.h>
 
 #include <sch_edit_frame.h>
 
@@ -64,6 +65,32 @@ public:
     std::optional<SCH_SHEET_PATH> GetCurrentSheet() const override
     {
         return m_frame->GetCurrentSheet();
+    }
+
+    bool SaveSchematic() override
+    {
+        return SCH_API_SAVE::SaveSchematic( m_frame->Schematic(), m_frame->Prj() );
+    }
+
+    bool SaveSchematicAs( const wxString& aFileName ) override
+    {
+        return false;
+    }
+
+    bool SaveSchematicCopy( const wxString& aFileName, bool aCreateProject ) override
+    {
+        return SCH_API_SAVE::SaveSchematicCopy( m_frame->Schematic(), m_frame->Prj(), aFileName,
+                                                aCreateProject );
+    }
+
+    bool RevertToSaved() override
+    {
+        wxFileName fn = m_frame->Prj().AbsolutePath( m_frame->Schematic().GetFileName() );
+
+        if( fn.GetFullPath().IsEmpty() || !wxFileExists( fn.GetFullPath() ) )
+            return false;
+
+        return m_frame->ReloadFromDisk();
     }
 
 private:
