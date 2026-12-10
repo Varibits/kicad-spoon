@@ -2021,7 +2021,7 @@ int SCH_EDITOR_CONTROL::LinkFrom( const TOOL_EVENT& aEvent )
     {
         SCH_LABEL_BASE* label = static_cast<SCH_LABEL_BASE*>( front );
 
-        m_linkFromNetName = label->GetShownText( false );
+        m_linkFromNetName = label->GetShownText( FOR_NETNAME );
         m_linkFromType = front->Type();
         m_linkFromValid = !m_linkFromNetName.IsEmpty();
     }
@@ -3774,12 +3774,12 @@ int SCH_EDITOR_CONTROL::RenumberSelectionToPCB( const TOOL_EVENT& aEvent )
         // Annotate only the selection, numbering each reference prefix upward from startNumber
         // (INCREMENTAL_BY_REF), ordered left-to-right by X position.  Reset existing annotation
         // so already-numbered parts are renumbered into the band, but don't regroup multi-unit
-        // symbols.  Power symbols are excluded by the filter.
+        // symbols.  AnnotateSymbols() never touches power symbols.
         m_frame->AnnotateSymbols( &commit, ANNOTATE_SELECTION, SORT_BY_X_POSITION,
                                   INCREMENTAL_BY_REF, /* aRecursive */ false,
                                   startNumber, /* aResetAnnotation */ true,
                                   /* aRegroupUnits */ false, /* aRepairTimestamps */ true,
-                                  NULL_REPORTER::GetInstance(), SYMBOL_FILTER_NON_POWER );
+                                  NULL_REPORTER::GetInstance() );
 
         if( commit.Empty() )
             return 0;

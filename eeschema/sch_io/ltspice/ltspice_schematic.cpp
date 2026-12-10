@@ -895,7 +895,7 @@ LTSPICE_SCHEMATIC::LT_SYMBOL LTSPICE_SCHEMATIC::ParseSymbol( const wxString& aSy
             {
                 THROW_IO_ERROR( wxString::Format(
                         _( "Unexpected PINATTR with no preceding PIN at line %d in file %s" ),
-                        lineNumber, aAscFileName ) );
+                        lineNumber, aSymbolName ) );
             }
 
             lt_symbol.Pins.back().PinAttribute.insert( { name, Value } );

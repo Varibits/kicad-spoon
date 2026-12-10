@@ -160,8 +160,8 @@ bool symbolMatchesTerm( SCH_SYMBOL* aSym, SCH_SHEET_PATH* aSheet, const wxString
         // Footprint-code ambiguity (e.g. C0603 is both a designator and a footprint).
         if( digits >= 3 )
         {
-            if( contains( aSym->GetField( FIELD_T::VALUE )->GetShownText( aSheet, false ) )
-                || contains( aSym->GetField( FIELD_T::FOOTPRINT )->GetShownText( aSheet, false ) ) )
+            if( contains( aSym->GetField( FIELD_T::VALUE )->GetShownText( aSheet, FOR_GUI ) )
+                || contains( aSym->GetField( FIELD_T::FOOTPRINT )->GetShownText( aSheet, FOR_GUI ) ) )
             {
                 return true;
             }

@@ -992,7 +992,7 @@ wxString SCH_SHEET::GetFieldText( const SCH_FIELD* aField, const wxString& aFiel
             // aPath must be valid to look up a variant instance, and getInstance() returns
             // nullptr when the path isn't found.  Guard both before dereferencing, mirroring
             // the wxCHECK in SetFieldText().
-            wxCHECK( aPath, field->GetText() );
+            wxCHECK( aPath, aField->GetText() );
 
             const SCH_SHEET_INSTANCE* instance = getInstance( *aPath );
 

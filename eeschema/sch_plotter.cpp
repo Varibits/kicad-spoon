@@ -199,12 +199,7 @@ void SCH_PLOTTER::createPDFFile( const SCH_PLOT_OPTS& aPlotOpts, SCH_RENDER_SETT
                 m_outputFilePaths.push_back( m_lastOutputFilePath );
 
                 if( !plotFileName.IsOk() )
-                {
-                    // Free the plotter and restore the sheet path (mirrors the catch/error paths
-                    // below); a bare return here leaked the plotter and left the wrong sheet set.
-                    restoreEnvironment( plotter, oldsheetpath );
                     return;
-                }
 
                 if( !plotter->OpenFile( plotFileName.GetFullPath() ) )
                 {
