@@ -122,6 +122,7 @@ void PANEL_PACKAGES_VIEW::ClearData()
     m_updateablePackages.clear();
     m_packagePanels.clear();
     m_packageInitialOrder.clear();
+    m_packageCount = 0;
     m_packageListWindow->GetSizer()->Clear( true ); // Delete panels
     m_packageListWindow->GetSizer()->FitInside( m_packageListWindow );
     m_packageListWindow->Layout();
@@ -648,24 +649,43 @@ void PANEL_PACKAGES_VIEW::OnSearchTextChanged( wxCommandEvent& event )
 }
 
 
+void PANEL_PACKAGES_VIEW::SetHideIncompatible( bool aHide )
+{
+    if( m_hideIncompatible == aHide )
+        return;
+
+    m_hideIncompatible = aHide;
+
+    if( m_currentSelected && aHide && !m_currentSelected->GetPackageData().package.HasCompatibleVersion() )
+    {
+        m_currentSelected->SetSelected( false );
+        m_currentSelected = nullptr;
+        unsetPackageDetails();
+    }
+
+    updatePackageList();
+}
+
+
 void PANEL_PACKAGES_VIEW::updatePackageList()
 {
     // Sort by descending rank, ascending index
     std::vector<std::pair<int, int>> package_ranks;
 
     const wxString search_term = m_searchCtrl->GetValue().Trim();
+    m_packageCount = 0;
 
     for( size_t index = 0; index < m_packageInitialOrder.size(); index++ )
     {
-        int                rank = 1;
+        int                rank = 0;
         const PCM_PACKAGE& pkg = m_packagePanels[m_packageInitialOrder[index]]->GetPackageData().package;
 
-        if( search_term.size() > 2 )
-            rank = m_pcm->GetPackageSearchRank( pkg, search_term );
-
-        // Packages with no versions are delisted and should not be shown
-        if( pkg.versions.size() == 0 )
-            rank = 0;
+        // Packages with no versions are delisted and should not be shown.
+        if( !pkg.versions.empty() && ( !m_hideIncompatible || pkg.HasCompatibleVersion() ) )
+        {
+            ++m_packageCount;
+            rank = search_term.size() > 2 ? m_pcm->GetPackageSearchRank( pkg, search_term ) : 1;
+        }
 
         package_ranks.emplace_back( rank, index );
     }
@@ -684,20 +704,14 @@ void PANEL_PACKAGES_VIEW::updatePackageList()
     {
         PANEL_PACKAGE* panel = m_packagePanels[m_packageInitialOrder[pair.second]];
 
-        if( pair.first > 0 )
-        {
-            sizer->Add( panel, 0, wxEXPAND );
-            panel->Show();
+        // Keep hidden panels in the sizer so ClearData() also deletes them on refresh.
+        sizer->Add( panel, 0, wxEXPAND );
+        panel->Show( pair.first > 0 );
 
-            if( !m_currentSelected )
-            {
-                wxMouseEvent dummy;
-                panel->OnClick( dummy );
-            }
-        }
-        else
+        if( pair.first > 0 && !m_currentSelected )
         {
-            panel->Hide();
+            wxMouseEvent dummy;
+            panel->OnClick( dummy );
         }
     }
 

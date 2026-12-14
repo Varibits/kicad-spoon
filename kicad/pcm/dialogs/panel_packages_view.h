@@ -56,6 +56,11 @@ public:
     void SetPackageState( const wxString& aPackageId, const PCM_PACKAGE_STATE aState,
                           const bool aPinned );
 
+    void SetHideIncompatible( bool aHide );
+
+    /// Number of listed packages before applying the search text.
+    int GetPackageCount() const { return m_packageCount; }
+
     /// Destroys package panels
     void ClearData();
 
@@ -89,7 +94,7 @@ public:
     void OnUpdateAllClicked( wxCommandEvent& event ) override;
 
 private:
-    /// Updates package listing according to search term
+    /// Apply the compatibility filter and rank matching packages by search term.
     void updatePackageList();
 
     /// Updates buttons below the package details: Download and Install
@@ -124,6 +129,8 @@ private:
     PANEL_PACKAGE*                               m_currentSelected;
     std::unordered_set<wxString>                 m_updateablePackages;
     std::shared_ptr<PLUGIN_CONTENT_MANAGER>      m_pcm;
+    bool                                         m_hideIncompatible = false;
+    int                                          m_packageCount = 0;
     int                                          m_infoWheelRotation = 0;
 
     enum PACKAGE_VERSIONS_GRID_COLUMNS

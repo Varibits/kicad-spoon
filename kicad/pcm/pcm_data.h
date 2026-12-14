@@ -125,6 +125,8 @@ struct PCM_PACKAGE
     std::vector<std::string>           tags;
     std::vector<std::string>           keep_on_update;
     std::vector<PACKAGE_VERSION>       versions;
+
+    bool HasCompatibleVersion() const;
 };
 
 

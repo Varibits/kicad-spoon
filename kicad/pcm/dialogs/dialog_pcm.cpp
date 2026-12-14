@@ -39,6 +39,7 @@
 #include <kiplatform/ui.h>
 #include <launch_ext.h>
 #include <sstream>
+#include <wx/checkbox.h>
 #include <wx/filedlg.h>
 #include <wx/msgdlg.h>
 
@@ -150,11 +151,35 @@ DIALOG_PCM::DIALOG_PCM( EDA_BASE_FRAME* parent, std::shared_ptr<PLUGIN_CONTENT_M
     m_panelInstalledHolder->GetSizer()->Add( m_installedPanel, 1, wxEXPAND );
     m_panelInstalledHolder->Layout();
 
+    wxCheckBox* hideIncompatible = new wxCheckBox( m_panelRepository, wxID_ANY,
+                                                  _( "Hide incompatible packages" ) );
+    OptOut( hideIncompatible ); // The PCM preference owns this value.
+    hideIncompatible->MoveAfterInTabOrder( m_buttonManage );
+    hideIncompatible->SetToolTip( _( "Show only packages with at least one compatible version." ) );
+    m_buttonManage->GetContainingSizer()->Add( hideIncompatible, 0, wxALIGN_CENTER_VERTICAL | wxALL, 5 );
+
+    if( KICAD_SETTINGS* cfg = GetAppSettings<KICAD_SETTINGS>( "kicad" ) )
+        hideIncompatible->SetValue( cfg->m_PcmHideIncompatible );
+
+    hideIncompatible->Bind( wxEVT_CHECKBOX,
+            [this]( wxCommandEvent& aEvent )
+            {
+                if( KICAD_SETTINGS* cfg = GetAppSettings<KICAD_SETTINGS>( "kicad" ) )
+                    cfg->m_PcmHideIncompatible = aEvent.IsChecked();
+
+                for( const auto& [type, panel] : m_repositoryContentPanels )
+                    panel->SetHideIncompatible( aEvent.IsChecked() );
+
+                updateRepositoryCounts();
+            } );
+
     for( const std::pair<PCM_PACKAGE_TYPE, wxString>& entry : PACKAGE_TYPE_LIST )
     {
         PANEL_PACKAGES_VIEW* panel = new PANEL_PACKAGES_VIEW( m_contentNotebook, m_pcm, m_actionCallback,
                                                               m_pinCallback );
         wxString             label = wxGetTranslation( entry.second );
+
+        panel->SetHideIncompatible( hideIncompatible->IsChecked() );
         m_contentNotebook->AddPage( panel, wxString::Format( label, 0 ) );
         m_repositoryContentPanels.insert( { entry.first, panel } );
     }
@@ -491,7 +516,6 @@ void DIALOG_PCM::renderPackageGrids( const std::unordered_map<wxString, PCM_PACK
                                      const std::unordered_map<wxString, wxString>&    aPackageRepoNames )
 {
     std::unordered_map<PCM_PACKAGE_TYPE, std::vector<PACKAGE_VIEW_DATA>> data;
-    int                                                                  totalPackages = 0;
 
     for( const auto& [pkg_id, best_pkg] : aPackages )
     {
@@ -542,15 +566,26 @@ void DIALOG_PCM::renderPackageGrids( const std::unordered_map<wxString, PCM_PACK
         // Fabrication plugins are displayed in a different tab although they are still plugins
         PCM_PACKAGE_TYPE type = best_pkg.category == PC_FAB ? PT_FAB : best_pkg.type;
         data[type].emplace_back( package_data );
-        totalPackages++;
     }
 
-    for( size_t i = 0; i < PACKAGE_TYPE_LIST.size(); i++ )
+    for( const auto& [type, panel] : m_repositoryContentPanels )
+        panel->SetData( data[type] );
+
+    updateRepositoryCounts();
+}
+
+
+void DIALOG_PCM::updateRepositoryCounts()
+{
+    int totalPackages = 0;
+
+    for( size_t i = 0; i < PACKAGE_TYPE_LIST.size(); ++i )
     {
-        PCM_PACKAGE_TYPE type = PACKAGE_TYPE_LIST[i].first;
-        const wxString&  label = PACKAGE_TYPE_LIST[i].second;
-        m_repositoryContentPanels[type]->SetData( data[type] );
-        m_contentNotebook->SetPageText( i, wxString::Format( wxGetTranslation( label ), (int) data[type].size() ) );
+        const auto& [type, label] = PACKAGE_TYPE_LIST[i];
+        int         count = m_repositoryContentPanels.at( type )->GetPackageCount();
+
+        m_contentNotebook->SetPageText( i, wxString::Format( wxGetTranslation( label ), count ) );
+        totalPackages += count;
     }
 
     m_dialogNotebook->SetPageText( 0, wxString::Format( _( "Repository (%d)" ), totalPackages ) );

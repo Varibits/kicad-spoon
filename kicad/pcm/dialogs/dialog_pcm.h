@@ -110,6 +110,9 @@ private:
                              const std::unordered_map<wxString, wxString>&    aPackageRepoIds,
                              const std::unordered_map<wxString, wxString>&    aPackageRepoNames );
 
+    /// Update the repository and category counts after filtering.
+    void updateRepositoryCounts();
+
     /// Sets repository choice list values
     void setRepositoryListFromPcm();
 

@@ -20,9 +20,17 @@
 
 #include "pcm_data.h"
 
+#include <algorithm>
 #include <wx/log.h>
 
 static const wxChar tracePcm[] = wxT( "KICAD_PCM" );
+
+
+bool PCM_PACKAGE::HasCompatibleVersion() const
+{
+    return std::any_of( versions.begin(), versions.end(),
+                        []( const PACKAGE_VERSION& aVersion ) { return aVersion.compatible; } );
+}
 
 
 template <typename T>

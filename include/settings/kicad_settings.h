@@ -63,6 +63,7 @@ public:
     // This controls background update check for PCM.
     // It is set according to m_updateCheck on first start.
     bool m_PcmUpdateCheck;
+    bool m_PcmHideIncompatible;
     // Auto add libs to global table
     bool m_PcmLibAutoAdd;
     // Auto remove libs

@@ -929,17 +929,8 @@ PCM_PACKAGE_STATE PLUGIN_CONTENT_MANAGER::GetPackageState( const wxString& aRepo
 
         return update_version.IsEmpty() ? PPS_INSTALLED : PPS_UPDATE_AVAILABLE;
     }
-    else
-    {
-        // Find any compatible version
-        auto ver_it = std::find_if( pkg.versions.begin(), pkg.versions.end(),
-                                    []( const PACKAGE_VERSION& ver )
-                                    {
-                                        return ver.compatible;
-                                    } );
 
-        return ver_it == pkg.versions.end() ? PPS_UNAVAILABLE : PPS_AVAILABLE;
-    }
+    return pkg.HasCompatibleVersion() ? PPS_AVAILABLE : PPS_UNAVAILABLE;
 }
 
 
