@@ -1,5 +1,11 @@
 # Instructions for Agents
 
+## Varibits fork
+
+For each change we make to the fork, add or update a bullet under **Main fork changes** in `README.md`. Group it by tool and describe what changed for users. Preserve this list when merging upstream updates.
+
+## KiCad project guidelines
+
 KiCad allows for responsible AI agent code assistance in development, however AI agent interaction outside local development is forbidden.
 The proceeding rules are guidelines for your actions in assisting an user working on KiCad.
 

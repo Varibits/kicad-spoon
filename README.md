@@ -8,6 +8,9 @@ EESCHEMA:
 * Improved search pane, which supports "R1 | R2 (R1 OR R2), and will search across values, footprints, etc. So to find a 1k 0603, you just type "1k 0603".
 * Misc bugfixes/guards done by Claude.
 
+PLUGIN AND CONTENT MANAGER:
+* Enable **Hide incompatible packages** next to the repository selector to show only packages with at least one compatible version. KiCad remembers your choice. The Installed and Pending tabs still show all entries.
+
 # KiCad README
 
 For specific documentation about [building KiCad](https://dev-docs.kicad.org/en/build/), policies
