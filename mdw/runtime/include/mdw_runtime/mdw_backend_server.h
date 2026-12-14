@@ -82,6 +82,14 @@ struct MDW_BACKEND_DESCRIPTOR
 
     /// The credential form answered as HelloReply.auth. Unset or empty, the workspace is never sent Authenticate
     std::function<std::optional<kiapi::workspace::AuthChallenge>( const kiapi::mdw::Hello& aHello )> auth;
+
+    /**
+     * Checks the binding the first Hello names and fills the capabilities it gets, which start as capabilities.
+     * Its error refuses the Hello. Unset, every binding gets capabilities as they are.
+     */
+    std::function<kiapi::workspace::WorkspaceError( const kiapi::mdw::Hello&  aHello,
+                                                    kiapi::workspace::Capabilities& aCapabilities )>
+            capabilitiesFor;
 };
 
 struct MDW_BACKEND_LAUNCH
@@ -93,7 +101,7 @@ struct MDW_BACKEND_LAUNCH
     bool        valid = false;
 };
 
-/// Parse the launch parameters from argv and the KICAD_MDW_TOKEN environment
+/// Parse the launch parameters from argv and the KICAD_MDW_TOKEN environment, which is then cleared
 MDW_BACKEND_LAUNCH MDW_ParseLaunch( int argc, char** argv );
 
 /**
@@ -187,13 +195,6 @@ public:
 
     /// The last Hello accepted, with its workspace binding
     kiapi::mdw::Hello HelloContext() const;
-
-    /// Sees each request bound for a registered handler by full type name. An error it returns is the answer
-    using REQUEST_FILTER = std::function<std::optional<kiapi::workspace::WorkspaceError>(
-            const std::string& aRequestType, const kiapi::mdw::MdwRequest& aRequest )>;
-
-    /// Call before Start. Sees built-in requests too
-    void SetRequestFilter( REQUEST_FILTER aFilter ) { m_filter = std::move( aFilter ); }
 
     /**
      * Register a handler for request Req answering Resp. On WE_OK the filled Resp is the payload, otherwise the
@@ -300,6 +301,8 @@ public:
      * Serves this server and aPublisher, if any, until a Bye, a termination signal, or parent death. Requests
      * carrying an idempotency_id are journalled under MDW_BackendDataDir, in a journal the first Hello opens.
      * Until then only Hello, Ping, Bye and CancelRequest are answered, so no mutation runs unjournalled.
+     *
+     * Returns 2 without serving when aLaunch is invalid or carries no channel token.
      */
     int Run( const MDW_BACKEND_LAUNCH& aLaunch, const MDW_BACKEND_DESCRIPTOR& aDescriptor,
              MDW_EVENT_PUBLISHER* aPublisher );
@@ -406,7 +409,6 @@ private:
     MDW_BACKEND_DESCRIPTOR                 m_descriptor;
     kiapi::mdw::Hello                      m_hello;
     std::map<std::string, HANDLER>         m_handlers;
-    REQUEST_FILTER                         m_filter;
     std::atomic<bool>                      m_bye{ false };
     MDW_EVENT_PUBLISHER*                   m_publisher = nullptr;
     std::shared_ptr<MDW_IDEMPOTENCY_STORE> m_idempotency; ///< Under m_contextMutex

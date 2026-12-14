@@ -18,6 +18,7 @@
  */
 
 #include "mdw_git_library_fixture.h"
+#include "mdw_git_test_utils.h"
 
 #include <api/mdw/backend_base.pb.h>
 #include <api/mdw/backend_lifecycle.pb.h>
@@ -29,7 +30,9 @@
 #include <git/git_library_members.h>
 #include <git/kigit_symbol_split.h>
 #include <mdw/client/mdw_op.h>
+#include <mdw_runtime/mdw_file_io.h>
 #include <widgets/mdw_part_controller.h>
+#include <mdw_git_repo.h>
 
 #include <json_common.h>
 
@@ -120,21 +123,26 @@ std::optional<mdw::ChangeType> listedChange( const MDW_GIT_LIBRARIAN& aLibrarian
 }
 
 
+std::vector<std::string> refsMatching( git_repository* aRepo, const std::string& aGlob )
+{
+    std::vector<std::string> names;
+    git_reference_iterator*  it = nullptr;
+    const char*              name = nullptr;
+
+    BOOST_REQUIRE_EQUAL( git_reference_iterator_glob_new( &it, aRepo, aGlob.c_str() ), GIT_OK );
+
+    while( git_reference_next_name( &name, it ) == GIT_OK )
+        names.emplace_back( name );
+
+    git_reference_iterator_free( it );
+    return names;
+}
+
+
 /// How many references of aRepo match aGlob
 size_t refCount( git_repository* aRepo, const char* aGlob = "refs/kicad/kept/*" )
 {
-    size_t count = 0;
-
-    git_reference_foreach_glob(
-            aRepo, aGlob,
-            []( const char*, void* aCount )
-            {
-                ++*static_cast<size_t*>( aCount );
-                return 0;
-            },
-            &count );
-
-    return count;
+    return refsMatching( aRepo, aGlob ).size();
 }
 
 
@@ -640,7 +648,7 @@ mdw::UpdateSharedLibrariesReply answerWhole( const MDW_GIT_LIBRARIAN&           
         resolution->set_theirs_revision_id( conflict.theirs_revision_id.utf8_string() );
         resolution->set_merged( aWhole );
         resolution->set_ours_token( conflict.ours_token.utf8_string() );
-        resolution->set_whole_file_of( KIGIT::BlobDigest( aBuiltFrom ) );
+        resolution->set_whole_file_of( MdwFileDigest( aBuiltFrom ) );
     }
 
     MDW_RESULT result = aLibrarian.backend->CallSync( request, reply, 30000 );
@@ -994,6 +1002,184 @@ BOOST_FIXTURE_TEST_CASE( NotForNewDesignsPartIsFlaggedInDesignCheck, TWO_LIBRARI
 }
 
 
+/// The record annotated tag aRef carries, and in aTarget the commit it tags
+nlohmann::json tagRecord( git_repository* aRepo, const std::string& aRef, std::string& aTarget )
+{
+    git_object* object = nullptr;
+    BOOST_REQUIRE_EQUAL( git_revparse_single( &object, aRepo, aRef.c_str() ), GIT_OK );
+    KIGIT::GitObjectPtr objectPtr( object );
+    BOOST_REQUIRE( git_object_type( object ) == GIT_OBJECT_TAG );
+
+    const git_tag* tag = reinterpret_cast<const git_tag*>( object );
+    aTarget = git_oid_tostr_s( git_tag_target_id( tag ) );
+    return MdwGitRecordJson( git_tag_message( tag ) );
+}
+
+
+/// Tag aTarget as aRef with aRecord exactly as given, as a hand push or a newer KiCad would
+void plantTag( git_repository* aRepo, const std::string& aRef, const std::string& aTarget,
+               const nlohmann::json& aRecord )
+{
+    git_oid oid;
+    BOOST_REQUIRE_EQUAL( git_oid_fromstr( &oid, aTarget.c_str() ), GIT_OK );
+
+    git_object* target = nullptr;
+    BOOST_REQUIRE_EQUAL( git_object_lookup( &target, aRepo, &oid, GIT_OBJECT_ANY ), GIT_OK );
+    KIGIT::GitObjectPtr targetPtr( target );
+
+    git_signature* tagger = nullptr;
+    BOOST_REQUIRE_EQUAL( git_signature_now( &tagger, "Mallory", "mallory@example.com" ), GIT_OK );
+
+    const std::string message = "Planted\n\nKiCad-MDW-Record: " + aRecord.dump() + "\n";
+    const std::string name = aRef.substr( std::string( "refs/tags/" ).size() );
+    git_oid           created;
+    const int         rc = git_tag_create( &created, aRepo, name.c_str(), target, tagger, message.c_str(), 0 );
+
+    git_signature_free( tagger );
+    BOOST_REQUIRE_EQUAL( rc, GIT_OK );
+}
+
+
+/// Alice's release 1 of C moved to Not for New Designs, so a test can plant the move after it
+class STATE_TAGGED : public ONE_LIBRARIAN
+{
+public:
+    STATE_TAGGED()
+    {
+        mdw::ReleaseRevisionReply released;
+
+        edit( m_alice.Copy() / LIBRARY, C_FILTERS, "C? Capacitor*" );
+        MDW_RESULT result =
+                release( *m_alice.backend, m_alice.Copy() / LIBRARY, C, "", "v1:capacitor-filters", released );
+        BOOST_REQUIRE_MESSAGE( result.IsOk(), result.message );
+
+        result = transitionC( m_alice, "not_for_new_designs", "alice-nrnd-c" );
+        BOOST_REQUIRE_MESSAGE( result.IsOk(), result.message );
+    }
+
+    /// Plant state tag 2 on the remote, its record the first one's after aEdit, and sync Alice to it
+    void PlantNextState( const std::function<void( nlohmann::json& )>& aEdit )
+    {
+        const std::vector<std::string> tags = refsMatching( m_upstreamRepo.get(), "refs/tags/kicad/state/*" );
+        BOOST_REQUIRE_EQUAL( tags.size(), 1u );
+
+        std::string    target;
+        nlohmann::json record = tagRecord( m_upstreamRepo.get(), tags[0], target );
+
+        record["sequence"] = 2;
+        aEdit( record );
+
+        plantTag( m_upstreamRepo.get(), tags[0].substr( 0, tags[0].rfind( '/' ) + 1 ) + "2", target, record );
+        m_alice.SyncOk();
+    }
+};
+
+
+// A state a later KiCad adds must not read as released here
+BOOST_FIXTURE_TEST_CASE( UnknownStateReadsAsRestricted, STATE_TAGGED )
+{
+    PlantNextState(
+            []( nlohmann::json& aRecord )
+            {
+                aRecord["state"] = "withdrawn";
+            } );
+
+    const mdw::LibraryMember member = listMembers( *m_alice.backend ).at( C );
+
+    BOOST_CHECK( member.state().category() == kiapi::workspace::LC_RESTRICTED );
+    BOOST_CHECK_EQUAL( member.state().state_id(), "unknown" );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( NewerSchemaStateReadsAsRestricted, STATE_TAGGED )
+{
+    PlantNextState(
+            []( nlohmann::json& aRecord )
+            {
+                aRecord["state"] = "released";
+                aRecord["schema"] = MDW_GIT_RECORD_SCHEMA + 1;
+            } );
+
+    BOOST_CHECK_EQUAL( listMembers( *m_alice.backend ).at( C ).state().state_id(), "unknown" );
+    BOOST_CHECK( !transitionC( m_alice, "obsolete", "alice-obsoletes-c" ).IsOk() );
+}
+
+
+// Records made before the schema key existed still count, and an operation of the wrong type must not throw
+BOOST_FIXTURE_TEST_CASE( RecordWithoutSchemaReadsAsSchemaOne, STATE_TAGGED )
+{
+    PlantNextState(
+            []( nlohmann::json& aRecord )
+            {
+                aRecord.erase( "schema" );
+                aRecord["state"] = "obsolete";
+                aRecord["operation"] = 7;
+            } );
+
+    BOOST_CHECK_EQUAL( listMembers( *m_alice.backend ).at( C ).state().state_id(), "obsolete" );
+
+    MDW_RESULT moved = transitionC( m_alice, "released", "alice-rereleases-c" );
+    BOOST_CHECK_MESSAGE( moved.IsOk(), moved.message );
+}
+
+
+// A schema too large for an int is still newer, so its record must not be skipped as malformed
+BOOST_AUTO_TEST_CASE( HugeSchemaReadsAsNewer )
+{
+    BOOST_CHECK_GT( MdwGitRecordSchema( { { "schema", 18446744073709551615ULL } } ), MDW_GIT_RECORD_SCHEMA );
+}
+
+
+// A retry finishes its own unpublished move, which must not be one this build cannot read
+BOOST_FIXTURE_TEST_CASE( RetryRefusesAnUnreadableLocalMove, STATE_TAGGED )
+{
+    const std::vector<std::string> tags = refsMatching( m_upstreamRepo.get(), "refs/tags/kicad/state/*" );
+    BOOST_REQUIRE_EQUAL( tags.size(), 1u );
+
+    std::string    target;
+    nlohmann::json record = tagRecord( m_upstreamRepo.get(), tags[0], target );
+
+    record["sequence"] = 2;
+    record["state"] = "obsolete";
+    record["operation"] = "alice-retry";
+    record["schema"] = MDW_GIT_RECORD_SCHEMA + 1;
+
+    git_repository* copy = nullptr;
+    BOOST_REQUIRE_EQUAL( git_repository_open( &copy, m_alice.Copy().string().c_str() ), GIT_OK );
+    KIGIT::GitRepositoryPtr copyPtr( copy );
+
+    plantTag( copy, tags[0].substr( 0, tags[0].rfind( '/' ) + 1 ) + "2", target, record );
+
+    BOOST_CHECK( !transitionC( m_alice, "obsolete", "alice-retry" ).IsOk() );
+    BOOST_CHECK_EQUAL( refCount( m_upstreamRepo.get(), "refs/tags/kicad/state/*" ), 1u );
+}
+
+
+// The team's newest release is the one that moves, so one this copy holds differently stops every move
+BOOST_FIXTURE_TEST_CASE( DivergedNewestReleaseStopsTransitions, STATE_TAGGED )
+{
+    const std::vector<std::string> tags = refsMatching( m_upstreamRepo.get(), "refs/tags/kicad/rel/*" );
+    BOOST_REQUIRE_EQUAL( tags.size(), 1u );
+
+    std::string       target;
+    nlohmann::json    record = tagRecord( m_upstreamRepo.get(), tags[0], target );
+    const std::string next = tags[0].substr( 0, tags[0].rfind( '/' ) + 1 ) + "2";
+
+    git_repository* copy = nullptr;
+    BOOST_REQUIRE_EQUAL( git_repository_open( &copy, m_alice.Copy().string().c_str() ), GIT_OK );
+    KIGIT::GitRepositoryPtr copyPtr( copy );
+
+    record["revision"] = 2;
+    plantTag( copy, next, target, record );
+    record["schema"] = MDW_GIT_RECORD_SCHEMA + 1;
+    plantTag( m_upstreamRepo.get(), next, target, record );
+    m_alice.SyncOk();
+
+    BOOST_CHECK_EQUAL( listMembers( *m_alice.backend ).at( C ).state().state_id(), "unknown" );
+    BOOST_CHECK( !transitionC( m_alice, "obsolete", "alice-obsoletes-c" ).IsOk() );
+}
+
+
 // Two librarians moving one release each take their own sequence
 BOOST_FIXTURE_TEST_CASE( ConcurrentStateChangesTakeTheNextSequence, TWO_LIBRARIANS )
 {
@@ -1124,7 +1310,7 @@ mdw::CheckInSharedLibraryRequest checkInWhole( const MDW_GIT_LIBRARIAN& aLibrari
 
     for( const std::string& file : aWhole )
         ( *request.mutable_whole_files() )[file] =
-                KIGIT::BlobDigest( MDW_GIT_LIBRARY_FIXTURE::ReadFile( aLibrarian.Copy() / file ) );
+                MdwFileDigest( MDW_GIT_LIBRARY_FIXTURE::ReadFile( aLibrarian.Copy() / file ) );
 
     return request;
 }
@@ -1278,7 +1464,7 @@ BOOST_FIXTURE_TEST_CASE( LibraryListsReformattedFileAsOneRow, REFORMATTED_ICS )
     BOOST_REQUIRE_EQUAL( listed.changes.size(), 1u );
     BOOST_CHECK_EQUAL( listed.changes[0].relative_path, wxString::FromUTF8( ICS ) );
     BOOST_CHECK_EQUAL( listed.changes[0].format_digest,
-                       wxString::FromUTF8( KIGIT::BlobDigest( ReadFile( m_reformatted ) ) ) );
+                       wxString::FromUTF8( MdwFileDigest( ReadFile( m_reformatted ) ) ) );
 
     MDW_LIBRARY_CHECKIN_RESULT checkedIn = MDW_SETUP::CheckInLibraryCopy(
             *m_alice.sources, m_alice.source, *m_alice.sources->Copy( marker ), listed.changes, wxS( "Adopt" ) );
@@ -1542,6 +1728,23 @@ BOOST_FIXTURE_TEST_CASE( CommentCannotNameAReformattedMember, ONE_LIBRARIAN )
     request.set_idempotency_id( "spoofed-reformat" );
 
     BOOST_CHECK( m_alice.backend->CallSync( request, reply, 30000 ).error == MDW_ERROR_CODE::INVALID_PARAMETER );
+}
+
+
+// A check-in that names nothing is refused rather than read as every change
+BOOST_FIXTURE_TEST_CASE( CheckInWithNoScopeIsRefused, ONE_LIBRARIAN )
+{
+    edit( m_alice.Copy() / LIBRARY, "Inductor", "Inductor, 10uH" );
+
+    mdw::CheckInSharedLibraryRequest request = checkInWhole( m_alice, {} );
+    mdw::CheckInSharedLibraryReply   reply;
+
+    BOOST_CHECK( m_alice.backend->CallSync( request, reply, 30000 ).error == MDW_ERROR_CODE::INVALID_PARAMETER );
+
+    request.set_all_changed( true );
+    request.set_idempotency_id( "all-changed" );
+    BOOST_REQUIRE( m_alice.backend->CallSync( request, reply, 30000 ).IsOk() );
+    BOOST_CHECK( headText( m_alice.Copy(), LIBRARY ).find( "Inductor, 10uH" ) != std::string::npos );
 }
 
 
@@ -1970,6 +2173,23 @@ BOOST_FIXTURE_TEST_CASE( AnsweredPartKeepsLineEndings, MDW_GIT_LIBRARY_FIXTURE )
 }
 
 
+// A member checkout names the claim it took, even when the tracking ref that other reads use is not written
+BOOST_FIXTURE_TEST_CASE( MemberCheckoutCarriesTheClaimTaken, ONE_LIBRARIAN )
+{
+    holdTrackingRef( m_alice.Copy() / ".git", L );
+
+    mdw::CheckoutRequest checkout;
+    mdw::CheckoutReply   reply;
+    checkout.set_item_id( L );
+    checkout.set_lock( true );
+    checkout.set_idempotency_id( "claim-" + L );
+
+    MDW_RESULT result = m_alice.backend->CallSync( checkout, reply, 30000 );
+    BOOST_REQUIRE_MESSAGE( result.IsOk(), result.message );
+    BOOST_CHECK( reply.item().lock().locked_by_me() );
+}
+
+
 // A claim git cannot enforce can be broken with a reason, and the holder hears who broke it and why
 BOOST_FIXTURE_TEST_CASE( AdvisoryClaimBrokenWithReasonIsAnnouncedToHolder, TWO_LIBRARIANS )
 {
@@ -1978,12 +2198,14 @@ BOOST_FIXTURE_TEST_CASE( AdvisoryClaimBrokenWithReasonIsAnnouncedToHolder, TWO_L
     // Bob restarts, so his backend asks the remote instead of answering from the claims his set-up read
     Reconnect( m_bob );
 
-    mdw::GetLockInfoRequest query;
-    mdw::GetLockInfoReply   held;
-    query.set_item_id( L );
+    mdw::ListLocksRequest query;
+    mdw::ListLocksReply   reply;
 
-    MDW_RESULT result = m_bob.backend->CallSync( query, held, 30000 );
+    MDW_RESULT result = m_bob.backend->CallSync( query, reply, 30000 );
     BOOST_REQUIRE_MESSAGE( result.IsOk(), result.message );
+    BOOST_REQUIRE_EQUAL( reply.locks_size(), 1 );
+
+    const mdw::ItemLock& held = reply.locks( 0 );
     BOOST_REQUIRE( held.lock().is_locked() );
     BOOST_CHECK( held.lock().advisory() );
     BOOST_CHECK( held.lock().lock_timestamp_unix() != 0 );
@@ -2036,14 +2258,12 @@ BOOST_FIXTURE_TEST_CASE( AdvisoryClaimBrokenWithReasonIsAnnouncedToHolder, TWO_L
                                          return unlocked.has_value();
                                      } ) );
 
-    nlohmann::json payload = nlohmann::json::parse( unlocked->payload.utf8_string(), nullptr, false );
-
-    BOOST_REQUIRE( payload.is_object() );
-    BOOST_CHECK_EQUAL( payload.value( "owner_display_name", "" ), "alice" );
-    BOOST_CHECK_EQUAL( payload.value( "released_by", "" ), "bob" );
-    BOOST_CHECK_EQUAL( payload.value( "reason", "" ), "left company" );
-    BOOST_CHECK( payload.value( "locked_by_me", false ) );
-    BOOST_CHECK( !payload.value( "released_by_me", true ) );
+    BOOST_REQUIRE( unlocked->lock && unlocked->release );
+    BOOST_CHECK_EQUAL( unlocked->lock->owner_display_name, wxS( "alice" ) );
+    BOOST_CHECK( unlocked->lock->locked_by_me );
+    BOOST_CHECK_EQUAL( unlocked->release->released_by, wxS( "bob" ) );
+    BOOST_CHECK_EQUAL( unlocked->release->reason, wxS( "left company" ) );
+    BOOST_CHECK( !unlocked->release->released_by_me );
 }
 
 

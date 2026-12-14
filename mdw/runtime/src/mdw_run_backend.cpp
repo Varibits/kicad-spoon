@@ -28,6 +28,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 
@@ -101,8 +102,18 @@ void MDW_BACKEND_SERVER::registerBuiltins()
     RegisterHandler<mdw::Hello, mdw::HelloReply>(
             [this]( const mdw::Hello& aReq, mdw::HelloReply& aReply )
             {
-                if( aReq.protocol_version().major() != MDW_PROTOCOL_VERSION_MAJOR )
-                    return MdwFail( kiapi::workspace::WE_PROTOCOL, "Protocol major mismatch" );
+                const kiapi::workspace::Version& peer = aReq.protocol_version();
+
+                if( peer.major() != MDW_PROTOCOL_VERSION_MAJOR )
+                {
+                    return MdwFail( kiapi::workspace::WE_PROTOCOL,
+                                    "Protocol " + std::to_string( peer.major() ) + "." + std::to_string( peer.minor() )
+                                            + " does not match " + std::to_string( MDW_PROTOCOL_VERSION_MAJOR ) + "."
+                                            + std::to_string( MDW_PROTOCOL_VERSION_MINOR ) );
+                }
+
+                if( aReq.workspace().role() == mdw::BR_UNKNOWN )
+                    return MdwFail( kiapi::workspace::WE_INVALID_PARAMETER, "The workspace binding names no role" );
 
                 kiapi::workspace::WorkspaceError accepted = acceptHello( aReq );
 
@@ -217,7 +228,16 @@ MDW_BACKEND_LAUNCH MDW_ParseLaunch( int argc, char** argv )
     }
 
     if( const char* token = std::getenv( "KICAD_MDW_TOKEN" ) )
+    {
         launch.channel_token = token;
+
+        // The backend's own children must not inherit the token
+#if defined( _WIN32 )
+        _putenv_s( "KICAD_MDW_TOKEN", "" );
+#else
+        unsetenv( "KICAD_MDW_TOKEN" );
+#endif
+    }
 
     launch.valid = !launch.control_url.empty();
 
@@ -230,6 +250,13 @@ int MDW_BACKEND_SERVER::Run( const MDW_BACKEND_LAUNCH& aLaunch, const MDW_BACKEN
 {
     if( !aLaunch.valid )
         return 2;
+
+    // Without a token any local process could drive the backend
+    if( aLaunch.channel_token.empty() )
+    {
+        std::fprintf( stderr, "KICAD_MDW_TOKEN is not set; refusing to serve\n" );
+        return 2;
+    }
 
     std::signal( SIGTERM, onSignal );
     std::signal( SIGINT, onSignal );

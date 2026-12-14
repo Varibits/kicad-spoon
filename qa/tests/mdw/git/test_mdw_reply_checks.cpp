@@ -101,6 +101,43 @@ BOOST_AUTO_TEST_CASE( UnclearBaselineVerdictIsMalformed )
 }
 
 
+// A backend's own hold is shown as it wrote it, and one with nothing to show has not cleared the release
+BOOST_AUTO_TEST_CASE( BackendHoldCarriesItsText )
+{
+    kiapi::mdw::CheckBaselineReply reply;
+    reply.add_parts()->set_severity( kiapi::mdw::SEV_NONE );
+    reply.set_hold( kiapi::mdw::HOLD_BACKEND );
+    reply.set_hold_message( "The project is on no branch." );
+
+    MDW_BASELINE_VERDICT verdict;
+    BOOST_REQUIRE( MdwReadBaselineVerdict( reply, 1, verdict ) );
+    BOOST_CHECK( verdict.hold_message == wxS( "The project is on no branch." ) );
+
+    // Zero-width characters show nothing either
+    reply.set_hold_message( "\xE2\x80\x8B\xEF\xBB\xBF" );
+    BOOST_CHECK( !MdwReadBaselineVerdict( reply, 1, verdict ) );
+
+    // Any text on a hold that is not the backend's contradicts it
+    reply.set_hold( kiapi::mdw::HOLD_NONE );
+    reply.set_hold_message( "\x1b[0m" );
+    BOOST_CHECK( !MdwReadBaselineVerdict( reply, 1, verdict ) );
+}
+
+
+// The holder's name is only shown, so it may not show a credential
+BOOST_AUTO_TEST_CASE( BaselineHolderIsScrubbed )
+{
+    kiapi::mdw::CheckBaselineReply reply;
+    reply.add_parts()->set_severity( kiapi::mdw::SEV_NONE );
+    reply.set_hold( kiapi::mdw::HOLD_LOCKED );
+    reply.set_holder( "https://dave:qa-secret@cad.example/u" );
+
+    MDW_BASELINE_VERDICT verdict;
+    BOOST_REQUIRE( MdwReadBaselineVerdict( reply, 1, verdict ) );
+    BOOST_CHECK( !verdict.holder.Contains( wxS( "qa-secret" ) ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( MissingSourceTakesTheAnsweringLocator )
 {
     kiapi::workspace::ItemRef own;
@@ -112,6 +149,52 @@ BOOST_AUTO_TEST_CASE( MissingSourceTakesTheAnsweringLocator )
 
     BOOST_CHECK_EQUAL( own.source(), "git:here" );
     BOOST_CHECK_EQUAL( foreign.source(), "git:other" );
+}
+
+
+// A holder's name is only shown, while its id goes back to the backend as sent
+BOOST_AUTO_TEST_CASE( LockHolderNameIsScrubbedAndIdKept )
+{
+    const std::string url = "https://dave:qa-secret@cad.example/r";
+
+    kiapi::workspace::LockInfo proto;
+    proto.set_owner_id( url );
+    proto.set_owner_display_name( url );
+
+    MDW_LOCK_INFO lock = MdwToStruct( proto );
+    BOOST_CHECK( !lock.owner_display_name.Contains( wxS( "qa-secret" ) ) );
+    BOOST_CHECK( lock.owner_id == wxString::FromUTF8( url ) );
+}
+
+
+// Who removed a claim and why are only shown
+BOOST_AUTO_TEST_CASE( LockReleaseTextIsScrubbed )
+{
+    const std::string url = "https://dave:qa-secret@cad.example/r";
+
+    kiapi::workspace::LockRelease proto;
+    proto.set_released_by( url );
+    proto.set_reason( url );
+
+    MDW_LOCK_RELEASE release = MdwToStruct( proto );
+    BOOST_CHECK( !release.released_by.Contains( wxS( "qa-secret" ) ) );
+    BOOST_CHECK( !release.reason.Contains( wxS( "qa-secret" ) ) );
+}
+
+
+// A field of no kind or a newer kind is kept as a secret, never shown or stored in clear
+BOOST_AUTO_TEST_CASE( UnknownAuthFieldKindIsSecret )
+{
+    kiapi::workspace::AuthField field;
+    field.set_field_id( "token" );
+    BOOST_CHECK( MdwToStruct( field ).kind == MDW_AUTH_FIELD_KIND::SECRET );
+
+    field.set_kind( static_cast<kiapi::workspace::AuthFieldKind>( 99 ) );
+    BOOST_CHECK( MdwToStruct( field ).kind == MDW_AUTH_FIELD_KIND::SECRET );
+
+    // The label is shown on the sign-in form
+    field.set_display_name( "https://dave:qa-secret@cad.example/u" );
+    BOOST_CHECK( !MdwToStruct( field ).display_name.Contains( wxS( "qa-secret" ) ) );
 }
 
 

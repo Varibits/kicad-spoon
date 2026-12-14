@@ -158,7 +158,7 @@ bool MDW_CLIENT::BindsGitRemote( const MDW_PROJECT_BINDING& aBinding )
     MDW_FRAMEWORK_LEASE         fw = framework();
     const MDW_BACKEND_MANIFEST* manifest = fw ? fw->Registry().Find( aBinding.backend_id ) : nullptr;
 
-    return manifest && manifest->binding_source == MDW_BINDING_SOURCE::GIT_REMOTE;
+    return manifest && manifest->binding_source == MDW_BINDING_SOURCE::LOCAL_REPOSITORY;
 }
 
 
@@ -361,7 +361,8 @@ std::vector<std::shared_ptr<MDW_SOURCE>> MDW_CLIENT::LibrarySources() const
         return sources;
 
     for( const IMPL::LIBRARY_SOURCE& entry : connect )
-        fw->EnsureSessionAsync( entry.key, entry.binding, CONNECT_TIMEOUT_MS, entry.account );
+        fw->EnsureSessionAsync( entry.key, entry.binding, CONNECT_TIMEOUT_MS, entry.account, wxEmptyString,
+                                kiapi::mdw::BR_LIBRARY_SOURCE );
 
     return sources;
 }
@@ -413,15 +414,15 @@ MDW_PROJECT_CONNECTION MDW_CLIENT::ProjectConnection( const PROJECT& aProject ) 
             manifest && !manifest->display_name.IsEmpty() ? manifest->display_name : binding.backend_id;
     connection.workspace_id = binding.workspace_id;
 
-    switch( fw->ConnectState( path ) )
+    MDW_RESULT failure;
+
+    switch( fw->ConnectState( path, &failure ) )
     {
     case MDW_FRAMEWORK::CONNECT_STATE::OPENING: connection.status.phase = MDW_CONNECTION::CONNECTING; break;
 
     case MDW_FRAMEWORK::CONNECT_STATE::BACKEND_STOPPED:
         connection.status.phase = MDW_CONNECTION::BACKEND_STOPPED;
-        connection.status.reason =
-                MDW_RESULT::Fail( MDW_ERROR_CODE::BACKEND_LOST,
-                                  wxString::Format( _( "%s could not be started." ), connection.source_name ) );
+        connection.status.reason = failure;
         break;
 
     case MDW_FRAMEWORK::CONNECT_STATE::IDLE:

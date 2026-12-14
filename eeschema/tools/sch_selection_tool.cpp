@@ -534,7 +534,6 @@ SCH_SELECTION_TOOL::SCH_SELECTION_TOOL() :
         m_unit( 0 ),
         m_bodyStyle( 0 ),
         m_enteredGroup( nullptr ),
-        m_selectionMode( SELECTION_MODE::INSIDE_RECTANGLE ),
         m_previous_first_cell( nullptr )
 {
     m_filter.SetDefaults();
@@ -1803,6 +1802,10 @@ OPT_TOOL_EVENT SCH_SELECTION_TOOL::autostartEvent( TOOL_EVENT* aEvent, EE_GRID_H
         else if( aItem->Type() == SCH_LINE_T )
         {
             SCH_LINE* line = static_cast<SCH_LINE*>( aItem );
+
+            // Snapping alone sends every click on a one-grid line to an end
+            if( ( aEvent->Position() - pos ).EuclideanNorm() > line->GetLength() / 4 )
+                return OPT_TOOL_EVENT();
 
             if( line->IsBus() )
                 newEvt = SCH_ACTIONS::drawBus.MakeEvent();

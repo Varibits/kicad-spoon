@@ -23,6 +23,7 @@
 // also asks for an SSH key and that key alone signs in
 
 #include <mdw_runtime/mdw_backend_server.h>
+#include <mdw_runtime/mdw_paths.h>
 
 #include <api/mdw/backend_base.pb.h>
 #include <api/mdw/backend_locking.pb.h>
@@ -59,6 +60,16 @@ int main( int argc, char** argv )
 #endif
     }
 
+    // Tells a test the arguments its manifest gave and where it started
+    if( const char* argsFile = std::getenv( "QA_MDW_ARGS_FILE" ) )
+    {
+        std::ofstream out( argsFile );
+        out << MdwUtf8Path( std::filesystem::current_path() ) << '\n';
+
+        for( int i = 1; i < argc && std::string( argv[i] ) != "--kicad-mdw"; ++i )
+            out << argv[i] << '\n';
+    }
+
     descriptor.info.set_backend_id( "org.kicad.mdw.qa.realm" );
     descriptor.idempotency_scope = []( const kiapi::mdw::Hello& )
     {
@@ -76,8 +87,13 @@ int main( int argc, char** argv )
 
             challenge.set_realm( realm ? realm : "" );
 
+            // A name of its own, so the client finds the key field by its kind
             if( std::getenv( "QA_MDW_KEY_FILE" ) )
-                challenge.add_fields()->set_field_id( "ssh_key_path" );
+            {
+                kiapi::workspace::AuthField* key = challenge.add_fields();
+                key->set_field_id( "identity_file" );
+                key->set_kind( kiapi::workspace::AFK_KEY_FILE );
+            }
 
             return challenge;
         };
@@ -216,7 +232,7 @@ int main( int argc, char** argv )
 
                 const auto& fields = aRequest.credentials().fields();
                 auto        password = fields.find( "password" );
-                auto        key = fields.find( "ssh_key_path" );
+                auto        key = fields.find( "identity_file" );
                 const char* keyFile = std::getenv( "QA_MDW_KEY_FILE" );
 
                 signedIn = ( password != fields.end() && !password->second.empty() )

@@ -26,6 +26,7 @@
 #include <mdw/client/mdw_client.h>
 #include <mdw/client/mdw_paged_read.h>
 #include <mdw/client/mdw_source.h>
+#include <mdw/client/mdw_types.h>
 
 #include "mdw_op_state.h"
 
@@ -139,9 +140,7 @@ struct DESIGN_CHECK_RUN : OP_FAN, std::enable_shared_from_this<DESIGN_CHECK_RUN>
                 projectRef, revisionId, parts,
                 [self = shared_from_this()]( const MDW_RESULT& aResult, const MDW_BASELINE_VERDICT& aVerdict )
                 {
-                    self->result.checks = aVerdict.checks;
-                    self->result.hold = aVerdict.hold;
-                    self->result.holder = aVerdict.holder;
+                    self->result.verdict = aVerdict;
                     self->Finish( aResult );
                 } ) );
     }
@@ -407,13 +406,16 @@ wxString MdwPlacedStatusText( const MDW_PART_FACTS& aFacts )
     const wxString& latest = aFacts.latest_revision_label;
     wxArrayString   parts;
 
+    // Scrubbed only for display, since the stored message travels on to the project's backend
+    const wxString message = aFacts.message.IsEmpty() ? _( "Not checked" ) : MdwScrubBackendText( aFacts.message );
+
     for( kiapi::mdw::PlacedPartStatus status : aFacts.statuses )
     {
         switch( status )
         {
         case kiapi::mdw::PPS_UNKNOWN:
         case kiapi::mdw::PPS_UNVERIFIED:
-        default: parts.Add( aFacts.message.IsEmpty() ? _( "Not checked" ) : aFacts.message ); break;
+        default: parts.Add( message ); break;
 
         case kiapi::mdw::PPS_RELEASED: parts.Add( wxString::Format( _( "Released, revision %s" ), matched ) ); break;
 
@@ -443,7 +445,7 @@ wxString MdwPlacedStatusText( const MDW_PART_FACTS& aFacts )
     }
 
     if( parts.IsEmpty() )
-        return aFacts.message.IsEmpty() ? _( "Not checked" ) : aFacts.message;
+        return message;
 
     wxString text = parts[0];
 

@@ -36,6 +36,7 @@
 #include <vector>
 
 #include <wx/app.h>
+#include <wx/translation.h>
 
 
 MDW_FRAMEWORK::MDW_FRAMEWORK() :
@@ -68,41 +69,54 @@ std::uint64_t MDW_FRAMEWORK::openEpoch( const wxString& aProjectPath ) const
 
 MDW_FRAMEWORK::SESSION_PTR MDW_FRAMEWORK::OpenSession( const wxString&            aProjectPath,
                                                        const MDW_PROJECT_BINDING& aBinding, int aTimeoutMs,
-                                                       const wxString& aUsername )
+                                                       const wxString& aUsername, MDW_RESULT* aOutcome,
+                                                       kiapi::mdw::BindingRole aRole )
 {
-    return openSession( aProjectPath, aBinding, aTimeoutMs, openEpoch( aProjectPath ), aUsername );
+    auto [opened, session] =
+            openSession( aProjectPath, aBinding, aRole, aTimeoutMs, openEpoch( aProjectPath ), aUsername );
+
+    if( aOutcome )
+        *aOutcome = opened;
+
+    return session;
 }
 
 
-MDW_FRAMEWORK::SESSION_PTR MDW_FRAMEWORK::openSession( const wxString&            aProjectPath,
-                                                       const MDW_PROJECT_BINDING& aBinding, int aTimeoutMs,
-                                                       std::uint64_t aEpoch, const wxString& aUsername,
-                                                       const wxString& aKeyFile )
+MDW_FRAMEWORK::OPENED MDW_FRAMEWORK::openSession( const wxString& aProjectPath, const MDW_PROJECT_BINDING& aBinding,
+                                                  kiapi::mdw::BindingRole aRole, int aTimeoutMs, std::uint64_t aEpoch,
+                                                  const wxString& aUsername, const wxString& aKeyFile )
 {
     if( !aBinding.IsBound() )
-        return nullptr;
+        return { MDW_RESULT::Fail( MDW_ERROR_CODE::INVALID_PARAMETER ), nullptr };
 
     {
         std::lock_guard<std::mutex> lock( m_mutex );
 
         if( !m_worker )
-            return nullptr;
+            return { MDW_RESULT::Fail( MDW_ERROR_CODE::CANCELLED ), nullptr };
     }
 
     const MDW_BACKEND_MANIFEST* manifest = m_registry.Find( aBinding.backend_id );
 
     if( !manifest )
-        return nullptr;
+    {
+        return { MDW_RESULT::Fail(
+                         MDW_ERROR_CODE::NOT_SUPPORTED,
+                         wxString::Format( _( "Workspace backend '%s' is unavailable." ), aBinding.backend_id ) ),
+                 nullptr };
+    }
 
     MDW_BACKEND_CONTEXT context;
     context.projectPath = aProjectPath;
     context.workspaceId = aBinding.workspace_id;
     context.locator = aBinding.binding;
+    context.role = aRole;
 
-    auto supervisor = std::make_unique<MDW_BACKEND_SUPERVISOR>( *manifest, context );
+    auto       supervisor = std::make_unique<MDW_BACKEND_SUPERVISOR>( *manifest, context );
+    MDW_RESULT launched = supervisor->Launch( aTimeoutMs );
 
-    if( !supervisor->Launch( aTimeoutMs ) )
-        return nullptr;
+    if( !launched.IsOk() )
+        return { launched, nullptr };
 
     auto session = std::make_shared<MDW_SESSION>( aBinding, std::move( supervisor ) );
     session->SetUsername( aUsername );
@@ -173,18 +187,19 @@ MDW_FRAMEWORK::SESSION_PTR MDW_FRAMEWORK::openSession( const wxString&          
         previous->SetRespawnable( false );
 
     if( !session )
-        return nullptr;
+        return { MDW_RESULT::Fail( MDW_ERROR_CODE::CANCELLED ), nullptr };
 
     // Released outside the lock, since backend teardown can take seconds
     previous.reset();
     notify( aProjectPath );
 
-    return session;
+    return { launched, session };
 }
 
 
 void MDW_FRAMEWORK::EnsureSessionAsync( const wxString& aProjectPath, const MDW_PROJECT_BINDING& aBinding,
-                                        int aTimeoutMs, const wxString& aUsername, const wxString& aKeyFile )
+                                        int aTimeoutMs, const wxString& aUsername, const wxString& aKeyFile,
+                                        kiapi::mdw::BindingRole aRole )
 {
     if( !aBinding.IsBound() )
         return;
@@ -198,9 +213,9 @@ void MDW_FRAMEWORK::EnsureSessionAsync( const wxString& aProjectPath, const MDW_
         if( !m_worker || ( it != m_sessions.end() && it->second->Binding() == aBinding ) )
             return;
 
-        CONNECT_STATE& state = m_connectStates[aProjectPath];
+        CONNECT_STATUS& status = m_connectStates[aProjectPath];
 
-        if( state == CONNECT_STATE::OPENING )
+        if( status.state == CONNECT_STATE::OPENING )
         {
             if( m_openingBindings[aProjectPath] == aBinding )
                 return;
@@ -209,7 +224,7 @@ void MDW_FRAMEWORK::EnsureSessionAsync( const wxString& aProjectPath, const MDW_
             ++m_openEpochs[aProjectPath];
         }
 
-        state = CONNECT_STATE::OPENING;
+        status = { CONNECT_STATE::OPENING, MDW_RESULT::Ok() };
         m_openingBindings[aProjectPath] = aBinding;
         epoch = m_openEpochs[aProjectPath];
     }
@@ -222,15 +237,15 @@ void MDW_FRAMEWORK::EnsureSessionAsync( const wxString& aProjectPath, const MDW_
         return;
 
     m_worker->Post(
-            [this, aProjectPath, aBinding, aTimeoutMs, epoch, aUsername, aKeyFile]()
+            [this, aProjectPath, aBinding, aRole, aTimeoutMs, epoch, aUsername, aKeyFile]()
             {
                 SESSION_PTR existing = Session( aProjectPath );
 
                 // A synchronous open may have won the race since this was queued
-                SESSION_PTR session =
+                const auto [opened, session] =
                         existing && existing->Binding() == aBinding
-                                ? existing
-                                : openSession( aProjectPath, aBinding, aTimeoutMs, epoch, aUsername, aKeyFile );
+                                ? OPENED( MDW_RESULT::Ok(), existing )
+                                : openSession( aProjectPath, aBinding, aRole, aTimeoutMs, epoch, aUsername, aKeyFile );
 
                 {
                     std::lock_guard<std::mutex> guard( m_mutex );
@@ -239,7 +254,8 @@ void MDW_FRAMEWORK::EnsureSessionAsync( const wxString& aProjectPath, const MDW_
                     if( ( current == m_openEpochs.end() ? 0 : current->second ) != epoch )
                         return;
 
-                    m_connectStates[aProjectPath] = session ? CONNECT_STATE::IDLE : CONNECT_STATE::BACKEND_STOPPED;
+                    m_connectStates[aProjectPath] = session ? CONNECT_STATUS{ CONNECT_STATE::IDLE, MDW_RESULT::Ok() }
+                                                            : CONNECT_STATUS{ CONNECT_STATE::BACKEND_STOPPED, opened };
                     m_openingBindings.erase( aProjectPath );
                 }
 
@@ -248,12 +264,16 @@ void MDW_FRAMEWORK::EnsureSessionAsync( const wxString& aProjectPath, const MDW_
 }
 
 
-MDW_FRAMEWORK::CONNECT_STATE MDW_FRAMEWORK::ConnectState( const wxString& aProjectPath ) const
+MDW_FRAMEWORK::CONNECT_STATE MDW_FRAMEWORK::ConnectState( const wxString& aProjectPath, MDW_RESULT* aFailure ) const
 {
     std::lock_guard<std::mutex> lock( m_mutex );
     auto                        it = m_connectStates.find( aProjectPath );
+    const CONNECT_STATUS        status = it == m_connectStates.end() ? CONNECT_STATUS() : it->second;
 
-    return it == m_connectStates.end() ? CONNECT_STATE::IDLE : it->second;
+    if( aFailure )
+        *aFailure = status.failure;
+
+    return status.state;
 }
 
 

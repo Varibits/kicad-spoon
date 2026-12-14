@@ -49,6 +49,7 @@
 #include <git/kigit_symbol_split.h>
 #include <gestfich.h>
 #include <kiplatform/io.h>
+#include <mdw_runtime/mdw_file_io.h>
 #include <mdw_runtime/mdw_paths.h>
 #include <mdw_runtime/mdw_staged_folder.h>
 
@@ -818,7 +819,7 @@ MDW_LIBRARY_CHANGES_RESULT libraryChanges( const std::shared_ptr<MDW_SOURCE>& aS
                 continue;
 
             const wxString digest =
-                    wxString::FromUTF8( KIGIT::BlobDigest( files.texts[libraryPath( aCopy.local_root, file )] ) );
+                    wxString::FromUTF8( MdwFileDigest( files.texts[libraryPath( aCopy.local_root, file )] ) );
 
             // A file with a real edit goes whole with its edits, or its re-save would stay behind after them
             if( edited.contains( file ) )
@@ -1217,16 +1218,19 @@ bool syncRows( LIBRARY_TABLE& aTable, MDW_LIBRARY_TYPE aType,
 
 /// OpenSession on a thread of its own, since its launch and login cannot see a cancel and a cancel must not wait
 /// them out. An open that outlives the cancel still publishes its session, unless aKey was closed meanwhile
-std::shared_ptr<MDW_SESSION> openSession( const wxString& aKey, const MDW_PROJECT_BINDING& aBinding,
-                                          const wxString& aAccount )
+std::pair<MDW_RESULT, std::shared_ptr<MDW_SESSION>>
+openSession( const wxString& aKey, const MDW_PROJECT_BINDING& aBinding, const wxString& aAccount )
 {
-    auto opened = std::make_shared<std::shared_ptr<MDW_SESSION>>();
+    using OPENED = std::pair<MDW_RESULT, std::shared_ptr<MDW_SESSION>>;
+
+    auto opened = std::make_shared<OPENED>( MDW_RESULT::Fail( MDW_ERROR_CODE::NOT_SUPPORTED ), nullptr );
 
     MDW_RESULT waited = MdwRunUntilStopped(
             [opened, aKey, aBinding, aAccount]()
             {
                 if( MDW_FRAMEWORK_LEASE fw = runningFramework() )
-                    *opened = fw->OpenSession( aKey, aBinding, CONNECT_TIMEOUT_MS, aAccount );
+                    opened->second = fw->OpenSession( aKey, aBinding, CONNECT_TIMEOUT_MS, aAccount, &opened->first,
+                                                      kiapi::mdw::BR_LIBRARY_SOURCE );
 
                 return MDW_RESULT::Ok();
             },
@@ -1237,7 +1241,7 @@ std::shared_ptr<MDW_SESSION> openSession( const wxString& aKey, const MDW_PROJEC
             },
             nullptr );
 
-    return waited.IsOk() ? *opened : nullptr;
+    return waited.IsOk() ? *opened : OPENED( waited, nullptr );
 }
 
 
@@ -1277,26 +1281,19 @@ std::pair<MDW_RESULT, std::shared_ptr<MDW_SOURCE>> librarySource( const MDW_LIBR
             return { session->Status().reason, nullptr };
     }
 
+    MDW_RESULT opened = MDW_RESULT::Ok();
+
     // A dead backend never comes back for a library session, and a rebound one serves another workspace
     if( replace )
-        session = openSession( key, binding, aSource.account );
+        std::tie( opened, session ) = openSession( key, binding, aSource.account );
 
     // The open cannot see a cancel, so one pressed while it ran is told from a failed connection only here
     if( MDW_CANCEL_SCOPE::Requested() )
         return { MDW_RESULT::Fail( MDW_ERROR_CODE::CANCELLED ), nullptr };
 
-    // Opening reaches only the backend, never the location, so a failure is the backend not starting
+    // Opening reaches only the backend, never the location, so its failure is the backend's start or refusal
     if( !session )
-    {
-        const MDW_BACKEND_MANIFEST* manifest = fw->Registry().Find( aSource.backend_id );
-
-        if( !manifest )
-            return { MDW_RESULT::Fail( MDW_ERROR_CODE::NOT_SUPPORTED ), nullptr };
-
-        return { MDW_RESULT::Fail( MDW_ERROR_CODE::NETWORK,
-                                   wxString::Format( _( "%s could not be started." ), manifest->display_name ) ),
-                 nullptr };
-    }
+        return { opened, nullptr };
 
     return { MDW_RESULT::Ok(), std::make_shared<MDW_SOURCE>( session ) };
 }
@@ -1569,17 +1566,17 @@ MDW_SETUP::TestConnection( const wxString& aBackendId, const wxString& aWorkspac
     context.projectPath = aProjectPath;
     context.workspaceId = aWorkspaceId;
     context.locator = aLocator;
+    context.role = aProjectPath.IsEmpty() ? kiapi::mdw::BR_CONNECTION_TEST : kiapi::mdw::BR_PROJECT;
 
-    auto supervisor = std::make_unique<MDW_BACKEND_SUPERVISOR>( *manifest, context );
+    auto       supervisor = std::make_unique<MDW_BACKEND_SUPERVISOR>( *manifest, context );
+    MDW_RESULT launched = supervisor->Launch( CONNECT_TIMEOUT_MS );
 
-    if( !supervisor->Launch( CONNECT_TIMEOUT_MS ) )
+    if( !launched.IsOk() )
     {
         if( MDW_CANCEL_SCOPE::Requested() )
             return { MDW_RESULT::Fail( MDW_ERROR_CODE::CANCELLED ), MDW_SOURCE_INFO() };
 
-        return { MDW_RESULT::Fail( MDW_ERROR_CODE::NETWORK,
-                                   wxString::Format( _( "%s could not be started." ), manifest->display_name ) ),
-                 MDW_SOURCE_INFO() };
+        return { launched, MDW_SOURCE_INFO() };
     }
 
     MDW_PROJECT_BINDING binding{ aBackendId, aWorkspaceId, aLocator };
@@ -2221,7 +2218,7 @@ MDW_SETUP::PlacedAnswers( const wxString& aLocalRoot, const std::vector<MDW_UPDA
                 return std::nullopt;
 
             whole[conflict->relative_path] = { *text, KIGIT::FormatVersion( *text ),
-                                               wxString::FromUTF8( KIGIT::BlobDigest( *text ) ), *folder };
+                                               wxString::FromUTF8( MdwFileDigest( *text ) ), *folder };
         }
     }
 
@@ -2594,7 +2591,7 @@ MDW_LIBRARY_CHECKIN_RESULT MDW_SETUP::CheckInFormatUpgrade( MDW_LIBRARY_SOURCES&
         row.relative_path = relativePath( aCopy.local_root, file );
         row.name = row.relative_path;
         row.change = MDW_CHANGE_TYPE::MODIFIED;
-        row.format_digest = wxString::FromUTF8( KIGIT::BlobDigest( text ) );
+        row.format_digest = wxString::FromUTF8( MdwFileDigest( text ) );
         installed[row.relative_path] = file;
     }
 

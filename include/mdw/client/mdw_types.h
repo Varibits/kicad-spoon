@@ -78,9 +78,8 @@ enum class MDW_REVISION_KIND
     CHECKIN  = 1,
     RELEASE  = 2,          ///< Approved; an attempt still awaiting approval is RELEASE_PENDING
     BASELINE = 3,
-    WORKING  = 4,          ///< Planned or in progress, holding no released data yet
-    RELEASE_PENDING  = 5,
-    RELEASE_REJECTED = 6   ///< Refused or withdrawn; it never released data
+    RELEASE_PENDING  = 4,
+    RELEASE_REJECTED = 5   ///< Refused or withdrawn; it never released data
 };
 
 /// How a source's items reach the disk. Numbering matches kiapi.workspace.CheckinModel.
@@ -115,7 +114,8 @@ enum class MDW_ERROR_CODE
     RATE_LIMITED              = 19,     ///< A quota or rate limit; see MDW_RESULT::retry_after_ms
     BUSY                      = 20,     ///< Another process holds a lock the backend needs; retry
     UNTRUSTED_HOST            = 21,     ///< MDW_RESULT::host_key needs the user's confirmation
-    COPY_BEHIND               = 22      ///< The library moved on without touching the item; update the copy, retry
+    COPY_BEHIND               = 22,     ///< The library moved on without touching the item; update the copy, retry
+    BACKEND_TOO_OLD           = 23      ///< Host side only. The backend predates a request this KiCad needs
 };
 
 
@@ -139,13 +139,21 @@ struct MDW_HOST_KEY
     bool operator==( const MDW_HOST_KEY& aOther ) const = default;
 };
 
+/// What a credential field holds. A field of unknown kind is a secret
+enum class MDW_AUTH_FIELD_KIND
+{
+    TEXT,
+    SECRET,
+    KEY_FILE
+};
+
 /// One field of a credential form
 struct MDW_AUTH_FIELD
 {
-    wxString field_id;
-    wxString display_name;
-    bool     secret = false;
-    bool     required = false;
+    wxString            field_id;
+    wxString            display_name;
+    MDW_AUTH_FIELD_KIND kind = MDW_AUTH_FIELD_KIND::SECRET;
+    bool                required = false;
 };
 
 /// The credential form to ask the user to fill in
@@ -193,8 +201,22 @@ struct MDW_RESULT
 /// The backend's own reason when it gave one, else a sentence from the code, the server and the user
 KICOMMON_API wxString MdwErrorMessage( const MDW_RESULT& aResult );
 
-/// The headline followed by the transport's own text, for a surface with room for lines
+/// The headline followed by the transport's own text, for a surface with room for lines, passed through MdwDisplayText
 KICOMMON_API wxString MdwErrorText( const MDW_RESULT& aResult );
+
+/// The most characters MdwDisplayText returns
+constexpr size_t MDW_MAX_BACKEND_TEXT = 4096;
+
+
+/// A backend's text made printable, read as blank-separated tokens, then passed through MdwDisplayText. A token holding
+/// "://" is kept as written only when it is one URL of a plain host, numeric port and path of RFC 3986 unreserved
+/// characters, less any trailing prose punctuation, and short enough to show whole, and is otherwise replaced whole by
+/// "[...]", so a URL is never cut into one naming another host
+KICOMMON_API wxString MdwScrubBackendText( const wxString& aText );
+
+/// aText with every line break as "\n" and, past MDW_MAX_BACKEND_TEXT characters, only its head and tail around an
+/// ellipsis line. A cut never splits a short word or a UTF-16 surrogate pair, and a second call changes nothing
+KICOMMON_API wxString MdwDisplayText( const wxString& aText );
 
 
 #endif // MDW_TYPES_H

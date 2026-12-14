@@ -80,13 +80,17 @@ public:
     explicit MDW_GIT_BACKEND( MDW_BACKEND_SERVER& aServer, MDW_EVENT_PUBLISHER* aPublisher = nullptr );
 
     /// What the backend advertises, with the journal scoped to the repository a Hello names
-    static MDW_BACKEND_DESCRIPTOR Descriptor();
+    MDW_BACKEND_DESCRIPTOR Descriptor() const;
 
-    /// Register every handler and the filter that refuses a Hello naming no working tree. Call before serving.
+    /// Register every handler. Call before serving.
     void Register();
 
 private:
     friend class MDW_GIT_LIFECYCLE;
+
+    /// Refuse a binding whose fields do not fit its role, else fill what it may use
+    kiapi::workspace::WorkspaceError capabilitiesFor( const kiapi::mdw::Hello&      aHello,
+                                                      kiapi::workspace::Capabilities& aCapabilities ) const;
 
     /// Open the repository the accepted Hello names, once it exists; call with m_repoMutex held
     bool ensureOpen();
@@ -162,7 +166,8 @@ private:
     kiapi::workspace::WorkspaceError readClaims();
 
     /// Claim aItemId for this repository's git identity; call with m_repoMutex held and claims set up
-    MDW_GIT_CHECKOUTS::RESULT takeClaim( const std::string& aItemId, std::string* aCreated = nullptr );
+    MDW_GIT_CHECKOUTS::RESULT takeClaim( const std::string& aItemId, std::string* aCreated = nullptr,
+                                         std::optional<MDW_GIT_CLAIM>* aTaken = nullptr );
 
     /// The reply for a claim call that did not succeed. Throws when the remote may have changed, leaving the
     /// request to recovery
@@ -171,8 +176,10 @@ private:
     /// Announce claims a fetch found changed, which nobody in this session asked for
     void publishClaimChanges( const std::vector<MDW_GIT_CHECKOUTS::CHANGE>& aChanges );
 
-    /// Announce the claim on aItemId as it now stands, as the echo of request aOperationId
-    void echoClaim( const std::string& aItemId, const std::string& aOperationId );
+    /// Announce aTaken, the claim the request took, or else the claim on aItemId as it now stands, as the echo of
+    /// request aOperationId
+    void echoClaim( const std::string& aItemId, const std::string& aOperationId,
+                    const std::optional<kiapi::workspace::LockInfo>& aTaken = std::nullopt );
 
     MDW_BACKEND_SERVER&  m_server;
     MDW_EVENT_PUBLISHER* m_publisher;

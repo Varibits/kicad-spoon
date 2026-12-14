@@ -33,8 +33,6 @@
 
 #include <string>
 
-#include <wx/intl.h>
-
 
 MDW_BACKEND::MDW_BACKEND( const std::string& aControlUrl, const wxString& aChannelToken ) :
         m_client( std::make_unique<KINNG_REQUEST_CLIENT>( aControlUrl, MDW_CONTROL_MAX_BYTES ) ),
@@ -136,16 +134,27 @@ bool MDW_BACKEND::makeEnvelope( const google::protobuf::Message& aPayload, kiapi
 }
 
 
-bool MDW_BACKEND::Handshake( kiapi::mdw::Hello aHello, int aTimeoutMs )
+MDW_RESULT MDW_BACKEND::Handshake( kiapi::mdw::Hello aHello, int aTimeoutMs, bool* aAnswered )
 {
     kiapi::mdw::Hello& hello = aHello;
     hello.mutable_protocol_version()->set_major( MDW_PROTOCOL_VERSION_MAJOR );
     hello.mutable_protocol_version()->set_minor( MDW_PROTOCOL_VERSION_MINOR );
 
     kiapi::mdw::HelloReply reply;
+    MDW_RESULT             result = CallSync( hello, reply, aTimeoutMs, nullptr, aAnswered );
 
-    if( !CallSync( hello, reply, aTimeoutMs ).IsOk() )
-        return false;
+    if( !result.IsOk() )
+        return result;
+
+    // Nothing else in a reply from another major can be read as this protocol's
+    if( const kiapi::workspace::Version& peer = reply.protocol_version(); peer.major() != MDW_PROTOCOL_VERSION_MAJOR )
+    {
+        return MDW_RESULT::Fail( MDW_ERROR_CODE::PROTOCOL,
+                                 wxString::Format( _( "The workspace backend speaks protocol %u.%u and this KiCad "
+                                                      "speaks %u.%u. Install the backend built for this KiCad." ),
+                                                   peer.major(), peer.minor(), MDW_PROTOCOL_VERSION_MAJOR,
+                                                   MDW_PROTOCOL_VERSION_MINOR ) );
+    }
 
     m_info = MdwToStruct( reply.backend_info() );
 
@@ -161,7 +170,7 @@ bool MDW_BACKEND::Handshake( kiapi::mdw::Hello aHello, int aTimeoutMs )
 
     commitCapabilities( reply.capabilities() );
 
-    return true;
+    return result;
 }
 
 
@@ -180,11 +189,7 @@ MDW_RESULT MDW_BACKEND::CheckConnection( int aTimeoutMs, MDW_ACCOUNT* aAccount, 
 
     // A backend from before CheckConnection never contacted its server, whatever it answers
     if( result.error == MDW_ERROR_CODE::NOT_SUPPORTED )
-    {
-        return MDW_RESULT::Fail( MDW_ERROR_CODE::PROTOCOL,
-                                 _( "The workspace backend is too old for this version of KiCad. "
-                                    "Reinstall or rebuild it." ) );
-    }
+        return MDW_RESULT::Fail( MDW_ERROR_CODE::BACKEND_TOO_OLD );
 
     if( result.IsOk() && aAccount )
         *aAccount = MdwToStruct( reply.account() );

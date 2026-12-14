@@ -64,13 +64,14 @@ class PROJECT;
  */
 struct MDW_LIBRARY_SOURCE_CONFIG
 {
-    wxString id;                ///< Minted when the source is set up
-    wxString backend_id;
-    wxString locator;           ///< Credential-free; how a project requirement finds the source
-    wxString name;              ///< Folder under team-libraries
-    wxString prefix;            ///< Prepended to every nickname the source registers
-    wxString account;           ///< The username it signs in as, empty for the server's default account
-    bool     site = false;      ///< Deployed in the site file, which is never written
+    wxString       id;           ///< Minted when the source is set up
+    wxString       backend_id;
+    wxString       locator;      ///< Credential-free; how a project requirement finds the source
+    wxString       name;         ///< Folder under team-libraries
+    wxString       prefix;       ///< Prepended to every nickname the source registers
+    wxString       account;      ///< The username it signs in as, empty for the server's default account
+    bool           site = false; ///< Deployed in the site file, which is never written
+    nlohmann::json extra;        ///< Keys this build does not read, written back unchanged
 
     bool operator==( const MDW_LIBRARY_SOURCE_CONFIG& aOther ) const = default;
 };
@@ -260,6 +261,10 @@ public:
 
     /// A locator with any password or token removed, the only form stored or compared
     static wxString StripCredentials( const wxString& aLocator );
+
+    /// aEntry, a source, requirement or bare locator this build keeps without reading, with its locator stripped the
+    /// same way
+    static nlohmann::json WithoutCredentials( const nlohmann::json& aEntry );
 
     /// An id that cannot be mistaken for another source's pinned marker
     static bool IsSafeId( const wxString& aId );
@@ -638,7 +643,7 @@ public:
      * them in the copy at aLocalRoot. A symbol answer is spliced as is only into a library file of its own format, and
      * only when it does not extend another. Every answer to any other file goes into that whole file instead, which
      * aUpgrade saves in the current format where formats differ, and each such resolution carries the file with
-     * whole_file_of set to the blob id of the file it was built from. Nothing when an answer cannot be placed.
+     * whole_file_of set to the file digest of the file it was built from. Nothing when an answer cannot be placed.
      */
     static std::optional<std::vector<MDW_CONFLICT_RESOLUTION>>
     PlacedAnswers( const wxString& aLocalRoot, const std::vector<MDW_UPDATE_CONFLICT>& aConflicts,

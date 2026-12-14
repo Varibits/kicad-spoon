@@ -193,7 +193,6 @@ inline MDW_REVISION_KIND MdwFromProto( kiapi::workspace::RevisionKind aKind )
     case kiapi::workspace::RK_CHECKIN:          return MDW_REVISION_KIND::CHECKIN;
     case kiapi::workspace::RK_RELEASE:          return MDW_REVISION_KIND::RELEASE;
     case kiapi::workspace::RK_BASELINE:         return MDW_REVISION_KIND::BASELINE;
-    case kiapi::workspace::RK_WORKING:          return MDW_REVISION_KIND::WORKING;
     case kiapi::workspace::RK_RELEASE_PENDING:  return MDW_REVISION_KIND::RELEASE_PENDING;
     case kiapi::workspace::RK_RELEASE_REJECTED: return MDW_REVISION_KIND::RELEASE_REJECTED;
     case kiapi::workspace::RK_UNKNOWN:
@@ -233,21 +232,15 @@ inline MDW_EVENT_TYPE MdwFromProto( kiapi::workspace::EventType aType )
 {
     switch( aType )
     {
-    case kiapi::workspace::ET_WORKSPACE_BOUND:            return MDW_EVENT_TYPE::WORKSPACE_BOUND;
-    case kiapi::workspace::ET_WORKSPACE_UNBOUND:          return MDW_EVENT_TYPE::WORKSPACE_UNBOUND;
-    case kiapi::workspace::ET_WORKSPACE_RECONNECTED:      return MDW_EVENT_TYPE::WORKSPACE_RECONNECTED;
     case kiapi::workspace::ET_ITEM_LOCKED:                return MDW_EVENT_TYPE::ITEM_LOCKED;
     case kiapi::workspace::ET_ITEM_UNLOCKED:              return MDW_EVENT_TYPE::ITEM_UNLOCKED;
     case kiapi::workspace::ET_REVISION_CHECKED_IN:        return MDW_EVENT_TYPE::REVISION_CHECKED_IN;
-    case kiapi::workspace::ET_REVISION_CHECKED_OUT:       return MDW_EVENT_TYPE::REVISION_CHECKED_OUT;
     case kiapi::workspace::ET_LIFECYCLE_CATEGORY_CHANGED: return MDW_EVENT_TYPE::LIFECYCLE_CATEGORY_CHANGED;
-    case kiapi::workspace::ET_BACKEND_EVENT:              return MDW_EVENT_TYPE::BACKEND_EVENT;
     case kiapi::workspace::ET_REVISION_RELEASED:          return MDW_EVENT_TYPE::REVISION_RELEASED;
     case kiapi::workspace::ET_PENDING_RESOLVED:           return MDW_EVENT_TYPE::PENDING_RESOLVED;
     case kiapi::workspace::ET_CAPABILITIES_CHANGED:       return MDW_EVENT_TYPE::CAPABILITIES_CHANGED;
     case kiapi::workspace::ET_LIBRARY_CHANGED:            return MDW_EVENT_TYPE::LIBRARY_CHANGED;
     case kiapi::workspace::ET_PROGRESS:                   return MDW_EVENT_TYPE::PROGRESS;
-    case kiapi::workspace::ET_LOCKS_CHANGED:              return MDW_EVENT_TYPE::LOCKS_CHANGED;
     case kiapi::workspace::ET_UNKNOWN:
     default:                                              return MDW_EVENT_TYPE::UNKNOWN;
     }
@@ -272,7 +265,6 @@ inline MDW_LIBRARY_TYPE MdwFromProto( kiapi::mdw::SharedLibType aType )
     {
     case kiapi::mdw::SLT_SYMBOL:    return MDW_LIBRARY_TYPE::SYMBOL;
     case kiapi::mdw::SLT_FOOTPRINT: return MDW_LIBRARY_TYPE::FOOTPRINT;
-    case kiapi::mdw::SLT_MODEL_3D:  return MDW_LIBRARY_TYPE::MODEL_3D;
     case kiapi::mdw::SLT_UNKNOWN:
     default:                        return MDW_LIBRARY_TYPE::UNKNOWN;
     }
@@ -293,14 +285,13 @@ inline MDW_SEVERITY MdwFromProto( kiapi::mdw::Severity aSeverity )
 }
 
 
-/// An unset or unknown hold reads as LOCKED, the one hold no release step clears
+/// An unset or unknown hold reads as LOCKED, which no release step clears
 inline MDW_BASELINE_HOLD MdwFromProto( kiapi::mdw::BaselineHold aHold )
 {
     switch( aHold )
     {
     case kiapi::mdw::HOLD_UNCOMMITTED: return MDW_BASELINE_HOLD::UNCOMMITTED;
-    case kiapi::mdw::HOLD_DETACHED:    return MDW_BASELINE_HOLD::DETACHED;
-    case kiapi::mdw::HOLD_NO_REMOTE:   return MDW_BASELINE_HOLD::NO_REMOTE;
+    case kiapi::mdw::HOLD_BACKEND:     return MDW_BASELINE_HOLD::BACKEND;
     case kiapi::mdw::HOLD_NONE:        return MDW_BASELINE_HOLD::NONE;
     case kiapi::mdw::HOLD_LOCKED:
     case kiapi::mdw::HOLD_UNKNOWN:
@@ -315,11 +306,14 @@ inline void MdwSanitize( kiapi::workspace::CustomState& aState )
 }
 
 
-/// A state from a newer protocol offers the action and lets its call decide
+/// A state from a newer protocol offers the action and lets its call decide, and its reason is scrubbed like any
+/// backend text
 inline void MdwSanitize( kiapi::workspace::Permission& aPermission )
 {
     if( !kiapi::workspace::PermissionState_IsValid( aPermission.state() ) )
         aPermission.set_state( kiapi::workspace::PS_UNKNOWN );
+
+    aPermission.set_reason( MdwScrubBackendText( wxString::FromUTF8( aPermission.reason() ) ).utf8_string() );
 }
 
 
@@ -444,17 +438,30 @@ inline MDW_PENDING_CHANGE MdwToStruct( const kiapi::workspace::PendingChange& aP
 }
 
 
+/// The holder's display name is only ever shown, so it is scrubbed here, and owner_id is kept as sent
 inline MDW_LOCK_INFO MdwToStruct( const kiapi::workspace::LockInfo& aProto )
 {
     MDW_LOCK_INFO info;
     info.is_locked = aProto.is_locked();
     info.owner_id = MdwFromUtf8( aProto.owner_id() );
-    info.owner_display_name = MdwFromUtf8( aProto.owner_display_name() );
+    info.owner_display_name = MdwScrubBackendText( MdwFromUtf8( aProto.owner_display_name() ) );
     info.lock_timestamp = MdwFromUnixTime( aProto.lock_timestamp_unix() );
     info.locked_by_me = aProto.locked_by_me();
     info.advisory = aProto.advisory();
 
     return info;
+}
+
+
+/// The release texts are only ever shown, so they are scrubbed here
+inline MDW_LOCK_RELEASE MdwToStruct( const kiapi::workspace::LockRelease& aProto )
+{
+    MDW_LOCK_RELEASE release;
+    release.released_by = MdwScrubBackendText( MdwFromUtf8( aProto.released_by() ) );
+    release.released_by_me = aProto.released_by_me();
+    release.reason = MdwScrubBackendText( MdwFromUtf8( aProto.reason() ) );
+
+    return release;
 }
 
 
@@ -575,6 +582,24 @@ inline void MdwToProto( kiapi::workspace::HostKey* aOut, const MDW_HOST_KEY& aKe
 }
 
 
+inline MDW_AUTH_FIELD_KIND MdwFromProto( kiapi::workspace::AuthFieldKind aKind )
+{
+    switch( aKind )
+    {
+    case kiapi::workspace::AFK_TEXT:      return MDW_AUTH_FIELD_KIND::TEXT;
+    case kiapi::workspace::AFK_KEY_FILE:  return MDW_AUTH_FIELD_KIND::KEY_FILE;
+    default:                              return MDW_AUTH_FIELD_KIND::SECRET;
+    }
+}
+
+
+inline MDW_AUTH_FIELD MdwToStruct( const kiapi::workspace::AuthField& aProto )
+{
+    return { MdwFromUtf8( aProto.field_id() ), MdwScrubBackendText( MdwFromUtf8( aProto.display_name() ) ),
+             MdwFromProto( aProto.kind() ), aProto.required() };
+}
+
+
 inline MDW_AUTH_CHALLENGE MdwToStruct( const kiapi::workspace::AuthChallenge& aProto )
 {
     MDW_AUTH_CHALLENGE challenge;
@@ -582,10 +607,7 @@ inline MDW_AUTH_CHALLENGE MdwToStruct( const kiapi::workspace::AuthChallenge& aP
     challenge.username_hint = MdwFromUtf8( aProto.username_hint() );
 
     for( const kiapi::workspace::AuthField& field : aProto.fields() )
-    {
-        challenge.fields.push_back( { MdwFromUtf8( field.field_id() ), MdwFromUtf8( field.display_name() ),
-                                      field.secret(), field.required() } );
-    }
+        challenge.fields.push_back( MdwToStruct( field ) );
 
     return challenge;
 }
@@ -603,8 +625,10 @@ inline MDW_RESULT MdwToResult( const kiapi::workspace::WorkspaceError& aError )
     if( aError.code() == kiapi::workspace::WE_OK )
         return MDW_RESULT::Ok();
 
-    MDW_RESULT result = MDW_RESULT::Fail( MdwFromProto( aError.code() ), MdwFromUtf8( aError.message() ) );
-    result.detail = MdwFromUtf8( aError.detail() );
+    // A user reads this text, and a backend can quote its remote with a password or token
+    MDW_RESULT result =
+            MDW_RESULT::Fail( MdwFromProto( aError.code() ), MdwScrubBackendText( MdwFromUtf8( aError.message() ) ) );
+    result.detail = MdwScrubBackendText( MdwFromUtf8( aError.detail() ) );
     result.retry_after_ms = aError.retry_after_ms();
 
     if( aError.has_auth_challenge() )

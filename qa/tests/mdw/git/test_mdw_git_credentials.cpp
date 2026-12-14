@@ -132,12 +132,12 @@ std::unique_ptr<MDW_SESSION> realmSession( const MDW_FRAMEWORK& aFramework, cons
     MDW_BACKEND_CONTEXT             context;
 
     manifest.backend_id = wxS( "org.kicad.mdw.qa.realm" );
-    manifest.executable_path = wxString::FromUTF8( MDW_REALM_EXECUTABLE );
+    manifest.command = { wxString::FromUTF8( MDW_REALM_EXECUTABLE ) };
     context.workspaceId = wxS( "realm" );
     context.locator = aLocator;
 
     auto supervisor = std::make_unique<MDW_BACKEND_SUPERVISOR>( manifest, context );
-    BOOST_REQUIRE( supervisor->Launch( 8000 ) );
+    BOOST_REQUIRE( supervisor->Launch( 8000 ).IsOk() );
 
     auto session = std::make_unique<MDW_SESSION>(
             MDW_PROJECT_BINDING{ manifest.backend_id, context.workspaceId, aLocator }, std::move( supervisor ) );
